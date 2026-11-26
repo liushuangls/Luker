@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { getConfigValue, tryParse } from './util.js';
+import { getConfigValue, modelIdMatchesFamily, tryParse } from './util.js';
 
 const PROMPT_PLACEHOLDER = getConfigValue('promptPlaceholder', 'Let\'s get started.');
 
@@ -1246,6 +1246,11 @@ export function calculateClaudeBudgetTokens(maxTokens, reasoningEffort, stream, 
     return budgetTokens;
 }
 
+/** @param {string} model Gemini model ID or provider-qualified model path. */
+export function isGemini4Argon(model) {
+    return modelIdMatchesFamily(model, /^gemini-4-argon(?:-|$)/);
+}
+
 /**
  * Calculate the Google budget tokens for a given reasoning effort.
  * @param {number} maxTokens Maximum tokens
@@ -1336,14 +1341,12 @@ export function calculateGoogleBudgetTokens(maxTokens, reasoningEffort, model) {
         return budgetTokens;
     }
 
-    function getGemini3FlashBudget() {
-        // https://ai.google.dev/gemini-api/docs/models/gemini-3.7-flash
-        const noMinimalThinking = /gemini-3\.7-flash/.test(model);
+    function getThinkingLevel(minimumLevel) {
         switch (reasoningEffort) {
             case REASONING_EFFORT.auto:
                 return null;
             case REASONING_EFFORT.min:
-                return noMinimalThinking ? 'low' : 'minimal';
+                return minimumLevel;
             case REASONING_EFFORT.low:
                 return 'low';
             case REASONING_EFFORT.medium:
@@ -1380,8 +1383,12 @@ export function calculateGoogleBudgetTokens(maxTokens, reasoningEffort, model) {
         return getGemini3ProBudget();
     }
 
+    if (isGemini4Argon(model)) {
+        return getThinkingLevel('low');
+    }
+
     if (/gemini-3[.\d]*-flash/.test(model)) {
-        return getGemini3FlashBudget();
+        return getThinkingLevel(/gemini-3\.7-flash/.test(model) ? 'low' : 'minimal');
     }
 
     if (/flash-lite/.test(model)) {

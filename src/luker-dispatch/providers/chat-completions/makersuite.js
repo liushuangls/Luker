@@ -39,6 +39,7 @@ import { getVertexAIAuth, getProjectIdFromServiceAccount } from '../../../endpoi
 import {
     convertGooglePrompt,
     calculateGoogleBudgetTokens,
+    isGemini4Argon,
     getPromptNames,
 } from '../../../prompt-converters.js';
 import {
@@ -189,7 +190,9 @@ export async function dispatchMakerSuite(ctx) {
             'gemini-3.1-flash-image',
         ];
 
-        const isThinkingConfigModel = m => (modelIdMatchesFamily(m, /^gemini-2.5-(flash|pro)/) && !/-image(-preview)?$/.test(m)) || (modelIdMatchesFamily(m, /^gemini-3[.\d]*-(flash|pro)/));
+        const isThinkingConfigModel = m => isGemini4Argon(m)
+            || (modelIdMatchesFamily(m, /^gemini-2.5-(flash|pro)/) && !/-image(-preview)?$/.test(m))
+            || modelIdMatchesFamily(m, /^gemini-3[.\d]*-(flash|pro)/);
         const isImageSizeModel = m => modelIdMatchesFamily(m, /^gemini-3/);
         // https://ai.google.dev/gemini-api/docs/latest-model#api-changes-and-parameter-updates
         const noSamplingModel = modelIdMatchesFamily(model, /^gemini-3\.[67]-flash|^gemini-3\.5-flash-lite/);
