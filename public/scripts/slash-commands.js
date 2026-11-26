@@ -9,6 +9,7 @@ import {
     chat,
     chatElement,
     chat_metadata,
+    closeCurrentChat,
     comment_avatar,
     deactivateSendButtons,
     default_avatar,
@@ -62,7 +63,6 @@ import {
     system_avatar,
     system_message_types,
     this_chid,
-    updateMessageElement,
     updateSwipeCounter,
 } from '../script.js';
 import { SlashCommandParser } from './slash-commands/SlashCommandParser.js';
@@ -71,7 +71,7 @@ import { getMessageTimeStamp, isMobile } from './RossAscends-mods.js';
 import { hideChatMessageRange } from './chats.js';
 import { getContext, saveMetadataDebounced } from './extensions.js';
 import { getRegexedString, regex_placement } from './extensions/regex/engine.js';
-import { findGroupMemberId, groups, is_group_generating, openGroupById, regenerateGroup, resetSelectedGroup, saveGroupChat, selected_group, getGroupMembers } from './group-chats.js';
+import { findGroupMemberId, groups, is_group_generating, openGroupById, regenerateGroup, saveGroupChat, selected_group, getGroupMembers } from './group-chats.js';
 import { chat_completion_sources, MINIMAX_ENDPOINT, oai_settings, POLLINATIONS_ENDPOINT, promptManager, SILICONFLOW_ENDPOINT, ZAI_ENDPOINT } from './openai.js';
 import { user_avatar } from './personas.js';
 import { addEphemeralStoppingString, chat_styles, context_presets, flushEphemeralStoppingStrings, playMessageSound, power_user } from './power-user.js';
@@ -101,6 +101,7 @@ import { t } from './i18n.js';
 import { kai_settings } from './kai-settings.js';
 import { instruct_presets, selectContextPreset, selectInstructPreset } from './instruct-mode.js';
 import { debounce_timeout, SWIPE_DIRECTION, SWIPE_SOURCE } from './constants.js';
+import { settleMessageDeleted } from './floor-state.js';
 export {
     executeSlashCommands, executeSlashCommandsWithOptions, getSlashCommandsHelp, registerSlashCommand,
 };
@@ -453,7 +454,10 @@ export function initDefaultSlashCommands() {
                 return '';
             }
 
-            await renameChat(currentChatName, chatName.toString());
+            const result = await renameChat(currentChatName, chatName.toString());
+            if (!result?.ok) {
+                return '';
+            }
 
             toastr.success(t`Successfully renamed chat to: ${chatName}`);
             return '';
@@ -475,30 +479,21 @@ export function initDefaultSlashCommands() {
     }));
     SlashCommandParser.addCommandObject(SlashCommand.fromProps({
         name: 'closechat',
-        callback: function () {
-            $('#option_close_chat').trigger('click');
+        callback: async function () {
+            await closeCurrentChat();
             return '';
         },
         helpString: t`Closes the current chat.`,
     }));
     SlashCommandParser.addCommandObject(SlashCommand.fromProps({
         name: 'tempchat',
-        callback: () => {
-            return new Promise((resolve, reject) => {
-                const eventCallback = async (chatId) => {
-                    if (chatId) {
-                        return reject(t`Not in a temporary chat`);
-                    }
-                    await newAssistantChat({ temporary: true });
-                    return resolve('');
-                };
-                eventSource.once(event_types.CHAT_CHANGED, eventCallback);
-                $('#option_close_chat').trigger('click');
-                setTimeout(() => {
-                    reject(t`Failed to open temporary chat`);
-                    eventSource.removeListener(event_types.CHAT_CHANGED, eventCallback);
-                }, debounce_timeout.relaxed);
-            });
+        callback: async () => {
+            const closed = await closeCurrentChat();
+            if (!closed) {
+                return '';
+            }
+            await newAssistantChat({ temporary: true, skipSwitchGuard: true });
+            return '';
         },
         helpString: t`Opens a temporary chat with Assistant.`,
     }));
@@ -514,9 +509,9 @@ export function initDefaultSlashCommands() {
     SlashCommandParser.addCommandObject(SlashCommand.fromProps({
         name: 'forcesave',
         callback: async function () {
-            await saveSettings();
+            const outcome = await saveSettings();
             await saveChatConditional();
-            toastr.success(t`Chat and settings saved.`);
+            if (outcome.ok) toastr.success(t`Chat and settings saved.`);
             return '';
         },
         helpString: t`Forces a save of the current chat and settings`,
@@ -5101,15 +5096,20 @@ async function deleteMessagesByNameCallback(_, name) {
         return;
     }
 
+    let minDeletedIndex = Infinity;
     for (const message of messagesToDelete) {
         const index = chat.indexOf(message);
         if (index !== -1) {
             console.debug(`/delname: Deleting message #${index}`, message);
+            minDeletedIndex = Math.min(minDeletedIndex, index);
             chat.splice(index, 1);
         }
     }
 
     await saveChatConditional();
+    if (Number.isInteger(minDeletedIndex)) {
+        await settleMessageDeleted(minDeletedIndex);
+    }
     await reloadCurrentChat();
 
     toastr.info(t`Deleted ${messagesToDelete.length} messages from ${name}`);
@@ -5125,27 +5125,24 @@ async function goToCharacterCallback(_, name) {
     const character = findChar({ name: name });
     if (character) {
         const chid = getCharIndex(character);
-        await openChat(String(chid));
+        if (!await selectCharacterById(chid)) {
+            return '';
+        }
         setActiveCharacter(character.avatar);
         setActiveGroup(null);
         return character.name;
     }
     const group = groups.find(it => equalsIgnoreCaseAndAccents(it.name, name));
     if (group) {
-        await openGroupById(group.id);
+        if (!await openGroupById(group.id)) {
+            return '';
+        }
         setActiveCharacter(null);
         setActiveGroup(group.id);
         return group.name;
     }
     console.warn(`No matches found for name "${name}"`);
     return '';
-}
-
-async function openChat(chid) {
-    resetSelectedGroup();
-    setCharacterId(chid);
-    await delay(1);
-    await reloadCurrentChat();
 }
 
 /**
@@ -6039,6 +6036,7 @@ export async function sendMessageAs(args, text) {
     if (!isNaN(insertAt) && insertAt >= 0 && insertAt <= chat.length) {
         chat.splice(insertAt, 0, message);
         await saveChatConditional();
+        await settleMessageDeleted(insertAt);
         await eventSource.emit(event_types.MESSAGE_RECEIVED, insertAt, 'command');
         await reloadCurrentChat();
         await eventSource.emit(event_types.CHARACTER_MESSAGE_RENDERED, insertAt, 'command');
@@ -6091,6 +6089,7 @@ export async function sendNarratorMessage(args, text) {
     if (!isNaN(insertAt) && insertAt >= 0 && insertAt <= chat.length) {
         chat.splice(insertAt, 0, message);
         await saveChatConditional();
+        await settleMessageDeleted(insertAt);
         await eventSource.emit(event_types.MESSAGE_SENT, insertAt);
         await reloadCurrentChat();
         await eventSource.emit(event_types.USER_MESSAGE_RENDERED, insertAt);
@@ -6177,6 +6176,7 @@ async function sendCommentMessage(args, text) {
     if (!isNaN(insertAt) && insertAt >= 0 && insertAt <= chat.length) {
         chat.splice(insertAt, 0, message);
         await saveChatConditional();
+        await settleMessageDeleted(insertAt);
         await eventSource.emit(event_types.MESSAGE_SENT, insertAt);
         await reloadCurrentChat();
         await eventSource.emit(event_types.USER_MESSAGE_RENDERED, insertAt);

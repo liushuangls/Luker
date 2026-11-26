@@ -1,8 +1,8 @@
-import { test, expect } from '@playwright/test';
+import { test, expect } from '../../harness/playwright.js';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 
-import { startServer, tearDownServer } from '../_lib/server.js';
+import { startServer } from '../../harness/server.js';
 import { startMockLLM } from '../_lib/mockLLM.js';
 import { bootstrapCustomBackend, appendConnectionProfile, markOnboarded } from '../_lib/fixtures.js';
 import { awaitMainUI, selectCharacterByName, sendMessageAndAwaitReply, openOptionsAndClick, acceptTopmostPopup } from '../_lib/page.js';
@@ -11,6 +11,8 @@ import { writeEmbeddedCharacter } from '../character/_helpers.js';
 let server, mock;
 
 const ASH_NAME = 'Ash the Cartographer';
+const REPO_ROOT = resolve(import.meta.dirname, '../../..');
+const LARGE_PNG = resolve(REPO_ROOT, 'default/content/backgrounds/landscape beach day.png');
 
 function appendImageToLastMessage(chatPath, imageUrl) {
     const lines = readFileSync(chatPath, 'utf8').split('\n').filter(Boolean);
@@ -21,9 +23,10 @@ function appendImageToLastMessage(chatPath, imageUrl) {
     writeFileSync(chatPath, lines.join('\n') + '\n');
 }
 
-test.beforeAll(async () => {
+test.beforeAll(async ({ workerResources }, testInfo) => {
+    const scope = await workerResources.scenario(testInfo.file);
     mock = await startMockLLM({ scriptedReplies: ['*Ash logs the reading without looking up.* "Noted. The reef is quiet enough tonight."'] });
-    server = await startServer({ batchKey: 'chat', scenarioId: 'media-gc-delete' });
+    server = await startServer({ scope, batchKey: 'chat', scenarioId: 'media-gc-delete' });
     markOnboarded({ dataRoot: server.dataRoot });
     bootstrapCustomBackend({ dataRoot: server.dataRoot, baseURL: mock.baseURL });
     appendConnectionProfile({ dataRoot: server.dataRoot, baseURL: mock.baseURL });
@@ -31,7 +34,7 @@ test.beforeAll(async () => {
 });
 
 test.afterAll(async () => {
-    await tearDownServer(server);
+
     await mock?.stop();
 });
 
@@ -55,7 +58,7 @@ test('chat delete offers preview with cancel, skip, and confirmed deletion', asy
     await expect.poll(() => existsSync(chatPath), { timeout: 15_000 }).toBe(true);
     await expect.poll(() => readFileSync(chatPath, 'utf8').includes('Log tonight'), { timeout: 15_000 }).toBe(true);
     mkdirSync(resolve(server.dataRoot, 'default-user', 'user', 'images', ASH_NAME), { recursive: true });
-    writeFileSync(imagePath, Buffer.alloc(2_048));
+    writeFileSync(imagePath, readFileSync(LARGE_PNG));
     appendImageToLastMessage(chatPath, imageUrl);
 
     // Cancel: dialog opens, chat + image stay.
@@ -65,6 +68,23 @@ test('chat delete offers preview with cancel, skip, and confirmed deletion', asy
     await row.locator('.deleteChat').click();
     await acceptTopmostPopup(page);
     await expect(page.locator('.mediaDeletionDialog')).toBeVisible();
+
+    // The thumbnail preview must fit the viewport, mirroring the built-in viewer.
+    // The dialog wires its selection and preview handlers once the open
+    // animation settles. Wait for the initial selection count before
+    // clicking a thumbnail, otherwise the click only toggles its checkbox.
+    await expect(page.locator('.mediaDeletionSelectedCount')).toHaveText('Selected: 1');
+    await page.locator('.mediaDeletionThumb').first().click();
+    const previewImg = page.locator('.popup:visible .popup-content > img').last();
+    await previewImg.waitFor({ state: 'visible', timeout: 15_000 });
+    const previewFits = await previewImg.evaluate((img) => {
+        const rect = img.getBoundingClientRect();
+        return rect.width <= window.innerWidth && rect.height <= window.innerHeight;
+    });
+    expect(previewFits).toBe(true);
+    await page.keyboard.press('Escape');
+    await expect(page.locator('.popup:visible .popup-content > img')).toHaveCount(0);
+
     await page.locator('.mediaDeletionCancel').click();
     await expect(page.locator('.mediaDeletionDialog')).toBeHidden();
     expect(existsSync(chatPath)).toBe(true);

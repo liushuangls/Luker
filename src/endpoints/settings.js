@@ -3,32 +3,37 @@ import path from 'node:path';
 
 import express from 'express';
 import _ from 'lodash';
-import bytes from 'bytes';
 
-import { getConfigValue, generateTimestamp, removeOldBackups } from '../util.js';
+import { createDrainingThrottle, getConfigValue, generateTimestamp, removeOldBackups } from '../util.js';
 import { getAllUserHandles, getUserDirectories } from '../users.js';
 import { getFileNameValidationFunction } from '../middleware/validateFileName.js';
 import { getSettingsRepo, getPresetRepo, getNamedDocRepo, getWorldInfoRepo } from '../storage/index.js';
 import { applyJsonPatch } from '../storage/repositories/json-patch.js';
-import { NotFoundError, PatchTestFailedError, PatchMissingParentError, UnsupportedPatchOpError } from '../storage/errors.js';
+import { ConflictError, NotFoundError, PatchTestFailedError, PatchMissingParentError, StorageReadOnlyError, UnsupportedPatchOpError } from '../storage/errors.js';
+import { buildSettingsFieldStructure, decodeResourcePointer } from '../../public/scripts/util/resource-fields.js';
+import { resolveJsonResourceRepresentation, sendPrivateRepresentation, sendResourceReadError } from '../http-resource-cache.js';
+import { getBuiltinTheme, isBuiltinThemeName, listBuiltinThemeNames, listBuiltinThemes } from '../themes/builtin-themes.js';
+import { ensureLegacyThemesMigrated, invalidateLegacyThemeMigration } from '../themes/theme-migration.js';
 
 const ENABLE_EXTENSIONS = !!getConfigValue('extensions.enabled', true, 'boolean');
 const ENABLE_EXTENSIONS_AUTO_UPDATE = !!getConfigValue('extensions.autoUpdate', true, 'boolean');
 const ENABLE_ACCOUNTS = !!getConfigValue('enableUserAccounts', false, 'boolean');
-const PRESET_STATE_FILE_MARKER = '.luker-state.';
-const ENABLE_REQUEST_COMPRESSION = !!getConfigValue('performance.requestCompression.enabled', false, 'boolean');
-const REQUEST_COMPRESSION_MIN = bytes.parse(getConfigValue('performance.requestCompression.minPayloadSize', '256kb'));
-const REQUEST_COMPRESSION_MAX = bytes.parse(getConfigValue('performance.requestCompression.maxPayloadSize', '8mb'));
-const REQUEST_COMPRESSION_TIMEOUT = Number(getConfigValue('performance.requestCompression.timeout', 3000, 'number'));
 
 // 10 minutes
 const AUTOSAVE_INTERVAL = 10 * 60 * 1000;
 
 /**
- * Map of functions to trigger settings autosave for a user.
- * @type {Map<string, function>}
+ * Autosave work belonging to a user data root and its storage repository.
+ * @type {Map<string, {run: () => void, flush: () => void, finish: () => Promise<void>}>}
  */
 const AUTOSAVE_FUNCTIONS = new Map();
+
+/**
+ * Active flush promises keyed by user data root so concurrent flush callers
+ * still wait for retiring backups without re-exposing the retiring throttle.
+ * @type {Map<string, Promise<void>>}
+ */
+const ACTIVE_FLUSHES = new Map();
 
 /**
  * Triggers autosave for a user every 10 minutes.
@@ -37,83 +42,61 @@ const AUTOSAVE_FUNCTIONS = new Map();
  * @returns {void}
  */
 function triggerAutoSave(handle, userDirectories) {
-    if (!AUTOSAVE_FUNCTIONS.has(handle)) {
-        const throttledAutoSave = _.throttle(
-            () => { backupUserSettings(handle, userDirectories, true).catch((err) => console.error('autosave failed:', err)); },
-            AUTOSAVE_INTERVAL,
-        );
-        AUTOSAVE_FUNCTIONS.set(handle, throttledAutoSave);
+    let entry = AUTOSAVE_FUNCTIONS.get(userDirectories.root);
+    if (!entry) {
+        const directories = { root: userDirectories.root, backups: userDirectories.backups };
+        const failures = [];
+        let pendingWork = Promise.resolve();
+        const throttle = createDrainingThrottle(() => {
+            pendingWork = pendingWork.then(() => backupUserSettings(handle, directories, true)).catch(error => {
+                failures.push(error);
+                console.error(`Settings autosave failed at ${directories.root}:`, error);
+            });
+        }, AUTOSAVE_INTERVAL);
+        entry = {
+            ...throttle,
+            finish: async () => {
+                await pendingWork;
+                if (failures.length === 1) throw failures[0];
+                if (failures.length > 1) throw new globalThis.AggregateError(failures, `Settings autosaves failed at ${directories.root}`);
+            },
+        };
+        AUTOSAVE_FUNCTIONS.set(directories.root, entry);
     }
-
-    const functionToCall = AUTOSAVE_FUNCTIONS.get(handle);
-    if (functionToCall && typeof functionToCall === 'function') {
-        functionToCall();
-    }
+    entry.run();
 }
 
 /**
- * Reads and parses files from a directory.
- * @param {string} directoryPath Path to the directory
- * @param {object} [options] Read options
- * @param {string} [options.fileExtension='.json'] File extension
- * @param {boolean} [options.excludePresetStateSidecars=false] Exclude preset state sidecar files
- * @returns {Array} Parsed files
+ * Cancels the root's autosave timer and joins its admitted and pending writes.
+ * @param {string} userRoot User data root being closed
+ * @returns {Promise<void>}
  */
-function readAndParseFromDirectory(directoryPath, options = {}) {
-    const {
-        fileExtension = '.json',
-        excludePresetStateSidecars = false,
-    } = options;
-    const files = fs
-        .readdirSync(directoryPath)
-        .filter((fileName) => {
-            if (path.parse(fileName).ext !== fileExtension) {
-                return false;
-            }
-            if (!excludePresetStateSidecars) {
-                return true;
-            }
-            return !isPresetStateSidecarFile(fileName, fileExtension);
-        })
-        .sort();
-
-    const parsedFiles = [];
-
-    files.forEach(item => {
-        try {
-            const file = fs.readFileSync(path.join(directoryPath, item), 'utf-8');
-            parsedFiles.push(fileExtension == '.json' ? JSON.parse(file) : file);
-        } catch {
-            // skip
+export async function flushSettingsBackups(userRoot) {
+    const entry = AUTOSAVE_FUNCTIONS.get(userRoot);
+    if (!entry) {
+        const activeFlush = ACTIVE_FLUSHES.get(userRoot);
+        if (activeFlush) {
+            await activeFlush;
         }
-    });
-
-    return parsedFiles;
-}
-
-/**
- * Gets a sort function for sorting strings.
- * @param {*} _
- * @returns {(a: string, b: string) => number} Sort function
- */
-function sortByName(_) {
-    return (a, b) => a.localeCompare(b);
-}
-
-function isPresetStateSidecarFile(fileName, fileExtension = '.json') {
-    if (path.parse(fileName).ext !== fileExtension) {
-        return false;
+        return;
     }
-
-    const basename = path.parse(fileName).name;
-    const normalizedBasename = basename.toLowerCase();
-    const markerIndex = normalizedBasename.lastIndexOf(PRESET_STATE_FILE_MARKER);
-    if (markerIndex === -1) {
-        return false;
+    // Detach before flushing so a concurrent triggerAutoSave creates a fresh
+    // tracked entry rather than re-arming a timer on this retiring instance.
+    AUTOSAVE_FUNCTIONS.delete(userRoot);
+    entry.flush();
+    const previousFlush = ACTIVE_FLUSHES.get(userRoot);
+    const finishPromise = entry.finish();
+    const combined = previousFlush
+        ? Promise.allSettled([previousFlush, finishPromise]).then(() => finishPromise)
+        : finishPromise;
+    ACTIVE_FLUSHES.set(userRoot, combined);
+    try {
+        await combined;
+    } finally {
+        if (ACTIVE_FLUSHES.get(userRoot) === combined) {
+            ACTIVE_FLUSHES.delete(userRoot);
+        }
     }
-
-    const namespace = basename.slice(markerIndex + PRESET_STATE_FILE_MARKER.length);
-    return Boolean(namespace) && /^[a-z0-9._-]+$/i.test(namespace);
 }
 
 /**
@@ -125,51 +108,6 @@ export function getSettingsBackupFilePrefix(handle) {
     return `settings_${handle}_`;
 }
 
-function readPresetsFromDirectory(directoryPath, options = {}) {
-    const {
-        sortFunction,
-        removeFileExtension = false,
-        fileExtension = '.json',
-        excludePresetStateSidecars = false,
-    } = options;
-
-    const files = fs.readdirSync(directoryPath)
-        .sort(sortFunction)
-        .filter((fileName) => {
-            if (path.parse(fileName).ext !== fileExtension) {
-                return false;
-            }
-            if (!excludePresetStateSidecars) {
-                return true;
-            }
-            return !isPresetStateSidecarFile(fileName, fileExtension);
-        });
-    const fileContents = [];
-    const fileNames = [];
-
-    files.forEach(item => {
-        try {
-            const file = fs.readFileSync(path.join(directoryPath, item), 'utf8');
-            JSON.parse(file);
-            fileContents.push(file);
-            fileNames.push(removeFileExtension ? item.replace(/\.[^/.]+$/, '') : item);
-        } catch {
-            // skip
-            console.warn(`${item} is not a valid JSON`);
-        }
-    });
-
-    return { fileContents, fileNames };
-}
-
-function readWorldNames(directoryPath) {
-    return fs
-        .readdirSync(directoryPath)
-        .filter(file => path.extname(file).toLowerCase() === '.json')
-        .sort((a, b) => a.localeCompare(b))
-        .map(item => path.parse(item).name);
-}
-
 function retainSelectedPresetContents(fileContents, fileNames, selectedName) {
     if (!Array.isArray(fileContents) || !Array.isArray(fileNames)) {
         return [];
@@ -178,18 +116,36 @@ function retainSelectedPresetContents(fileContents, fileNames, selectedName) {
     return fileNames.map((name, index) => name === selectedName ? fileContents[index] : null);
 }
 
-// Engine-agnostic adapter: shape PresetRepo.listWithDocs() output to match
-// the legacy `{fileContents: string[], fileNames: string[]}` payload the
-// frontend expects (openai.js#hydrateOpenAIPresetData JSON.parses each
-// element). Keeping the strings means clients don't have to be re-taught.
-async function presetsFromRepo(handle, apiId) {
-    const entries = await getPresetRepo().listWithDocs(handle, apiId);
-    const fileContents = entries.map((e) => JSON.stringify(e.doc));
-    const fileNames = entries.map((e) => e.name);
+// Engine-agnostic adapter for the legacy `{fileContents: string[], fileNames:
+// string[]}` payload. Selected-only mode reads the directory and the selected
+// body instead of every body.
+async function presetsFromRepo(handle, apiId, { includeContents = true, selectedName = '' } = {}) {
+    const repo = getPresetRepo();
+    if (includeContents) {
+        const docs = await repo.listWithDocs(handle, apiId);
+        return {
+            fileContents: docs.map((entry) => JSON.stringify(entry.doc)),
+            fileNames: docs.map((entry) => entry.name),
+        };
+    }
+
+    const entries = await repo.list(handle, apiId);
+    const fileNames = entries
+        .map((entry) => entry?.key?.name)
+        .filter((name) => typeof name === 'string' && name.length > 0)
+        .sort((a, b) => a.localeCompare(b));
+
+    const fileContents = await Promise.all(fileNames.map(async (name) => {
+        if (name !== selectedName) {
+            return null;
+        }
+        const doc = await repo.get(handle, apiId, name);
+        return doc == null ? null : JSON.stringify(doc);
+    }));
     return { fileContents, fileNames };
 }
 
-// Engine-agnostic adapter: matches readAndParseFromDirectory's
+// Engine-agnostic adapter: matches the legacy directory reader's
 // "parsed JSON objects only" shape, but also stamps each entry's `name`
 // field from the Repo key so the frontend can resolve themes / movingUI
 // presets back. The legacy fs reader trusted each file's internal `.name`
@@ -211,49 +167,143 @@ async function namedDocsFromRepo(handle, bucket) {
     });
 }
 
-export async function buildSettingsResponse(request, { includePresetContents = true, includeQuickReplyPresets = true } = {}) {
+async function loadThemesForSettings(handle, { includeContents = true, selectedThemeName = '' } = {}) {
+    if (includeContents) {
+        const byName = new Map();
+        for (const builtinTheme of listBuiltinThemes()) {
+            byName.set(builtinTheme.name, builtinTheme);
+        }
+        const userThemes = await namedDocsFromRepo(handle, 'themes');
+        for (const userTheme of userThemes) {
+            if (userTheme?.name && !byName.has(userTheme.name)) {
+                byName.set(userTheme.name, userTheme);
+            }
+        }
+        return [...byName.values()].sort((a, b) => a.name.localeCompare(b.name));
+    }
+
+    const builtinNames = new Set(listBuiltinThemeNames());
+    const userEntries = await getNamedDocRepo().list(handle, 'themes');
+    const allNames = new Set(builtinNames);
+    for (const entry of userEntries) {
+        const name = entry?.key?.name;
+        if (typeof name === 'string' && name.length > 0) {
+            allNames.add(name);
+        }
+    }
+    const sortedNames = [...allNames].sort((a, b) => a.localeCompare(b));
+    let selectedDoc = null;
+    if (typeof selectedThemeName === 'string' && selectedThemeName) {
+        if (isBuiltinThemeName(selectedThemeName)) {
+            selectedDoc = getBuiltinTheme(selectedThemeName);
+        } else {
+            const raw = await getNamedDocRepo().get(handle, 'themes', selectedThemeName);
+            if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+                selectedDoc = typeof raw.name === 'string' && raw.name ? raw : { ...raw, name: selectedThemeName };
+            }
+        }
+    }
+    return sortedNames.map((name) => {
+        if (selectedDoc && selectedDoc.name === name) {
+            return selectedDoc;
+        }
+        return { name, builtin: builtinNames.has(name), _summary: true };
+    });
+}
+
+async function loadOrInitializeSettings(request) {
     const handle = request.user.profile.handle;
     let parsedSettings = await getSettingsRepo().get(handle);
 
     if (parsedSettings == null) {
         // Fresh user (or fresh-db user whose data hasn't been migrated yet)
         // — seed the empty doc through the Repo so future /get + /patch
-        // calls work, and so we never bomb out the bootstrap with a 500.
-        // The legacy fs-mode path used `existsSync(settings.json)` and an
-        // empty object on miss; mirror that here.
+        // calls work. A present but unparseable legacy file is not a fresh
+        // user; it must surface instead of being replaced with {}.
         const pathToSettings = path.join(request.user.directories.root, 'settings.json');
         if (fs.existsSync(pathToSettings)) {
-            // One-shot import from the user's existing fs file (covers the
-            // fs→db migration case, where a switch from `storage.mode: fs`
-            // to `sqlite`/`mysql`/`postgres` happens without running the
-            // `storage:migrate` script first).
-            try {
-                parsedSettings = JSON.parse(fs.readFileSync(pathToSettings, 'utf8'));
-                await getSettingsRepo().save(handle, parsedSettings);
-            } catch (err) {
-                console.warn(`Failed to import legacy settings.json for ${handle}; using empty defaults.`, err?.message || err);
-                parsedSettings = {};
-                await getSettingsRepo().save(handle, parsedSettings);
-            }
+            parsedSettings = JSON.parse(fs.readFileSync(pathToSettings, 'utf8'));
+            await getSettingsRepo().save(handle, parsedSettings);
         } else {
             parsedSettings = {};
             await getSettingsRepo().save(handle, parsedSettings);
         }
     }
+    await ensureLegacyThemesMigrated(handle);
+    const migrated = await getSettingsRepo().get(handle);
+    return migrated ?? parsedSettings;
+}
+
+async function loadOrInitializeSettingsReadEntry(request) {
+    const handle = request.user.profile.handle;
+    await ensureLegacyThemesMigrated(handle);
+    const existing = await getSettingsRepo().read(handle);
+    if (existing.exists) {
+        return { document: existing.value, cacheEntry: existing.cacheEntry ?? null };
+    }
+    const document = await loadOrInitializeSettings(request);
+    return { document, cacheEntry: null };
+}
+
+function buildSettingsDirectoryRepresentation({ account, document, cacheEntry }) {
+    const derivedKey = `settings-fields-dir:${account}`;
+    if (cacheEntry?.derived instanceof Map) {
+        const cached = cacheEntry.derived.get(derivedKey);
+        if (cached) {
+            return cached;
+        }
+    }
+    const { containers, values } = buildSettingsFieldStructure(document);
+    const fields = [...values.keys()]
+        .sort((a, b) => a.localeCompare(b))
+        .map((fieldPath) => ({
+            path: fieldPath,
+            etag: resolveJsonResourceRepresentation({
+                account,
+                resource: `settings:field:${fieldPath}`,
+                value: values.get(fieldPath),
+                cacheEntry,
+            }).etag,
+        }));
+    const directoryRepresentation = resolveJsonResourceRepresentation({
+        account,
+        resource: 'settings:fields',
+        value: { containers, fields },
+        cacheEntry,
+    });
+    if (cacheEntry?.derived instanceof Map) {
+        cacheEntry.derived.set(derivedKey, directoryRepresentation);
+    }
+    return directoryRepresentation;
+}
+
+export async function buildSettingsResponse(request, { includePresetContents = true, includeQuickReplyPresets = true, includeThemeContents = true } = {}) {
+    const handle = request.user.profile.handle;
+    const parsedSettings = await loadOrInitializeSettings(request);
     const settings = JSON.stringify(parsedSettings);
+    const selectedKoboldPreset = parsedSettings?.kai_settings?.preset_settings ?? parsedSettings?.preset_settings;
+    const selectedNovelPreset = parsedSettings?.preset_settings_novel;
+    const selectedOpenAIPreset = parsedSettings?.oai_settings?.global_preset_settings_openai
+        || parsedSettings?.oai_settings?.preset_settings_openai
+        || parsedSettings?.preset_settings_openai;
+    const selectedTextGenPreset = parsedSettings?.textgenerationwebui_settings?.preset;
 
     const { fileContents: novelai_settings, fileNames: novelai_setting_names }
-        = await presetsFromRepo(handle, 'novel');
+        = await presetsFromRepo(handle, 'novel', { includeContents: includePresetContents, selectedName: selectedNovelPreset });
     const { fileContents: openai_settings, fileNames: openai_setting_names }
-        = await presetsFromRepo(handle, 'openai');
+        = await presetsFromRepo(handle, 'openai', { includeContents: includePresetContents, selectedName: selectedOpenAIPreset });
     const { fileContents: textgenerationwebui_presets, fileNames: textgenerationwebui_preset_names }
-        = await presetsFromRepo(handle, 'textgenerationwebui');
+        = await presetsFromRepo(handle, 'textgenerationwebui', { includeContents: includePresetContents, selectedName: selectedTextGenPreset });
     const { fileContents: koboldai_settings, fileNames: koboldai_setting_names }
-        = await presetsFromRepo(handle, 'kobold');
+        = await presetsFromRepo(handle, 'kobold', { includeContents: includePresetContents, selectedName: selectedKoboldPreset });
 
     const world_names = await getWorldInfoRepo().listNames(handle);
 
-    const themes = await namedDocsFromRepo(handle, 'themes');
+    const selectedThemeName = parsedSettings?.power_user?.theme;
+    const themes = await loadThemesForSettings(handle, {
+        includeContents: includeThemeContents,
+        selectedThemeName,
+    });
     const movingUIPresets = await namedDocsFromRepo(handle, 'movingUI');
     const quickReplyPresets = includeQuickReplyPresets
         ? await namedDocsFromRepo(handle, 'quickReplies')
@@ -281,11 +331,6 @@ export async function buildSettingsResponse(request, { includePresetContents = t
     const sysprompt = syspromptEntries.map(stampedName);
     const reasoning = reasoningEntries.map(stampedName);
 
-
-    const selectedKoboldPreset = parsedSettings?.kai_settings?.preset_settings ?? parsedSettings?.preset_settings;
-    const selectedNovelPreset = parsedSettings?.preset_settings_novel;
-    const selectedOpenAIPreset = parsedSettings?.oai_settings?.preset_settings_openai ?? parsedSettings?.preset_settings_openai;
-    const selectedTextGenPreset = parsedSettings?.textgenerationwebui_settings?.preset;
 
     return {
         settings,
@@ -340,15 +385,16 @@ async function backupSettings() {
  * @param {string} handle User handle
  * @param {object} userDirectories Per-user directory map (from request.user.directories or getUserDirectories)
  * @param {boolean} preventDuplicates Skip when content matches the latest backup
+ * @param {ReturnType<typeof getSettingsRepo>} repo Repository owning this backup
  * @returns {Promise<void>}
  */
-async function backupUserSettings(handle, userDirectories, preventDuplicates) {
+async function backupUserSettings(handle, userDirectories, preventDuplicates, repo = getSettingsRepo()) {
     if (!fs.existsSync(userDirectories.root)) {
         return;
     }
     fs.mkdirSync(userDirectories.backups, { recursive: true });
 
-    const settingsDoc = await getSettingsRepo().get(handle);
+    const settingsDoc = await repo.get(handle);
     if (settingsDoc == null) return;
     const serialized = JSON.stringify(settingsDoc, null, 4);
 
@@ -395,6 +441,103 @@ function getLatestBackup(userDirectories, handle) {
 
 export const router = express.Router();
 
+async function isSettingsLeafPath(handle, segments) {
+    if (segments.length === 0 || segments.length > 2) {
+        return false;
+    }
+    if (segments[0] !== 'extension_settings') {
+        return segments.length === 1;
+    }
+    if (segments.length === 1) {
+        const field = await getSettingsRepo().getFieldType(handle, '/extension_settings');
+        return !field.exists || field.type !== 'object';
+    }
+    return true;
+}
+
+router.get('/fields', async function (request, response) {
+    try {
+        const account = request.user.profile.handle;
+        const { document, cacheEntry } = await loadOrInitializeSettingsReadEntry(request);
+        const representation = buildSettingsDirectoryRepresentation({ account, document, cacheEntry });
+        return sendPrivateRepresentation(request, response, representation);
+    } catch (error) {
+        if (error instanceof SyntaxError) {
+            return sendResourceReadError(response, {
+                code: 'invalid_resource',
+                resource: 'settings',
+                detail: 'Settings document is not valid JSON.',
+                status: 422,
+            });
+        }
+        console.error('Error reading settings field directory:', error);
+        return sendResourceReadError(response, {
+            code: 'read_failed',
+            resource: 'settings',
+            detail: 'Failed to read the settings field directory.',
+            status: 500,
+        });
+    }
+});
+
+router.get('/field', async function (request, response) {
+    const pointer = String(request.query?.path ?? '');
+    let segments;
+    try {
+        segments = decodeResourcePointer(pointer);
+    } catch (error) {
+        return sendResourceReadError(response, {
+            code: 'invalid_args',
+            resource: 'settings:field',
+            detail: error.message,
+            status: 400,
+        });
+    }
+    const handle = request.user.profile.handle;
+    try {
+        if (!await isSettingsLeafPath(handle, segments)) {
+            return sendResourceReadError(response, {
+                code: 'invalid_args',
+                resource: `settings:field:${pointer}`,
+                detail: 'Path is not a readable settings field.',
+                status: 400,
+            });
+        }
+        const field = await getSettingsRepo().getField(handle, pointer);
+        if (!field.exists) {
+            return sendResourceReadError(response, {
+                code: 'not_found',
+                resource: `settings:field:${pointer}`,
+                detail: 'Settings field does not exist.',
+                status: 404,
+            });
+        }
+        const representation = resolveJsonResourceRepresentation({
+            account: handle,
+            resource: `settings:field:${pointer}`,
+            value: field.value,
+            cacheEntry: field.cacheEntry ?? null,
+        });
+        return sendPrivateRepresentation(request, response, representation);
+    } catch (error) {
+        if (error instanceof SyntaxError) {
+            return sendResourceReadError(response, {
+                code: 'invalid_resource',
+                resource: `settings:field:${pointer}`,
+                detail: 'Settings document is not valid JSON.',
+                status: 422,
+            });
+        }
+        console.error('Error reading settings field:', error);
+        return sendResourceReadError(response, {
+            code: 'read_failed',
+            resource: `settings:field:${pointer}`,
+            detail: 'Failed to read the settings field.',
+            status: 500,
+        });
+    }
+});
+
 router.post('/patch', async function (request, response) {
     try {
         const operations = Array.isArray(request.body?.operations)
@@ -422,6 +565,10 @@ router.post('/patch', async function (request, response) {
         triggerAutoSave(handle, request.user.directories);
         return response.send({ result: 'ok', applied: operations.length });
     } catch (error) {
+        if (error instanceof StorageReadOnlyError) {
+            return response.status(503).send({ error: 'storage_read_only', message: error.message });
+        }
+        if (error instanceof ConflictError) return response.status(409).send({ code: error.code, details: error.details, error: error.message });
         if (error instanceof PatchTestFailedError || error instanceof PatchMissingParentError) {
             return response.status(409).send({
                 error: 'Settings patch test conflict.',
@@ -448,8 +595,15 @@ router.post('/save', async function (request, response) {
         triggerAutoSave(handle, request.user.directories);
         response.send({ result: 'ok' });
     } catch (err) {
+        if (err instanceof StorageReadOnlyError) {
+            return response.status(503).send({ error: 'storage_read_only', message: err.message });
+        }
+        if (err instanceof ConflictError) return response.status(409).send({ code: err.code, details: err.details, error: err.message });
         console.error(err);
-        response.send(err);
+        response.status(500).send({
+            error: 'Failed to save settings.',
+            details: String(err?.message || err),
+        });
     }
 });
 
@@ -467,6 +621,7 @@ router.post('/bootstrap', async (request, response) => {
         return response.send(await buildSettingsResponse(request, {
             includePresetContents: false,
             includeQuickReplyPresets: false,
+            includeThemeContents: false,
         }));
     } catch (e) {
         return response.sendStatus(500);
@@ -558,9 +713,16 @@ router.post('/restore-snapshot', getFileNameValidationFunction('name'), async (r
             return response.status(400).send({ error: 'Snapshot file is corrupt.' });
         }
         await getSettingsRepo().save(request.user.profile.handle, parsed);
+        invalidateLegacyThemeMigration(request.user.profile.handle);
 
         response.sendStatus(204);
     } catch (error) {
+        if (error instanceof StorageReadOnlyError) {
+            return response.status(503).send({ error: 'storage_read_only', message: error.message });
+        }
+        if (error instanceof ConflictError) {
+            return response.status(409).send({ code: error.code, details: error.details, error: error.message });
+        }
         console.error(error);
         response.sendStatus(500);
     }

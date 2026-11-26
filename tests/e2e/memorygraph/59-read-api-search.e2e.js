@@ -17,11 +17,10 @@
 //      (the data MG hands to the LLM each turn), proving the user-facing
 //      recall pipeline reaches the imported nodes.
 
-import { test, expect } from '@playwright/test';
-import { writeFileSync, mkdtempSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { test, expect } from '../../harness/playwright.js';
+import { writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { startServer, tearDownServer } from '../_lib/server.js';
+import { startServer } from '../../harness/server.js';
 import { startMockLLM } from '../_lib/mockLLM.js';
 import {
     bootstrapCustomBackend,
@@ -33,13 +32,13 @@ import {
     awaitMainUI,
     selectCharacterByName,
     sendMessageAndAwaitReply,
-    openExtensionsDrawer,
-    openInlineDrawer,
 } from '../_lib/page.js';
+import { importMgGraph, setMgSettings } from '../_lib/ui-mg-varops.js';
 
 let server, mock, importPath;
 
-test.beforeAll(async () => {
+test.beforeAll(async ({ workerResources }, testInfo) => {
+    const scope = await workerResources.scenario(testInfo.file);
     mock = await startMockLLM({
         scriptedReplies: [
             '*Seraphina folds the chart and meets your eyes.* "The lantern will hold."',
@@ -47,14 +46,14 @@ test.beforeAll(async () => {
             '*Seraphina exhales slowly.* "The drifters know the channel."',
         ],
     });
-    server = await startServer({ batchKey: 'memorygraph', scenarioId: 'read-api-search' });
+    server = await startServer({ scope, batchKey: 'memorygraph', scenarioId: 'read-api-search' });
     markOnboarded({ dataRoot: server.dataRoot });
     bootstrapCustomBackend({ dataRoot: server.dataRoot, baseURL: mock.baseURL });
     appendConnectionProfile({ dataRoot: server.dataRoot, baseURL: mock.baseURL });
     bootstrapVectorsBackend({ dataRoot: server.dataRoot, baseURL: mock.baseURL });
 
     // 10 records: 4 events, 3 character_sheets, 3 location_states.
-    const tmpDir = mkdtempSync(resolve(tmpdir(), 'mg-search-'));
+    const tmpDir = (await scope.directory('mg-search')).path;
     importPath = resolve(tmpDir, 'corpus.json');
     const nodes = {};
     const add = (i, type, title, fields) => {
@@ -118,36 +117,9 @@ test.beforeAll(async () => {
 });
 
 test.afterAll(async () => {
-    await tearDownServer(server);
+
     await mock?.stop();
 });
-
-async function enableMgViaCheckboxes(page) {
-    await openExtensionsDrawer(page);
-    await openInlineDrawer(page, 'memory_graph_settings').catch(() => {});
-    await page.evaluate(() => {
-        for (const id of ['luker_rpg_memory_enabled', 'luker_rpg_memory_auto_extraction_enabled']) {
-            const el = document.getElementById(id);
-            if (el && !el.checked) {
-                el.checked = true;
-                el.dispatchEvent(new Event('input', { bubbles: true }));
-                el.dispatchEvent(new Event('change', { bubbles: true }));
-            }
-        }
-    });
-}
-
-async function importBindLatest(page, filePath) {
-    await openExtensionsDrawer(page);
-    await openInlineDrawer(page, 'memory_graph_settings').catch(() => {});
-    await page.locator('#luker_rpg_memory_import').click();
-    await page.locator('#luker_rpg_memory_import_file').setInputFiles(filePath);
-    const popup = page.locator('.popup:visible').last();
-    await popup.waitFor({ state: 'visible', timeout: 10_000 });
-    await popup.locator('.popup-button-custom', { hasText: /Bind Latest|绑定最新/ }).first().click();
-    await popup.waitFor({ state: 'detached', timeout: 15_000 }).catch(() => {});
-    await page.waitForTimeout(500);
-}
 
 test.describe('#59 — MG seeded corpus surfaces in real recall flow (real send)', () => {
     test.setTimeout(180_000);
@@ -155,11 +127,12 @@ test.describe('#59 — MG seeded corpus surfaces in real recall flow (real send)
     test('after import, sending a real user turn drives recall that surfaces the seeded nodes', async ({ page }) => {
         await awaitMainUI(page, server.baseURL);
         await selectCharacterByName(page, 'Seraphina');
-        await enableMgViaCheckboxes(page);
+        await setMgSettings(page, { enabled: true, autoExtractionEnabled: true }, { closeAfter: true });
 
         // 1 turn so MG has a chat tail; then import the corpus.
         await sendMessageAndAwaitReply(page, 'The first watch begins. The lantern is steady.');
-        await importBindLatest(page, importPath);
+        await importMgGraph(page, importPath, { mode: 'bind-latest', closeAfter: true });
+        await page.waitForTimeout(500);
 
         // Visible candidates from the Layer-1 read API — these are what
         // the recall path picks from. The 10 imported nodes should all

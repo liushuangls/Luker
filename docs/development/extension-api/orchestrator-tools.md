@@ -4,7 +4,7 @@ Register tools that any orchestrator mode (loop, spec, agenda, director) can dis
 
 ## When to use this
 
-Your extension provides a capability that an orchestration agent could benefit from calling autonomously — a database query, a 3rd-party API fetch, a Stable Diffusion image generation, anything. If the user has the orchestrator extension loaded, your tool surfaces in their orchestration editor under **Custom tools → Extension (from other plugins)** and they enable or disable it per profile.
+Your extension provides a capability that an orchestration agent could benefit from calling autonomously — a database query, a 3rd-party API fetch, a Stable Diffusion image generation, anything. If the user has the orchestrator extension loaded, your tool surfaces under **Workbench → Orchestration → Setup → Custom tools** and they enable or disable it per profile.
 
 If the user doesn't have orchestrator loaded, your tool isn't lost — the register call is a silent no-op. Your extension stays functional standalone.
 
@@ -61,7 +61,6 @@ Inherited from SillyTavern:
 - `ctx.chat`, `ctx.characters`, `ctx.characterId`, `ctx.groups`, `ctx.groupId`, `ctx.name1`, `ctx.name2`
 - `ctx.eventSource`, `ctx.eventTypes` — runtime event bus
 - `ctx.getExtensionApi(name)` — published APIs of other extensions
-- `ctx.registerOrchestrationTool`, `ctx.bridgeSillyTavernTool`, … — same surface as this doc, mirrored on the context
 
 Mounted by the orchestration runtime (only present inside an active orchestration):
 
@@ -99,55 +98,57 @@ Returns `{ name, mode, description, displayName, hasSimulate, source }` for ever
 
 ## ST function tool bridge
 
-If your extension already uses SillyTavern's `registerFunctionTool` API, the user can bridge it via the orchestration editor's **Bridge SillyTavern tools…** picker. The bridged tool takes the name `st_<your tool name>` and defaults to `mode: 'write'`. No code changes are required on your side.
+If your extension already uses SillyTavern's `registerFunctionTool` API, the user can bridge it via **Workbench → Orchestration → Setup** using the **Bridge SillyTavern tools…** picker. The bridged tool takes the name `st_<your tool name>` and defaults to `mode: 'write'`. No code changes are required on your side.
 
 Wrapping with `registerOrchestrationTool` instead gives you control over mode and simulate semantics; otherwise the bridge is the zero-effort path. Picker labels and mode pickers are exposed through `listAvailableSillyTavernTools()` / `bridgeSillyTavernTool(name, { mode })` for callers that want to drive the bridge programmatically.
 
+## collectResolvedSkillsForOrchPreset(payload)
+
+Accepts a portable preset payload with `mode`, `name` and `profile`. Returns `Promise<Map<string, {scope: object, names: string[]}>>`: the skills visible to the preset's agents, grouped by source scope, with sorted unique names. Character-scoped skills are excluded. Invalid payloads return an empty map.
+
 ## Per-character override accessors
 
-Alongside the tool-registration surface, the `'orchestrator'` extension api publishes accessors plus a write helper that other plugins use to read or pin a per-character orchestration override. CardApp's `ctx.getOrchestratorOverride` / `setOrchestratorOverride` / `clearOrchestratorOverride` and the CardApp Studio tools `character_get_orchestrator` / `character_update_orchestrator` / `character_clear_orchestrator` go through this surface.
+Alongside the tool-registration surface, the `'orchestrator'` extension api publishes accessors and write helpers that other plugins use to read or switch a character's orchestration presets. CardApp's `ctx.getOrchestratorOverride` / `setOrchestratorOverride` / `clearOrchestratorOverride` and the CardApp Studio tools `character_get_orchestrator` / `character_update_orchestrator` / `character_clear_orchestrator` go through this surface.
 
 ```js
 const orch = ctx.getExtensionApi('orchestrator');
 if (!orch) { /* orchestrator not installed */ return; }
 
-const override = orch.getCharacterOverrideByAvatar(ctx, avatar);
-const charIndex = orch.getCharacterIndexByAvatar(ctx, avatar);
-const prev = orch.getCharacterExtensionDataByAvatar(ctx, avatar);
-
-const next = orch.normalizeCharacterOverrideMode({ ...override, mode: 'agenda' });
-await orch.persistOrchestratorCharacterExtension(ctx, charIndex, { ...prev, override: next });
-
-// Realign extension_settings.orchestrator.executionMode so the dispatcher
-// picks the override branch on the next generation. Without this an
-// override that switches modes is silently ignored.
-orch.applyCharacterExecutionModeForAvatar(ctx, ctx.extensionSettings?.orchestrator, avatar);
+const mode = orch.getCharacterSavedExecutionModeByAvatar(ctx, avatar);
+if (mode) {
+    const result = await orch.setCharacterActivePresetForSavedMode(
+        ctx, ctx.extensionSettings?.orchestrator, avatar, 'preset_id_from_the_card_library',
+    );
+    // result: { ok: true, mode } | { ok: false, mode, reason }
+}
 ```
 
 | Method | Purpose |
 | --- | --- |
-| `getCharacterOverrideByAvatar(ctx, avatar)` | Read the raw `character.data.extensions.orchestrator.override` payload for the character with that avatar; `null` when absent. |
+| `getCharacterSavedExecutionModeByAvatar(ctx, avatar)` | Execution mode the card pins: `override.mode` when the card has a preset library for that mode, otherwise the first mode with a library; `''` when the card has none. |
+| `getRuntimePresetScope(ctx, avatar, mode)` | `'character'` when the card's active slot for `mode` points at a preset in its library, otherwise `'global'`. |
+| `getCharacterActivePresetId(ctx, avatar, mode)` | The card's active preset id for `mode`; `''` when the slot is empty or points at a missing preset. |
+| `setCharacterActivePresetForSavedMode(ctx, settings, avatar, presetId)` | Switch the card's active preset for its saved mode, save the card and realign `settings.executionMode`. `presetId` is an id from the card library of that mode, or `''` to run the global active preset while keeping the card library. Resolves `{ ok: true, mode }` or `{ ok: false, mode, reason }`; `reason` is one of `character_not_found`, `no_saved_mode`, `preset_not_found`, `set_failed`, `persist_failed`. |
 | `getCharacterIndexByAvatar(ctx, avatar)` | Resolve the character index needed by `persistOrchestratorCharacterExtension`. Returns `-1` when not found. |
-| `getCharacterExtensionDataByAvatar(ctx, avatar)` | Read the full `character.data.extensions.orchestrator` blob (override + siblings). Spread this when writing so unrelated subkeys survive. |
-| `normalizeCharacterOverrideMode(override)` | Pin `override.mode` from the present sub-payload (`spec` / `agenda` / `loop` / `director`) and the freshest `updatedAt`. Mutates and returns the override. |
+| `getCharacterExtensionDataByAvatar(ctx, avatar)` | Read the full `character.data.extensions.orchestrator` blob. Spread this when writing so unrelated subkeys survive. |
 | `applyCharacterExecutionModeForAvatar(ctx, settings, avatar)` | Re-sync `settings.executionMode` to the per-character saved mode. Returns `true` if it changed. |
-| `persistOrchestratorCharacterExtension(ctx, characterIndex, modulePayload)` | Persist the full `extensions.orchestrator` blob via `ctx.writeExtensionField`. Pass `null` as `modulePayload` to delete the blob. Returns `true` on success. |
+| `persistOrchestratorCharacterExtension(ctx, characterIndex, modulePayload)` | Persist the full `extensions.orchestrator` blob via `ctx.writeExtensionField`. Pass `null` as `modulePayload` to delete the blob. Returns `true` on HTTP success and `false` for a missing character, HTTP failure or network exception. |
 
-These accessors only touch the character card; they never mutate the global orchestration settings.
+Apart from `settings.executionMode`, which `applyCharacterExecutionModeForAvatar` and `setCharacterActivePresetForSavedMode` realign, these accessors only touch the character card.
 
-## Iter-studio skill tool catalog
+## Shared skill tool catalog
 
-The orchestrator's iter-studio popup uses a set of skill-management tools (inventory inspection, authoring, policy binding, migration helpers) that other iter-studio-style popups can splice into their own tool catalogs. Properties on the published extension api expose the catalog:
+`context.iterationLibrary.tools` (`public/scripts/iteration-library/tools/skill-iter-studio.js`) provides the shared skill-management tools (inventory inspection, authoring, policy binding, migration helpers) used by Workbench's **Orchestration** and **Preset** iteration targets:
 
-| Property | Type | Purpose |
+| Export | Type | Purpose |
 | --- | --- | --- |
-| `SKILL_ITER_STUDIO_TOOL_DEFS` | `readonly array` | OpenAI-shape tool definitions (the `skill_*` tools the orchestrator iter-studio exposes). Filter by `function.name` to pick the subset your popup wants. |
+| `SKILL_ITER_STUDIO_TOOL_DEFS` | `readonly array` | OpenAI-shape tool definitions (`skill_*` tools). Filter by `function.name` to pick the subset your target needs. |
 | `isSkillIterStudioTool(name)` | `(string) => boolean` | Predicate that classifies a tool-call name as one of the skill tools. |
 | `runSkillIterStudioTool(call, mutationCtx)` | `async ({name, args}, {getWorkingProfile}) => result` | Dispatcher for one skill tool call. Pure inventory / authoring / migration handlers ignore `mutationCtx`; policy-binding handlers (`skill_bind_to_agent` / `skill_unbind_from_agent` / `skill_set_mode_defaults` / `skill_replace_in_systemprompt`) require `getWorkingProfile()` to return a mutable orchestrator working profile. |
 
-The CPA iteration studio consumes this surface to splice the profile-independent skill tools into its preset iter-studio (see `completion-preset-assistant/cpa-iteration/tools.js`). Sibling popups that don't have an orchestrator working profile pass `{ getWorkingProfile: () => null }` and only expose the profile-independent handlers.
+Workbench's `preset` target (`public/scripts/workbench/targets/preset-tools.js`) consumes this surface with `{ getWorkingProfile: () => null }` to expose the profile-independent handlers, while `orchestrator/lens/iterate-target.js` supplies `getWorkingProfile: () => live`.
 
-
+## Example — memory-graph
 
 The memory-graph extension ships its read and write tools through this API. The pattern is:
 
@@ -168,6 +169,6 @@ export function registerMemoryGraphOrchestrationTools() {
 
 ## Related
 
-- [Custom Tools (user docs)](/features/orchestrator/custom-tools) — what users see and how the channels (extension / SillyTavern bridge / handwritten) are presented in the orchestration editor
+- [Custom Tools (user docs)](/features/orchestrator/custom-tools) — what users see and how the channels (extension / SillyTavern bridge / handwritten) are presented under **Workbench → Orchestration → Setup**
 - [Plugin Integration](./plugin-integration.md) — the broader extension API registry that publishes `'orchestrator'` alongside other extension entry points
 - [Memory Graph Extension API](./memory-graph.md) — reference consumer of this API

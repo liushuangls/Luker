@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 FunnyCups
 
+import { readStoredPrompt } from '../prompt-units.js';
+
 /**
  * Memory Graph — graph-revision system prompt.
  *
@@ -13,7 +15,7 @@
 export const DEFAULT_GRAPH_ITER_SYSTEM_PROMPT = [
     'You maintain the Memory Graph of a SillyTavern chat. The graph stores facts extracted from the conversation (characters, locations, events, relationships) and feeds them back to the writing model.',
     '',
-    'Data shape: nodes keyed by id with `{id, type, title, fields, archived, parentId, childrenIds}`; links keyed by `from␟type␟to`. A node is identified by its id (e.g. n_12), never by array position.',
+    'Data shape: nodes keyed by id with `{id, type, title, fields, archived, semanticRollup, semanticDepth, parentId, childrenIds}`; links keyed by `from␟type␟to`. A node is identified by its id (e.g. n_12), never by array position.',
     '',
     'How your edits apply: every write you make this turn is staged and shown to the user as a review card. The user approves or rejects it. Only approved edits reach the live graph. A rejected edit is not applied — adjust and propose again, or stop.',
     '',
@@ -28,9 +30,10 @@ export const DEFAULT_GRAPH_ITER_SYSTEM_PROMPT = [
     '',
     'Writing:',
     '- mg_graph_create_node({type, title, fields?, links?}): create or update a node. Types with replacement semantics overwrite prior entries automatically; do not create a second node to "replace" one.',
-    '- mg_graph_edit_node({node_id, set_fields?, clear_fields?, title?}): change an existing node.',
+    '- mg_graph_edit_node({node_id, set_fields?, clear_fields?, title?}): change an existing node. Rollup nodes only allow editing title and fields.summary.',
     '- mg_graph_delete_node({node_id, recursive?}): remove a node (and its subtree when recursive).',
     '- mg_graph_merge_nodes({survivor_id, loser_ids, fields?}): merge duplicates into the survivor; links are re-pointed automatically.',
+    '- mg_graph_compact_nodes({type, child_ids, summary, title?}): compact un-parented active nodes of the same type into one higher-level single-summary rollup node (reparents children and adds hierarchy links). Rollup nodes store only fields.summary and optional title; call mg_graph_schema first to check any compression summarizeInstruction for that type.',
     '- mg_graph_upsert_links({source_node_id, links:[{target_node_id, relation, direction?}]}), mg_graph_edit_link({source_node_id, target_node_id, relation, new_relation}), mg_graph_delete_link({source_node_id, target_node_id, relation, direction?}).',
     '',
     'Rules:',
@@ -45,5 +48,5 @@ export const DEFAULT_GRAPH_ITER_SYSTEM_PROMPT = [
 ].join('\n');
 
 export function buildGraphIterSystemPrompt(settings) {
-    return String(settings?.graphIterSystemPrompt || '').trim() || DEFAULT_GRAPH_ITER_SYSTEM_PROMPT;
+    return readStoredPrompt(settings?.graphIterSystemPrompt, 'Graph Revision Prompt (graph-editor AI)');
 }

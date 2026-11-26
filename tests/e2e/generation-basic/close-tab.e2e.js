@@ -25,8 +25,8 @@
 // and even if the WS replay itself worked, any downstream code that
 // reads `job.text` (e.g. the recovery preview) would show empty.
 
-import { test, expect } from '@playwright/test';
-import { startServer, tearDownServer } from '../_lib/server.js';
+import { test, expect } from '../../harness/playwright.js';
+import { startServer } from '../../harness/server.js';
 import { startMockLLM } from '../_lib/mockLLM.js';
 import { bootstrapCustomBackend, appendConnectionProfile, markOnboarded } from '../_lib/fixtures.js';
 import { awaitMainUI, selectCharacterByName } from '../_lib/page.js';
@@ -41,19 +41,20 @@ const SCRIPTED_REPLY = CHUNKS.join(' ');
 // most of the stream ahead of us on Tab B.
 const CHUNK_DELAY_MS = 500;
 
-test.beforeAll(async () => {
+test.beforeAll(async ({ workerResources }, testInfo) => {
+    const scope = await workerResources.scenario(testInfo.file);
     mock = await startMockLLM({
         scriptedReplies: [SCRIPTED_REPLY],
         streamChunkDelayMs: CHUNK_DELAY_MS,
     });
-    server = await startServer({ batchKey: 'generation', scenarioId: 'close-tab' });
+    server = await startServer({ scope, batchKey: 'generation', scenarioId: 'close-tab' });
     markOnboarded({ dataRoot: server.dataRoot });
     bootstrapCustomBackend({ dataRoot: server.dataRoot, baseURL: mock.baseURL });
     appendConnectionProfile({ dataRoot: server.dataRoot, baseURL: mock.baseURL });
 });
 
 test.afterAll(async () => {
-    await tearDownServer(server);
+
     await mock?.stop();
 });
 
@@ -191,7 +192,7 @@ test('generation-basic: closing the tab mid-stream leaves the job running; a fre
             // Bound the wait: 20 chunks × chunkDelayMs + generous slack.
             const budgetMs = expectedChunks * chunkDelayMs + 15_000;
             const timer = setTimeout(() => {
-                try { ws.close(); } catch {}
+                try { ws.close(); } catch { /* ignore */ }
                 resolve({ error: 'timeout', received, seqCount, ended });
             }, budgetMs);
             ws.onopen = () => {
@@ -210,15 +211,15 @@ test('generation-basic: closing the tab mid-stream leaves the job running; a fre
                     try {
                         const decoded = atob(msg.data);
                         received += decoded;
-                    } catch {}
+                    } catch { /* ignore */ }
                 } else if (msg.type === 'end') {
                     ended = true;
                     clearTimeout(timer);
-                    try { ws.close(); } catch {}
+                    try { ws.close(); } catch { /* ignore */ }
                     resolve({ received, seqCount, ended });
                 } else if (msg.type === 'error') {
                     clearTimeout(timer);
-                    try { ws.close(); } catch {}
+                    try { ws.close(); } catch { /* ignore */ }
                     resolve({ error: msg.code || 'ws-error', message: msg.message, received, seqCount, ended });
                 }
             };
@@ -247,7 +248,7 @@ test('generation-basic: closing the tab mid-stream leaves the job running; a fre
     const postJob = await pageB.evaluate(async ({ requestId }) => {
         const scriptMod = await import('/script.js');
         const headers = scriptMod.getRequestHeaders();
-        const resp = await fetch(`/api/backends/chat-completions/jobs/status`, {
+        const resp = await fetch('/api/backends/chat-completions/jobs/status', {
             method: 'POST',
             credentials: 'same-origin',
             headers,

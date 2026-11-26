@@ -37,8 +37,8 @@
 //      (dispatch actually ran) and a WebSocket to /api/ws-delivery was
 //      opened (payload came via WS).
 
-import { test, expect } from '@playwright/test';
-import { startServer, tearDownServer } from '../_lib/server.js';
+import { test, expect } from '../../harness/playwright.js';
+import { startServer } from '../../harness/server.js';
 import { startMockLLM } from '../_lib/mockLLM.js';
 import { bootstrapCustomBackend, appendConnectionProfile, markOnboarded } from '../_lib/fixtures.js';
 import { awaitMainUI } from '../_lib/page.js';
@@ -47,16 +47,17 @@ let server, mock;
 
 const IFRAME_REPLY = 'This reply arrived at an iframe fetch caller.';
 
-test.beforeAll(async () => {
+test.beforeAll(async ({ workerResources }, testInfo) => {
+    const scope = await workerResources.scenario(testInfo.file);
     mock = await startMockLLM({ scriptedReplies: [IFRAME_REPLY] });
-    server = await startServer({ batchKey: 'generation', scenarioId: 'iframe-fetch-proxy' });
+    server = await startServer({ scope, batchKey: 'generation', scenarioId: 'iframe-fetch-proxy' });
     markOnboarded({ dataRoot: server.dataRoot });
     bootstrapCustomBackend({ dataRoot: server.dataRoot, baseURL: mock.baseURL });
     appendConnectionProfile({ dataRoot: server.dataRoot, baseURL: mock.baseURL });
 });
 
 test.afterAll(async () => {
-    await tearDownServer(server);
+
     await mock?.stop();
 });
 
@@ -185,7 +186,7 @@ test('generation-basic: iframe-scoped fetch to /generate is proxied through ws-d
     // Mock LLM saw exactly one upstream chat call from the iframe (no
     // double-dispatch, no short-circuit).
     const chatCalls = mock.requests.filter(r => (r.url || '').includes('/chat/completions'));
-    expect(chatCalls.length, `mock LLM should have received 1 iframe-triggered chat call; got ${chatCalls.length}`).toBe(1);
+    expect(chatCalls, `mock LLM should have received 1 iframe-triggered chat call; got ${chatCalls.length}`).toHaveLength(1);
 
     // The /generate HTTP call we care about must be in the observed list
     // (the awaitMainUI may fire probes too — we only require ours landed).

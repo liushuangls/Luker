@@ -2,7 +2,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { runMigrations } from './schema-runner.js';
 
-export const CURRENT_SCHEMA_VERSION = 1;
+export const CURRENT_SCHEMA_VERSION = 2;
 
 // Postgres 16 schema mirroring sqlite-schema.js / mysql-schema.js. Key dialect
 // choices:
@@ -71,7 +71,7 @@ export async function initSchema(pool) {
         migrationsDir: MIGRATIONS_DIR,
         readVersion: async () => {
             const r = await pool.query(
-                `SELECT value FROM _storage_meta WHERE "key" = 'schema_version'`,
+                'SELECT value FROM _storage_meta WHERE "key" = \'schema_version\'',
             );
             return r.rows.length === 0 ? 0 : Number(r.rows[0].value);
         },

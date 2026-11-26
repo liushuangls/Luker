@@ -22,10 +22,10 @@
 //     "split + merge preserves the message stream", not "header is
 //     identical".
 
-import { test, expect } from '@playwright/test';
+import { test, expect } from '../../harness/playwright.js';
 import { resolve } from 'node:path';
 import { readFileSync } from 'node:fs';
-import { startServer, tearDownServer } from '../_lib/server.js';
+import { startServer } from '../../harness/server.js';
 import { startMockLLM } from '../_lib/mockLLM.js';
 import { markOnboarded, bootstrapCustomBackend, appendConnectionProfile } from '../_lib/fixtures.js';
 import {
@@ -45,20 +45,21 @@ import {
 
 let server, mock;
 
-test.beforeAll(async () => {
+test.beforeAll(async ({ workerResources }, testInfo) => {
+    const scope = await workerResources.scenario(testInfo.file);
     mock = await startMockLLM({ scriptedReplies: [
         '*Seraphina folds the chart edge under a brass weight.* "r0: the swell is rising."',
         '*Seraphina taps the compass glass twice.* "r1: north-by-east, steady."',
         '*Seraphina lowers the spyglass onto the chart.* "r2: the reef is masked tonight."',
     ] });
-    server = await startServer({ batchKey: 'chat', scenarioId: 'split-merge-roundtrip' });
+    server = await startServer({ scope, batchKey: 'chat', scenarioId: 'split-merge-roundtrip' });
     markOnboarded({ dataRoot: server.dataRoot });
     bootstrapCustomBackend({ dataRoot: server.dataRoot, baseURL: mock.baseURL });
     appendConnectionProfile({ dataRoot: server.dataRoot, baseURL: mock.baseURL });
 });
 
 test.afterAll(async () => {
-    await tearDownServer(server);
+
     await mock?.stop();
 });
 
@@ -81,7 +82,7 @@ test.describe('#21 — split then merge back yields byte-equal message body', ()
         const chatsDir = resolve(server.dataRoot, 'default-user', 'chats', avatarFolder);
         const sourcePath = resolve(chatsDir, `${sourceChatId}.jsonl`);
         const sourceLines = readFileSync(sourcePath, 'utf-8').trim().split('\n');
-        expect(sourceLines.length, `expected 1 header + 7 messages; got ${sourceLines.length}`).toBe(8);
+        expect(sourceLines, `expected 1 header + 7 messages; got ${sourceLines.length}`).toHaveLength(8);
         const sourceBody = sourceLines.slice(1).map(l => JSON.parse(l));
 
         // Split into three parts. The split dialog initial-point default
@@ -113,10 +114,10 @@ test.describe('#21 — split then merge back yields byte-equal message body', ()
         // after index 0).
         const mergedPath = resolve(chatsDir, `${mergedName}.jsonl`);
         const mergedLines = readFileSync(mergedPath, 'utf-8').trim().split('\n');
-        expect(mergedLines.length, `expected 1 header + ${sourceBody.length} messages; got ${mergedLines.length}`)
-            .toBe(1 + sourceBody.length);
+        expect(mergedLines, `expected 1 header + ${sourceBody.length} messages; got ${mergedLines.length}`)
+            .toHaveLength(1 + sourceBody.length);
         const mergedBody = mergedLines.slice(1).map(l => JSON.parse(l));
-        expect(mergedBody.length).toBe(sourceBody.length);
+        expect(mergedBody).toHaveLength(sourceBody.length);
         for (let i = 0; i < sourceBody.length; i++) {
             expect(mergedBody[i]).toEqual(sourceBody[i]);
         }

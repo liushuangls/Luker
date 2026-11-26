@@ -1,11 +1,32 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+import express from 'express';
+import supertest from 'supertest';
 import {
+    router as inspectorRouter,
     startInspection,
     completeInspection,
     completeInspectionFromStream,
     cleanupExpiredEntries,
     getBufferForHandle,
+    resolveEffectiveApiKey,
+    startEmbeddingInspection,
+    startImageInspection,
+    completeEmbeddingInspection,
+    failEmbeddingInspection,
+    failInspection,
+    abortInspectionByJobId,
+    abortInspectionEntry,
+    getInspectionAbortSignal,
+    getAbortKind,
 } from '../src/request-inspector.js';
+import {
+    TRANSIENT_SESSION_HEADER,
+    closeTransientSession,
+    createTransientSession,
+} from '../src/transient-sessions.js';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { currentScopeForResources } from './harness/storage-scope.js';
 
 // Each test gets a unique handle so the module-level ring buffer stays
 // isolated between cases; findEntry() keys on handle + __inspectorId.
@@ -158,7 +179,10 @@ describe('request-inspector: 200-but-error detection', () => {
             startInspection(req);
             completeInspectionFromStream(
                 req,
-                [JSON.stringify({ choices: [{ delta: { content: 'ok' } }] })],
+                [
+                    JSON.stringify({ choices: [{ delta: { content: 'ok' }, finish_reason: 'stop' }] }),
+                    '[DONE]',
+                ],
                 'ok',
             );
 
@@ -185,22 +209,38 @@ describe('request-inspector: 200-but-error detection', () => {
             expect(e.error).toBe('upstream timeout');
         });
 
-        test('non-JSON frames and [DONE] sentinel do not trip false positives', () => {
-            const req = newRequest();
-            startInspection(req);
+        test('[DONE] sentinel completes cleanly while malformed non-JSON frames fail inspection with parseError', () => {
+            const okReq = newRequest();
+            startInspection(okReq);
             completeInspectionFromStream(
-                req,
+                okReq,
                 [
                     JSON.stringify({ choices: [{ delta: { content: 'a' } }] }),
                     '[DONE]',
-                    'garbage-not-json',
                 ],
                 'a',
             );
+            const okEntry = getEntry(okReq);
+            expect(okEntry.status).toBe('success');
+            expect(okEntry.error).toBe('');
+            expect(okEntry.responseText).toBe('a');
 
-            const e = getEntry(req);
-            expect(e.status).toBe('success');
-            expect(e.error).toBe('');
+            const badReq = newRequest();
+            startInspection(badReq);
+            completeInspectionFromStream(
+                badReq,
+                [
+                    JSON.stringify({ choices: [{ delta: { content: 'a' } }] }),
+                    'garbage-not-json',
+                    '[DONE]',
+                ],
+                'a',
+            );
+            const badEntry = getEntry(badReq);
+            expect(badEntry.status).toBe('error');
+            expect(badEntry.parseError).toMatchObject({ protocol: 'openai-chat', stage: 'json' });
+            expect(badEntry.rawDiagnostic?.events).toContain('garbage-not-json');
+            expect(badEntry.responseText).toBe('');
         });
     });
 });
@@ -374,7 +414,7 @@ describe('request-inspector: openai_responses support', () => {
         expect(entry.usage.cache_write).toBe(45);
         expect(entry.responseText).toBe('Hello world!');
         expect(entry.responseParts).toEqual([
-            { type: 'reasoning', kind: 'text', text: 'Hmm...' },
+            { type: 'reasoning', kind: 'thinking', text: 'Hmm...' },
             { type: 'text', text: 'Hello world!' },
         ]);
         expect(entry.finishReason).toBe('stop');
@@ -454,7 +494,7 @@ describe('request-inspector: openai_responses support', () => {
 
         const entry = getEntry(req);
         expect(entry.finishReason).toBe('content_filter');
-        expect(entry.nativeFinishReason).toBe('incomplete');
+        expect(entry.nativeFinishReason).toBe('content_filter');
     });
 
     test('streaming incomplete with content_filter reason maps to content_filter', () => {
@@ -470,7 +510,7 @@ describe('request-inspector: openai_responses support', () => {
 
         const entry = getEntry(req);
         expect(entry.finishReason).toBe('content_filter');
-        expect(entry.nativeFinishReason).toBe('incomplete');
+        expect(entry.nativeFinishReason).toBe('content_filter');
     });
 
     test('streaming incomplete without content_filter reason still maps to length', () => {
@@ -486,7 +526,423 @@ describe('request-inspector: openai_responses support', () => {
 
         const entry = getEntry(req);
         expect(entry.finishReason).toBe('length');
-        expect(entry.nativeFinishReason).toBe('incomplete');
+        expect(entry.nativeFinishReason).toBe('max_output_tokens');
+    });
+});
+
+describe('request-inspector: resolveEffectiveApiKey', () => {
+    test('no headers → falls back to resolved key', () => {
+        expect(resolveEffectiveApiKey({}, 'stored-key')).toBe('stored-key');
+        expect(resolveEffectiveApiKey(undefined, 'stored-key')).toBe('stored-key');
+    });
+
+    test('Authorization Bearer overrides fallback and strips the prefix', () => {
+        expect(resolveEffectiveApiKey({ 'Authorization': 'Bearer proxy-key' }, 'stored-key')).toBe('proxy-key');
+    });
+
+    test('header lookup is case-insensitive', () => {
+        expect(resolveEffectiveApiKey({ 'authorization': 'Bearer proxy-key' }, 'stored-key')).toBe('proxy-key');
+        expect(resolveEffectiveApiKey({ 'X-API-KEY': 'proxy-key' }, 'stored-key', ['x-api-key'])).toBe('proxy-key');
+    });
+
+    test('preferred header order decides between competing credential headers', () => {
+        const headers = { 'Authorization': 'Bearer auth-key', 'x-api-key': 'x-key' };
+        expect(resolveEffectiveApiKey(headers, 'stored-key', ['x-api-key'])).toBe('x-key');
+        expect(resolveEffectiveApiKey(headers, 'stored-key', ['authorization'])).toBe('auth-key');
+    });
+
+    test('non-Bearer credential values are returned verbatim', () => {
+        expect(resolveEffectiveApiKey({ 'Authorization': 'Basic dXNlcjpwYXNz' }, 'stored-key')).toBe('Basic dXNlcjpwYXNz');
+    });
+
+    test('present-but-empty header wins over fallback (nothing goes on the wire)', () => {
+        expect(resolveEffectiveApiKey({ 'Authorization': '' }, 'stored-key')).toBe('');
+    });
+
+    test('null header value is treated as absent', () => {
+        expect(resolveEffectiveApiKey({ 'Authorization': null }, 'stored-key')).toBe('stored-key');
+    });
+
+    test('preferred headers absent → falls back to resolved key', () => {
+        expect(resolveEffectiveApiKey({ 'X-Custom': 'yes' }, 'stored-key')).toBe('stored-key');
+    });
+});
+
+describe('request-inspector: reasoning_details accumulation and dedup', () => {
+    test('streaming merges consecutive reasoning.text fragments and drops the duplicated reasoning string', () => {
+        const req = newRequest('custom');
+        startInspection(req);
+
+        const events = [
+            'data: {"choices":[{"delta":{"reasoning":"Let","reasoning_details":[{"type":"reasoning.text","text":"Let","format":"anthropic-claude-v1","index":0}]}}]}',
+            'data: {"choices":[{"delta":{"reasoning":" me","reasoning_details":[{"type":"reasoning.text","text":" me","format":"anthropic-claude-v1","index":0}]}}]}',
+            'data: {"choices":[{"delta":{"reasoning":" think.","reasoning_details":[{"type":"reasoning.text","text":" think.","signature":"sig-abc","format":"anthropic-claude-v1","index":0}]},"finish_reason":"stop"}]}',
+        ];
+
+        completeInspectionFromStream(req, events);
+
+        const entry = getEntry(req);
+        expect(entry.responseParts).toEqual([
+            {
+                type: 'reasoning',
+                kind: 'details',
+                details: [{
+                    type: 'reasoning.text',
+                    text: 'Let me think.',
+                    signature: 'sig-abc',
+                    format: 'anthropic-claude-v1',
+                    index: 0,
+                }],
+            },
+        ]);
+    });
+
+    test('streaming keeps the reasoning string when it differs from the details text', () => {
+        const req = newRequest('custom');
+        startInspection(req);
+
+        const events = [
+            'data: {"choices":[{"delta":{"reasoning":"abc","reasoning_details":[{"type":"reasoning.text","text":"ab","format":"anthropic-claude-v1","index":0}]}}]}',
+            'data: {"choices":[{"delta":{"reasoning_details":[{"type":"reasoning.text","text":"X","index":0}]},"finish_reason":"stop"}]}',
+        ];
+
+        completeInspectionFromStream(req, events);
+
+        const entry = getEntry(req);
+        expect(entry.responseParts).toEqual([
+            { type: 'reasoning', kind: 'text', text: 'abc' },
+            {
+                type: 'reasoning',
+                kind: 'details',
+                details: [{
+                    type: 'reasoning.text',
+                    text: 'abX',
+                    format: 'anthropic-claude-v1',
+                    index: 0,
+                }],
+            },
+        ]);
+    });
+
+    test('streaming keeps same-type runs separate across other types; encrypted entries stay discrete', () => {
+        const req = newRequest('custom');
+        startInspection(req);
+
+        const events = [
+            'data: {"choices":[{"delta":{"reasoning_details":[{"type":"reasoning.text","text":"a","format":"anthropic-claude-v1","index":0},{"type":"reasoning.text","text":"b","index":0},{"type":"reasoning.encrypted","id":"rs_1","data":"blob-1","format":"openai-responses-v1","index":0},{"type":"reasoning.encrypted","id":"rs_2","data":"blob-2","index":0},{"type":"reasoning.text","text":"c","index":0},{"type":"reasoning.summary","summary":"s1","format":"openai-responses-v1","index":0},{"type":"reasoning.summary","summary":"s2","index":0}]},"finish_reason":"stop"}]}',
+        ];
+
+        completeInspectionFromStream(req, events);
+
+        const entry = getEntry(req);
+        expect(entry.responseParts).toEqual([
+            {
+                type: 'reasoning',
+                kind: 'details',
+                details: [
+                    { type: 'reasoning.text', text: 'ab', format: 'anthropic-claude-v1', index: 0 },
+                    { type: 'reasoning.encrypted', id: 'rs_1', data: 'blob-1', format: 'openai-responses-v1', index: 0 },
+                    { type: 'reasoning.encrypted', id: 'rs_2', data: 'blob-2', index: 0 },
+                    { type: 'reasoning.text', text: 'c', index: 0 },
+                    { type: 'reasoning.summary', summary: 's1s2', format: 'openai-responses-v1', index: 0 },
+                ],
+            },
+        ]);
+    });
+
+    test('streaming keeps a standalone reasoning text part when no details are present', () => {
+        const req = newRequest('custom');
+        startInspection(req);
+
+        completeInspectionFromStream(req, ['data: {"choices":[{"delta":{"reasoning":"plain thought"},"finish_reason":"stop"}]}']);
+
+        const entry = getEntry(req);
+        expect(entry.responseParts).toEqual([
+            { type: 'reasoning', kind: 'text', text: 'plain thought' },
+        ]);
+    });
+
+    test('non-streaming payload drops the duplicated reasoning string when details carry the same text', () => {
+        const req = newRequest('custom');
+        startInspection(req);
+
+        const payload = {
+            choices: [{
+                message: {
+                    reasoning: 'dup',
+                    reasoning_details: [
+                        { type: 'reasoning.text', text: 'du' },
+                        { type: 'reasoning.text', text: 'p' },
+                    ],
+                },
+            }],
+        };
+
+        completeInspection(req, payload);
+
+        const entry = getEntry(req);
+        expect(entry.responseParts).toEqual([
+            {
+                type: 'reasoning',
+                kind: 'details',
+                details: [
+                    { type: 'reasoning.text', text: 'du' },
+                    { type: 'reasoning.text', text: 'p' },
+                ],
+            },
+        ]);
+    });
+
+    test('non-streaming payload keeps a differing reasoning string alongside details', () => {
+        const req = newRequest('custom');
+        startInspection(req);
+
+        const payload = {
+            choices: [{
+                message: {
+                    reasoning: 'other',
+                    reasoning_details: [{ type: 'reasoning.text', text: 'dup' }],
+                },
+            }],
+        };
+
+        completeInspection(req, payload);
+
+        const entry = getEntry(req);
+        expect(entry.responseParts).toEqual([
+            { type: 'reasoning', kind: 'text', text: 'other' },
+            {
+                type: 'reasoning',
+                kind: 'details',
+                details: [{ type: 'reasoning.text', text: 'dup' }],
+            },
+        ]);
+    });
+});
+
+describe('request-inspector: abort', () => {
+    test('startInspection records the generation job id', () => {
+        const req = newRequest();
+        req.lukerGenerationJob = { id: 'job-abc' };
+        startInspection(req);
+
+        const entry = getEntry(req);
+        expect(entry.generationJobId).toBe('job-abc');
+        expect(getAbortKind(entry)).toBe('job');
+    });
+
+    test('abortInspectionByJobId marks the running entry aborted and failInspection cannot overwrite it', () => {
+        const req = newRequest();
+        req.lukerGenerationJob = { id: 'job-abort-1' };
+        startInspection(req);
+
+        const aborted = abortInspectionByJobId(req.user.profile.handle, 'job-abort-1', 'inspector stop');
+        expect(aborted).toBeTruthy();
+        expect(aborted.status).toBe('aborted');
+        expect(aborted.error).toBe('inspector stop');
+
+        failInspection(req, 'The operation was aborted', 500);
+        expect(getEntry(req).status).toBe('aborted');
+    });
+
+    test('image entries record the generation job id and are job-abortable', () => {
+        const req = newRequest('sd');
+        req.lukerGenerationJob = { id: 'job-image-1' };
+        startImageInspection(req, { source: 'sd', prompt: 'a cat' });
+
+        const entry = getEntry(req);
+        expect(entry.generationJobId).toBe('job-image-1');
+        expect(getAbortKind(entry)).toBe('job');
+    });
+
+    test('embedding entries expose an abort signal and abortInspectionEntry aborts it', () => {
+        const req = newRequest('openai');
+        startEmbeddingInspection(req, {
+            source: 'openai',
+            model: 'text-embedding-3-small',
+            routeKind: 'query',
+            inputCount: 1,
+            inputCharTotal: 2,
+            inputTexts: [{ index: 0, text: 'hi' }],
+        });
+
+        const entry = getEntry(req);
+        const signal = getInspectionAbortSignal(req);
+        expect(signal).toBeTruthy();
+        expect(signal.aborted).toBe(false);
+        expect(getAbortKind(entry)).toBe('request');
+
+        const aborted = abortInspectionEntry(req.user.profile.handle, entry.id, 'inspector stop');
+        expect(aborted).toBeTruthy();
+        expect(aborted.status).toBe('aborted');
+        expect(signal.aborted).toBe(true);
+
+        failEmbeddingInspection(req, 'aborted', 500);
+        expect(getEntry(req).status).toBe('aborted');
+    });
+
+    test('capacity eviction aborts and releases a running request controller', () => {
+        const req = newRequest('openai');
+        startEmbeddingInspection(req, {
+            source: 'openai', model: 'embedding-model', routeKind: 'query',
+            inputCount: 1, inputCharTotal: 2, inputTexts: [{ index: 0, text: 'hi' }],
+        });
+        const entry = getEntry(req);
+        const signal = getInspectionAbortSignal(req);
+        for (let index = 0; index < 200; index++) {
+            const next = newRequest();
+            next.user = req.user;
+            startInspection(next);
+            completeInspection(next, { choices: [{ message: { content: 'retained' } }] });
+        }
+
+        expect(getEntry(req)).toBeNull();
+        expect(getBufferForHandle(req.user.profile.handle)).toHaveLength(200);
+        expect(signal.aborted).toBe(true);
+        expect(getAbortKind(entry)).toBe('');
+        completeEmbeddingInspection(req, { resultCount: 1, vectorDim: 3 });
+        expect(getEntry(req)).toBeNull();
+    });
+
+    test('completeEmbeddingInspection cannot overwrite an aborted entry', () => {
+        const req = newRequest('openai');
+        startEmbeddingInspection(req, {
+            source: 'openai',
+            model: 'text-embedding-3-small',
+            routeKind: 'query',
+            inputCount: 1,
+            inputCharTotal: 2,
+            inputTexts: [{ index: 0, text: 'hi' }],
+        });
+        const entry = getEntry(req);
+        abortInspectionEntry(req.user.profile.handle, entry.id, 'inspector stop');
+
+        completeEmbeddingInspection(req, { resultCount: 1, vectorDim: 3 });
+        expect(getEntry(req).status).toBe('aborted');
+    });
+
+    test('getAbortKind returns empty for terminal entries', () => {
+        const req = newRequest();
+        req.lukerGenerationJob = { id: 'job-terminal' };
+        startInspection(req);
+        const entry = getEntry(req);
+        entry.status = 'success';
+        expect(getAbortKind(entry)).toBe('');
+    });
+});
+
+describe('request-inspector: abort route', () => {
+    function makeApp(handle) {
+        const app = express();
+        app.use(express.json());
+        app.use((req, _res, next) => {
+            req.user = { profile: { handle }, directories: {} };
+            next();
+        });
+        app.use('/api/request-inspector', inspectorRouter);
+        return app;
+    }
+
+    test('aborts a running embedding entry through its own controller', async () => {
+        const req = newRequest('openai');
+        startEmbeddingInspection(req, {
+            source: 'openai',
+            model: 'text-embedding-3-small',
+            routeKind: 'query',
+            inputCount: 1,
+            inputCharTotal: 2,
+            inputTexts: [{ index: 0, text: 'hi' }],
+        });
+        const entry = getEntry(req);
+        const signal = getInspectionAbortSignal(req);
+
+        const app = makeApp(req.user.profile.handle);
+        const res = await supertest(app).post(`/api/request-inspector/${entry.id}/abort`).send();
+
+        expect(res.status).toBe(200);
+        expect(res.body).toEqual({ aborted: true });
+        expect(entry.status).toBe('aborted');
+        expect(signal.aborted).toBe(true);
+    });
+
+    test('rejects job-backed entries with use_generation_abort', async () => {
+        const req = newRequest();
+        req.lukerGenerationJob = { id: 'job-route-1' };
+        startInspection(req);
+        const entry = getEntry(req);
+
+        const app = makeApp(req.user.profile.handle);
+        const res = await supertest(app).post(`/api/request-inspector/${entry.id}/abort`).send();
+
+        expect(res.status).toBe(409);
+        expect(res.body).toEqual({ aborted: false, error: 'use_generation_abort' });
+        expect(entry.status).toBe('running');
+    });
+
+    test('returns 409 for a terminal entry', async () => {
+        const req = newRequest();
+        startInspection(req);
+        const entry = getEntry(req);
+        entry.status = 'success';
+
+        const app = makeApp(req.user.profile.handle);
+        const res = await supertest(app).post(`/api/request-inspector/${entry.id}/abort`).send();
+
+        expect(res.status).toBe(409);
+        expect(res.body).toEqual({ aborted: false, error: 'not_running' });
+    });
+});
+
+describe('request-inspector: transient session isolation', () => {
+    test('skips chat, image, and embedding inspection for owned transient sessions without clearing ordinary entries', async () => {
+        const tempRoot = (await currentScopeForResources().directory('luker-ri-transient')).path;
+        const directories = { userImages: path.join(tempRoot, 'images') };
+        await fs.mkdir(directories.userImages, { recursive: true });
+        const handle = `ri-transient-${Date.now()}`;
+        let session;
+        try {
+            session = await createTransientSession({ userHandle: handle, directories, owner: {} });
+            const ordinary = {
+                user: { profile: { handle } },
+                headers: {},
+                body: {
+                    chat_completion_source: 'openai',
+                    model: 'test-model',
+                    messages: [{ role: 'user', content: 'ordinary chat message' }],
+                },
+            };
+            startInspection(ordinary);
+            completeInspection(ordinary, {
+                choices: [{ message: { content: 'ordinary reply' }, finish_reason: 'stop' }],
+            });
+            const before = [...getBufferForHandle(handle)];
+            expect(before).toHaveLength(1);
+
+            const scopedHeaders = { [TRANSIENT_SESSION_HEADER.toLowerCase()]: session.id };
+            const transientChat = {
+                user: { profile: { handle } },
+                headers: scopedHeaders,
+                body: {
+                    chat_completion_source: 'openai',
+                    model: 'test-model',
+                    messages: [{ role: 'user', content: 'private simulation prompt' }],
+                },
+            };
+            startInspection(transientChat);
+            completeInspection(transientChat, {
+                choices: [{ message: { content: 'private simulation reply' }, finish_reason: 'stop' }],
+            });
+
+            const transientImage = { user: { profile: { handle } }, headers: scopedHeaders, body: {} };
+            startImageInspection(transientImage, { backend: 'comfy', prompt: 'private prompt' });
+
+            const transientEmbed = { user: { profile: { handle } }, headers: scopedHeaders, body: {} };
+            startEmbeddingInspection(transientEmbed, { model: 'embed', routeKind: 'query', inputCount: 1, inputCharTotal: 4, inputTexts: [] });
+
+            expect(getBufferForHandle(handle)).toEqual(before);
+        } finally {
+            if (session) await closeTransientSession(session).catch(() => {});
+        }
     });
 });
 

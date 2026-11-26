@@ -2,7 +2,6 @@
 import path from 'node:path';
 import fs from 'node:fs';
 import crypto from 'node:crypto';
-import os from 'node:os';
 import process from 'node:process';
 import { Buffer } from 'node:buffer';
 
@@ -25,6 +24,7 @@ import { filterValidIpPatterns, getIpFromRequest } from './express-common.js';
 import { extensionsEnabledFeatureGuard } from './endpoints/extensions.js';
 import { getStorageEngine } from './storage/index.js';
 import { ENGINE_META_ENTRY, ENGINE_DUMP_ENTRY } from './storage/engine-backup-entries.js';
+import { getInitialSeenVersionFields } from './whats-new.js';
 
 export const KEY_PREFIX = 'user:';
 const AVATAR_PREFIX = 'avatar:';
@@ -48,6 +48,7 @@ const QUOTA_ENFORCED_PATH_PREFIXES = [
     '/api/worldinfo/patch',
     '/api/characters/create',
     '/api/characters/edit',
+    '/api/characters/patch',
     '/api/characters/import',
     '/api/characters/duplicate',
     '/api/characters/state/set',
@@ -55,6 +56,8 @@ const QUOTA_ENFORCED_PATH_PREFIXES = [
     '/api/presets/state/patch',
     '/api/settings/save',
     '/api/settings/patch',
+    '/api/state/set',
+    '/api/state/patch',
     '/api/images/upload',
     '/api/files/upload',
     '/api/backgrounds/upload',
@@ -71,6 +74,7 @@ const TRUSTED_PROXIES = filterValidIpPatterns(getConfigValue('sso.trustedProxies
 const DIRECTORIES_CACHE = new Map();
 const PUBLIC_USER_AVATAR = '/img/user-default.png';
 const COOKIE_SECRET_PATH = 'cookie-secret.txt';
+const COOKIE_SESSION_NAME_CONTEXT = 'luker-cookie-session-name';
 
 const STORAGE_KEYS = {
     csrfSecret: 'csrfSecret',
@@ -149,6 +153,8 @@ export const USER_BACKUP_SELECTION_DEFAULTS = Object.freeze({
  * @property {string} backups - The directory where the backups are stored
  * @property {string} sysprompt - The directory where the system prompt data is stored
  * @property {string} reasoning - The directory where the reasoning templates are stored
+ * @property {string} cardApps - The directory where the CardApps are stored
+ * @property {string} states - The directory where the global state documents are stored
  */
 
 /**
@@ -314,6 +320,18 @@ export async function getUserDirectoriesList() {
 }
 
 /**
+ * Gets the directory the legacy user data migration backs the moved files up
+ * into. The backups root is whatever `PUBLIC_DIRECTORIES.backups` currently
+ * holds, so a caller that redirects it to an absolute path gets an absolute
+ * backup directory instead of one anchored at the working directory.
+ * @param {Date} date The date the migration runs on
+ * @returns {string} The backup directory for that date
+ */
+export function getMigrationBackupDirectory(date = new Date()) {
+    return path.join(PUBLIC_DIRECTORIES.backups, '_migration', date.toISOString().split('T')[0]);
+}
+
+/**
  * Perform migration from the old user data format to the new one.
  */
 export async function migrateUserData() {
@@ -465,8 +483,7 @@ export async function migrateUserData() {
         },
     ];
 
-    const currentDate = new Date().toISOString().split('T')[0];
-    const backupDirectory = path.join(process.cwd(), PUBLIC_DIRECTORIES.backups, '_migration', currentDate);
+    const backupDirectory = getMigrationBackupDirectory();
 
     if (!fs.existsSync(backupDirectory)) {
         fs.mkdirSync(backupDirectory, { recursive: true });
@@ -652,7 +669,8 @@ export async function initUserStorage(dataRoot) {
 
     // If there are no users, create the default user
     if (keys.length === 0) {
-        await storage.setItem(toKey(DEFAULT_USER.handle), DEFAULT_USER);
+        const initialSeen = await getInitialSeenVersionFields();
+        await storage.setItem(toKey(DEFAULT_USER.handle), { ...DEFAULT_USER, ...initialSeen });
     }
 }
 
@@ -693,13 +711,20 @@ export function getPasswordSalt() {
 }
 
 /**
- * Get the session name for the current server.
- * @returns {string} The session name
+ * Derive the session cookie name from the persisted cookie secret so the
+ * cookie name stays stable across container recreations and host renames
+ * while isolating distinct data roots on the same host.
+ * @param {string} cookieSecret The persisted cookie signing secret
+ * @returns {string} The session cookie name
  */
-export function getCookieSessionName() {
-    // Get server hostname and hash it to generate a session suffix
-    const hostname = os.hostname() || 'localhost';
-    const suffix = crypto.createHash('sha256').update(hostname).digest('hex').slice(0, 8);
+export function getCookieSessionName(cookieSecret) {
+    if (typeof cookieSecret !== 'string' || cookieSecret.length === 0) {
+        throw new Error('Cookie secret is required to derive the session cookie name.');
+    }
+    const suffix = crypto.createHmac('sha256', cookieSecret)
+        .update(COOKIE_SESSION_NAME_CONTEXT)
+        .digest('hex')
+        .slice(0, 8);
     return `session-${suffix}`;
 }
 
@@ -1050,9 +1075,10 @@ async function basicUserLogin(request) {
  * @returns {string} Account version tag
  */
 export function getAccountVersion(user) {
-    return crypto.createHash('shake256', { outputLength: 8 })
+    return crypto.createHash('sha256')
         .update(JSON.stringify([user.handle, user.password, user.salt]))
-        .digest('hex');
+        .digest('hex')
+        .slice(0, 16);
 }
 
 /**
@@ -1227,6 +1253,9 @@ export async function loginPageMiddleware(request, response) {
  */
 function createRouteHandler(directoryFn) {
     return async (req, res) => {
+        if (req.method !== 'GET' && req.method !== 'HEAD') {
+            return res.sendStatus(405);
+        }
         try {
             const directory = directoryFn(req);
             const filePath = decodeURIComponent(req.params[0]);
@@ -1371,6 +1400,7 @@ export function getUserBackupTargets(directories, selection, options = {}) {
     if (selection.settings) {
         selectedFiles.add(path.join(directories.root, SETTINGS_FILE));
         selectedDirectories.add(directories.backups);
+        selectedDirectories.add(directories.states);
     }
 
     if (selection.secrets) {

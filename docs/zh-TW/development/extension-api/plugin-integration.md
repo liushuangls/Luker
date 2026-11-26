@@ -1,50 +1,126 @@
 # 外掛整合
 
-把外掛接入 Luker 流水線、以及外掛之間互通的 API：正則處理、搜尋工具、跨外掛 API 註冊表、事件系統。
+把外掛接入 Luker 流水線、以及外掛之間互通的 API：正則處理、搜尋工具、跨外掛 API 註冊表、事件系統與後台活動保護。
 
 ## 正則執行時 API
 
-外掛可以透過 `registerManagedRegexProvider()` 註冊託管的正則處理器，參與 Luker 的正則處理流程。該函數從正則引擎模組匯出：
+外掛統一透過 `Luker.getContext().regex` 註冊記憶體態正則規則、執行正則改寫以及讀寫各作用域腳本，無需直接匯入正則擴充功能內部檔案。執行時規則與使用者規則一同參與每次正則處理，不會寫入使用者的持久化正則清單。
+
+### `context.regex` 介面與列舉
+
+| 屬性 | 型別 | 說明 |
+|------|------|------|
+| `applyRegex(rawString, placement, params?)` | 函式 | 依指定影響條目與通道參數執行全部匹配的正則規則 |
+| `runRegexScript(regexScript, rawString, options?)` | 函式 | 對輸入字串單獨執行一條正則腳本物件 |
+| `placement` | 列舉 | 影響條目常數：`USER_INPUT`、`AI_OUTPUT`、`SLASH_COMMAND`、`WORLD_INFO`、`REASONING` |
+| `substituteFindRegex` | 列舉 | `findRegex` 巨集替換模式：`NONE`、`RAW`、`ESCAPED` |
+| `SCRIPT_TYPES` | 列舉 | 持久化腳本作用域：`GLOBAL`、`PRESET`、`SCOPED` |
+| `registerRegexProvider(owner, provider, options?)` | 函式 | 註冊依需求計算的執行時規則回呼，回傳 `{ refresh, unregister }` |
+| `registerManagedRegexProvider(owner, options?)` | 函式 | 註冊由引擎託管儲存的執行時腳本集，回傳 `{ upsertScript, setScripts, removeScript, clearScripts, unregister }` |
+| `unregisterRegexProvider(owner)` | 函式 | 依 owner 識別碼註銷執行時或託管正則提供者 |
+| `getScripts(options?)` | 函式 | 列出目前生效的持久化與執行時正則腳本 |
+| `getScriptsByType(scriptType, options?)` | 函式 | 依 `SCRIPT_TYPES` 作用域讀取持久化腳本清單，不觸發執行時回呼 |
+| `saveScriptsByType(scripts, scriptType)` | 函式 | 將更新後的腳本陣列儲存至指定 `SCRIPT_TYPES` 作用域 |
+| `getPluginLanes(script)` | 函式 | 擷取腳本正規化後的 `'request'` 與 `'reply'` 外掛通道清單 |
+| `omitLegacyPluginScope(script)` | 函式 | 回傳剝離舊版 `pluginOnly` 欄位後的淺拷貝物件 |
+| `normalizePluginScriptRecord(script)` | 函式 | 正規化腳本記錄並補齊 `pluginLanes` 欄位 |
+
+### registerRegexProvider
+
+規則集合由目前狀態推導、需要隨時重新計算時使用。回呼在每次正則處理時執行，始終讀取目前的聊天、角色與設定。
 
 ```js
-import { registerManagedRegexProvider } from '../../extensions/regex/engine.js';
+const { regex } = Luker.getContext();
 
-const handle = registerManagedRegexProvider('my-plugin', {
+const registration = regex.registerRegexProvider('my-plugin', () => [
+  {
+    id: 'my-rule-1',
+    scriptName: 'My Regex Rule',
+    findRegex: '/foo/g',
+    replaceString: 'bar',
+    trimStrings: [],
+    placement: [regex.placement.USER_INPUT, regex.placement.AI_OUTPUT],
+  },
+]);
+
+// 重新計算自動執行，refresh() 同時重新整理已渲染的聊天訊息
+registration.refresh({ requestReload: true });
+
+// 卸載
+registration.unregister();
+```
+
+### registerManagedRegexProvider
+
+由引擎保管腳本儲存時使用，回傳的句柄管理該外掛的腳本集合。
+
+```js
+const { regex } = Luker.getContext();
+
+const handle = regex.registerManagedRegexProvider('my-plugin', {
   reloadOnChange: true,
 });
 
-// 添加正則腳本
 handle.upsertScript({
   id: 'my-rule-1',
   scriptName: 'My Regex Rule',
-  findRegex: 'foo',
+  findRegex: '/foo/g',
   replaceString: 'bar',
-  // ...其他正則腳本欄位
+  trimStrings: [],
+  placement: [regex.placement.USER_INPUT, regex.placement.AI_OUTPUT],
 });
+handle.setScripts([ /* 整組替換 */ ]);
+handle.removeScript('my-rule-1');
+handle.clearScripts();
 
-// 卸載時取消註冊
+// 卸載
 handle.unregister();
 ```
 
-`registerManagedRegexProvider` 回傳的句柄提供 `upsertScript`、`removeScript`、`setScripts`、`clearScripts` 和 `unregister` 方法。
+### 腳本欄位
+
+| 欄位 | 型別 | 必填 | 說明 |
+|------|------|------|------|
+| `id` | string | 僅託管入口 | 穩定識別碼，`registerManagedRegexProvider` 以它作為儲存鍵 |
+| `scriptName` | string | 是 | 顯示名稱，出現在正則編輯器的「外掛正則腳本」分組 |
+| `findRegex` | string | 是 | `/pattern/flags` 形式的匹配式 |
+| `replaceString` | string | 是 | 替換文字，`$1` 與 `$<name>` 引用捕獲組 |
+| `trimStrings` | string[] | 否 | 替換前從每個捕獲組移除的字串，預設為空清單 |
+| `placement` | number[] | 否 | 「影響條目」，`1` 是使用者輸入，`2` 是 AI 輸出。規則至少需要一個 placement，除非只使用外掛回覆 |
+| `pluginLanes` | string[] | 否 | 外掛應用點。`request` 處理進入外掛請求的文字，至少需要一個 `placement`；`reply` 處理外掛請求回傳的助手正文，不使用 `placement` |
+| `disabled` | boolean | 否 | 為 true 時略過該規則 |
+| `markdownOnly` | boolean | 否 | 「僅修改聊天顯示」，規則改寫聊天介面顯示的內容 |
+| `promptOnly` | boolean | 否 | 「僅修改系統提示詞」，規則改寫主聊天傳送給模型的提示詞 |
+| `runOnEdit` | boolean | 否 | 編輯訊息時也執行 |
+| `substituteRegex` | number | 否 | `findRegex` 的巨集替換模式，`0` 表示不替換 |
+| `minDepth` | number \| null | 否 | 「最小深度」，只處理深度不小於該值的訊息，深度 0 是最新一則 |
+| `maxDepth` | number \| null | 否 | 「最大深度」，只處理深度不大於該值的訊息 |
+
+`placement` 與 `pluginLanes` 選擇訊息目標，`markdownOnly` 與 `promptOnly` 選擇暫時性檢視。兩組互相獨立，規則可以組合使用，每個已選擇的選項僅增加自己對應的處理。執行時腳本在全部持久化規則之後執行。
 
 ## 搜尋工具 API
 
-搜尋外掛透過 `Luker.searchTools` 全域物件暴露 API，供其他外掛呼叫搜尋能力：
+搜尋外掛透過 `context.registerExtensionApi('search-tools', ...)` 發布跨外掛服務，並透過 `Luker.searchTools` 暴露函式呼叫工具定義與執行入口：
 
 ```js
-// 檢查搜尋外掛是否可用
+const searchApi = Luker.getContext().getExtensionApi('search-tools');
+if (searchApi) {
+  const caps = searchApi.getActiveProviderCapabilities();
+  const webResults = await searchApi.search({ query: '角色設定' });
+  if (caps.supportsImageSearch) {
+    const images = await searchApi.searchImages({ query: '角色設定圖' });
+  }
+  const pageImages = await searchApi.extractPageImages({ url: 'https://example.com/wiki/Character' });
+}
+
 if (globalThis?.Luker?.searchTools) {
-  // 取得可用的搜尋工具名稱列表
   const toolNames = Luker.searchTools.toolNames;
-  // 取得工具定義（用於函數呼叫）
   const toolDefs = Luker.searchTools.getToolDefs();
-  // 檢查某個工具名是否屬於搜尋工具
-  const isSearchTool = Luker.searchTools.isToolName('web_search');
+  const isSearchTool = Luker.searchTools.isToolName('luker_web_image_search');
 }
 ```
 
-`Luker.searchTools` 暴露的是工具定義中繼資料，實際的搜尋執行透過內部的工具呼叫迴圈完成。詳見[搜尋外掛](/zh-TW/features/search-tools)。
+完整簽章參見[搜尋外掛](/zh-TW/features/search-tools)與[圖像生成 API](/zh-TW/development/extension-api/image-generation)。
 
 ## 擴充功能間通訊
 
@@ -122,6 +198,85 @@ context.eventSource.on(eventName, handler, {
 
 完整事件 payload 結構見 [前端外掛開發 → 事件系統](/zh-TW/development/frontend-plugin#事件系統)。
 
+## 後台活動保護
+
+`context.activityGuard` 與 `lukerContext.activityGuard` 提供基於租約的統一登記機制，將瀏覽器離開頁面提醒、行動端後台保活與應用內切換聊天確認收斂到同一處狀態。外掛應透過租約登記長時間執行的任務，而不要自行綁定 `beforeunload` 監聽器或直接操作保活內部狀態。
+
+### `context.activityGuard`
+
+```ts
+interface ActivityLeaseOptions {
+    source: string;                      // 必填的非空識別碼，例如 'my-plugin:sync'
+    label?: string;                      // 在切換聊天確認視窗中顯示的任務名稱
+    scope?: 'global' | 'chat';           // 預設: 'global'
+    guardUnload?: boolean;               // 預設: true
+    guardChatSwitch?: boolean;           // 預設: scope === 'chat'
+    keepAlive?: boolean;                 // 預設: true
+    ambient?: boolean;                   // 預設: false
+    onCancel?: (() => void) | null;      // 僅在確認應用內切換聊天時呼叫
+}
+
+interface ActivitySnapshot {
+    readonly source: string;
+    readonly label: string;
+    readonly scope: 'global' | 'chat';
+    readonly guardUnload: boolean;
+    readonly guardChatSwitch: boolean;
+    readonly keepAlive: boolean;
+    readonly ambient: boolean;
+    readonly startedAt: number;
+}
+
+context.activityGuard: {
+    acquire(options: ActivityLeaseOptions): () => void;
+    run<T>(options: ActivityLeaseOptions, fn: () => T | Promise<T>): Promise<T>;
+    hasUnloadGuard(): boolean;
+    hasChatSwitchGuard(): boolean;
+    hasKeepAliveHold(options?: {
+        excludeAmbient?: boolean;
+        excludeSources?: Iterable<string>;
+    }): boolean;
+    list(): Array<Readonly<ActivitySnapshot>>;
+    subscribe(listener: () => void): () => void;
+}
+```
+
+### 租約選項與方法
+
+| 欄位 / 方法 | 預設值 / 回傳值 | 行為說明 |
+|---|---|---|
+| `source` | 必填字串 | 去除前後空白後非空的識別碼；缺失或為空時擲出 `TypeError`。 |
+| `label` | `''` | 經過本地化的任務描述；當 `guardChatSwitch` 為 `true` 且內容非空時顯示在切換聊天確認視窗中。 |
+| `scope` | `'global'` | 繫結目前對話的任務傳 `'chat'`；跨聊天保留的工作區、檔案或帳號級任務傳 `'global'`。 |
+| `guardUnload` | `true` | 計入 `hasUnloadGuard()`，並在活躍期間觸發瀏覽器 `beforeunload` 離開提醒。 |
+| `guardChatSwitch` | `scope === 'chat'` | 計入 `hasChatSwitchGuard()`，並在開啟、新建、關閉、建立分支或刪除聊天時觸發應用內切換確認。 |
+| `keepAlive` | `true` | 計入 `hasKeepAliveHold()`，在活躍期間維持行動端後台保活。 |
+| `ambient` | `false` | 標記隱式請求級租約。`hasKeepAliveHold({ excludeAmbient: true })` 會跳過這類租約；當存在任意非 `ambient` 的聊天切換保護租約時，確認視窗也會抑制 `ambient` 標籤。 |
+| `onCancel` | `null` | 僅在使用者確認應用內切換聊天時呼叫，絕不在 `beforeunload` 時觸發，可用於中止 `AbortController` 或取消目前聊天任務。 |
+| `acquire(options)` | `() => void` | 註冊租約並回傳冪等的 `release()` 釋放回呼。 |
+| `run(options, fn)` | `Promise<T>` | 申請租約、等待 `fn()` 執行完成，並在 `finally` 中釋放租約。 |
+| `list()` | `Readonly<ActivitySnapshot>[]` | 回傳目前活躍租約的淺凍結快照陣列，不包含內部 token 與 `onCancel` 鉤子。 |
+| `subscribe(listener)` | `() => void` | 在租約申請或釋放時呼叫 `listener()`，並回傳冪等的 `unsubscribe()` 取消訂閱回呼。 |
+
+```js
+const ctx = Luker.getContext();
+const controller = new AbortController();
+
+const summary = await ctx.activityGuard.run({
+    source: 'my-plugin:summarize',
+    label: ctx.translate('Chat summary'),
+    scope: 'chat',
+    onCancel: () => controller.abort(),
+}, async () => {
+    return await ctx.generateTask({
+        taskMessages: [{ role: 'user', content: '總結最近一段劇情。' }],
+        abortSignal: controller.signal,
+    });
+});
+```
+
+核心 LLM 請求介面 `generateTask`、`generateTaskStream`、`generateRaw`、`generateRawData`、`ChatCompletionService` 與 `TextCompletionService` 預設自動附帶全域隱式租約，可透過傳入 `activity: false` 退出或傳入物件覆寫設定。詳見[生成請求 → 後台活動保護](/zh-TW/development/extension-api/generation#後台活動保護)。
+
 ## 國際化（i18n）
 
 外掛應透過 i18n 輔助函式本地化使用者可見字串。語系資料會在 `zh-CN ↔ zh-TW` 之間做退回。
@@ -156,7 +311,7 @@ getCurrentLocale(): string
 addLocaleData(localeId: string, data: Record<string, string>): void
 ```
 
-把外掛提供的翻譯合併到已載入的語系資料中。在 i18n 系統啟動之後呼叫（例如在 `APP_READY` 上）。當 `localeId` 為主要語系時，條目總是覆寫；為退回語系時，條目只填補缺失鍵。
+把外掛提供的翻譯合併到已載入的語系資料中。在 i18n 系統啟動之後呼叫（例如在 `APP_READY` 上）。當 `localeId` 為主要語系時，條目總是覆寫；為退回語系時，條目只填補缺失鍵。合併的條目屬於全域語系資料，會取代核心介面與其他外掛中同一鍵的譯文；只翻譯外掛自身文字時使用 [`createScopedI18n`](#createscopedi18n)。
 
 ```js
 const ctx = Luker.getContext();
@@ -171,6 +326,38 @@ ctx.eventSource.on(ctx.eventTypes.APP_READY, () => {
         'Settings saved': 'Settings saved',
     });
 });
+```
+
+### createScopedI18n
+
+```ts
+createScopedI18n(tables: Record<string, Record<string, string>>): {
+    t(strings: TemplateStringsArray, ...values: unknown[]): string;
+    translate(text: string, key?: string | null): string;
+    format(template: string, ...values: unknown[]): string;
+    has(key: string): boolean;
+}
+```
+
+建立綁定外掛自身翻譯表的翻譯器。`tables` 的鍵為語系識別碼，例如 `'zh-cn'`、`'zh-tw'`，值為鍵到譯文的物件。查找時先讀取外掛翻譯表，依核心語系資料的順序合併：先合併退回語系的條目，再由目前語系的條目覆寫。合併後該鍵的條目缺失或為空時，退回至 `translate`。目前語系翻譯表中的空條目同樣覆寫退回語系的條目，查找直接退回至 `translate`，不使用外掛退回語系的譯文。外掛翻譯表不寫入全域語系資料，核心介面與其他外掛的文字維持不變。新外掛優先使用它，而非 `addLocaleData`。
+
+- `t`：樣板字串標籤，鍵格式與 `t` 相同。
+- `translate(text, key?)`：簽名與 `translate` 相同。
+- `format(template, ...values)`：翻譯 `template` 後，依序以 `values` 填入 `${0}`、`${1}` 等佔位符。
+- `has(key)`：外掛翻譯表在目前語系順序下是否為 `key` 提供非空譯文。
+
+翻譯器在建立時複製 `tables`，之後對這些物件的修改不會生效。帶有 `data-i18n` 屬性的元素由核心依全域語系資料翻譯，外掛文字應改用翻譯器渲染。
+
+```js
+const ctx = Luker.getContext();
+const i18n = ctx.createScopedI18n({
+    'zh-cn': { 'My Plugin': '我的插件', 'Saved ${0} items': '已保存 ${0} 项' },
+    'zh-tw': { 'My Plugin': '我的外掛', 'Saved ${0} items': '已儲存 ${0} 項' },
+});
+
+const title = i18n.translate('My Plugin');
+const status = i18n.t`Saved ${count} items`;
+const sameStatus = i18n.format('Saved ${0} items', count);
 ```
 
 ## 設定與儲存
@@ -204,11 +391,31 @@ context.saveSettingsDebounced(): void
 
 ### saveSettings
 
+條件修改會比較擷取的舊值、缺失鍵與排隊時的目前來源，並將陣列作為完整值比較。外部修改與目標重疊時拒絕角色卡修改，互不重疊的修改保留。巢狀擴充功能寫入僅保留指定路徑的所有權，同時同步已確認的其他擴充功能修改。替換擴充功能根物件時擁有整個擴充功能根的所有權。僅相同擷取來源中已確認的寫入可以將相同目標值視為先前操作。來源識別不包含預設內容或歷史內容鏈。
+
+`SETTINGS_UPDATED` 接收 `{ cardPresetSave }`，其中記錄呼叫儲存時選取的角色、預設項目、執行時快取項目及預期預設內容。該記錄唯讀。一般儲存透過條件排隊修改同步擷取的內容。預設管理器擴充功能寫入保留其欄位操作的所有權，並在相依儲存成功後，透過同一次角色卡寫入同步已確認的非擴充修改。角色卡確認後，僅更新擷取的快取項目。等待儲存時切換選取或修改呼叫端的選項不會改變同步目標。`cardPresetOwner` 由預設管理器保留使用，不是擴充功能停用角色卡同步的選項。
+
+`getPresetManager(...).writePresetExtensionField(...)` 在持久化期間發現擷取的全域名稱、集合或來源被替換時拒絕 Promise。此時 HTTP 寫入能夠已經成功；先前確認的設定或預設檔案仍然保留，但過時操作不會發布舊快取或繼續寫入角色卡。排隊欄位修改僅與相同欄位寫入佇列中已確認的先前操作組合。
+
+預設擴充功能寫入使用設定的 JSON 傳輸表示，確認儲存內容、繼續角色卡寫入並發布讀取快取。物件中的 `undefined` 欄位省略，陣列中的空缺或 `undefined` 元素轉換為 `null`，非有限數字轉換為 `null`。條件寫入保留擷取來源的所有權與其他欄位。
+
 ```ts
-context.saveSettings(loopCounter?: number, options?: object): Promise<void>
+context.saveSettings(loopCounter?: number, options?: object): Promise<SettingsSaveOutcome>
 ```
 
-`saveSettingsDebounced` 的可 await 版本。繞過防抖佇列，網路往返完成後才解析。僅當後續邏輯依賴「設定已落盤」時才用（少見——絕大多數呼叫點均應優先選防抖版）。
+擷取呼叫時的設定，並依序執行持久化。提示成功前須檢查回傳結果：
+
+- `{ ok: true, status: 'saved', payload }` 確認擷取的 JSON 內容已儲存。僅在完整儲存基線已知且內容未變時省略請求。初始化預設值與呼叫端提供的未儲存設定不代表儲存確認。`directSave: true` 始終提交擷取的完整內容。更新已確認快照後觸發 `SETTINGS_UPDATED`，等待監聽器結束後回傳。
+- `{ ok: false, status: 'failed', error }` 表示擷取、傳輸或 HTTP 失敗。後續排隊請求繼續執行，並回傳各自的結果。
+
+持久化嘗試失敗後，清除儲存基線與設定讀取快取。重新讀取完整儲存內容之前，後續嘗試透過完整替換確認儲存內容，即使目標設定等於上次確認的設定。
+
+伺服器傳回 `world_deleted` 表示條件清理先於輔助引用寫入完成，`world_deletion_unknown` 表示無法確認重疊刪除的交易結果。引用拒絕均終止該次儲存，不再提交完整內容，保留有效的已確認設定快照與讀取快取，不觸發儲存成功事件。即使儲存設定未變，較早開始的完整讀取也不能覆蓋即時草稿。請重新載入世界書清單後重試引用修改。
+- `{ ok: false, status: 'deferred', reason }` 表示設定尚未就緒，或生成過程臨時覆寫了回應長度，已安排防抖重試。這不表示持久化成功。重試執行時擷取即時設定。
+
+排隊呼叫保留各自擷取的內容與選項。回傳結果不確認後續編輯或後續請求。修改回傳內容或匯出的設定不會改變儲存基線。事件分發不占用持久化鎖，監聽器可以等待另一次儲存。忽略結果的呼叫無需處理新增的拒絕例外。`saveSettingsDebounced` 僅安排儲存，不提供持久化確認。
+
+伺服器設定讀取開始或結束時存在尚未結束的儲存，或讀取期間發生儲存完成或失敗時，不套用該讀取結果。此時 `getSettings()` 解析為 `undefined`，不改變快照依據與即時設定，也不觸發 `SETTINGS_LOADED`。儲存佇列結束後可以再次讀取最新內容。
 
 ### saveMetadataDebounced
 

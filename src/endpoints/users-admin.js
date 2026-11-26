@@ -14,6 +14,7 @@ import {
     getDirectorySizeBytes,
 } from '../admin-settings.js';
 import { checkForNewContent, CONTENT_TYPES } from './content-manager.js';
+import { flushSettingsBackups } from './settings.js';
 import {
     KEY_PREFIX,
     toKey,
@@ -32,10 +33,13 @@ import {
     StorageInspectorError,
 } from '../storage/inspector.js';
 import { DEFAULT_USER, PUBLIC_DIRECTORIES } from '../constants.js';
+import { getInitialSeenVersionFields } from '../whats-new.js';
 import { clearCapturedLogs, getCapturedLogs } from '../log-capture.js';
 import {
     fetchLatestApkReleaseInfo,
+    fetchLatestRelease,
     getGitUpdateStatus,
+    selectDesktopAsset,
     startGitUpdate,
 } from '../updater.js';
 import {
@@ -46,12 +50,14 @@ import {
     ValidationError as AnnouncementValidationError,
 } from '../announcements.js';
 import { ensureDirectory, getConfigFilePath, getConfigValue, normalizeZipEntryPath, reloadConfigCache } from '../util.js';
+import { persistBackupConfig, readBackupConfigState, validateBackupConfigPayload } from '../backup-config.js';
 import {
     installServerPlugin,
     listInstalledServerPlugins,
     removeServerPlugin,
     updateServerPlugin,
 } from '../plugin-loader.js';
+import { getPluginDependencyStatus, installPluginDependencies } from '../plugin-dependencies.js';
 import { SERVER_PLUGINS_DIRECTORY } from '../constants.js';
 import {
     getStorageEngine,
@@ -281,12 +287,46 @@ router.post('/update/start', requireAdminMiddleware, async (_request, response) 
     }
 });
 
-router.post('/update/apk-latest', requireAdminMiddleware, async (_request, response) => {
+router.post('/update/apk-latest', requireAdminMiddleware, async (request, response) => {
     try {
-        const release = await fetchLatestApkReleaseInfo();
+        const abis = Array.isArray(request.body?.abis)
+            ? request.body.abis.map(abi => String(abi || '').trim()).filter(Boolean)
+            : [];
+        const release = await fetchLatestApkReleaseInfo({
+            includePrerelease: request.body?.includePrerelease === true,
+            abis,
+        });
         return response.json(release);
     } catch (error) {
         console.error('APK latest release fetch failed:', error);
+        return response.status(400).json({ error: String(error?.message || error) });
+    }
+});
+
+router.post('/update/desktop-latest', requireAdminMiddleware, async (request, response) => {
+    try {
+        const platform = String(request.body?.platform || '');
+        const arch = String(request.body?.arch || '');
+        const flavour = String(request.body?.flavour || '');
+
+        const release = await fetchLatestRelease({
+            includePrerelease: request.body?.includePrerelease === true,
+        });
+        if (!release) {
+            return response.status(400).json({ error: 'The repository has no published release.' });
+        }
+
+        const asset = selectDesktopAsset(release.assets, platform, arch, flavour);
+
+        return response.json({
+            tagName: release.tagName,
+            htmlName: release.name,
+            htmlUrl: release.htmlUrl,
+            publishedAt: release.publishedAt,
+            asset,
+        });
+    } catch (error) {
+        console.error('Desktop latest release fetch failed:', error);
         return response.status(400).json({ error: String(error?.message || error) });
     }
 });
@@ -482,6 +522,57 @@ router.post('/config/save', requireAdminMiddleware, async (request, response) =>
     }
 });
 
+router.post('/backups/config/get', requireAdminMiddleware, async (_request, response) => {
+    try {
+        const configPath = getConfigFilePath();
+        if (!configPath) {
+            return response.status(500).json({ error: 'Config path not initialized' });
+        }
+
+        const state = await readBackupConfigState(configPath);
+        return response.json(state);
+    } catch (error) {
+        console.error('Backup config get failed:', error);
+        return response.status(500).json({ error: String(error?.message || error) });
+    }
+});
+
+router.post('/backups/config/save', requireAdminMiddleware, async (request, response) => {
+    try {
+        const validated = validateBackupConfigPayload(request.body);
+        if (!validated.ok) {
+            return response.status(400).json({ error: validated.error });
+        }
+
+        const configPath = getConfigFilePath();
+        if (!configPath) {
+            return response.status(500).json({ error: 'Config path not initialized' });
+        }
+
+        const result = await persistBackupConfig({
+            configPath,
+            safetyCheck: validateConfigSafety,
+            config: validated.value,
+        });
+        if (!result.ok) {
+            if (Array.isArray(result.codes) && result.codes.length > 0) {
+                return response.status(400).json({ error: result.error, codes: result.codes });
+            }
+            return response.status(500).json({ error: result.error });
+        }
+
+        reloadConfigCache();
+        const state = await readBackupConfigState(configPath);
+        return response.json({
+            ok: true,
+            ...state,
+        });
+    } catch (error) {
+        console.error('Backup config save failed:', error);
+        return response.status(500).json({ error: String(error?.message || error) });
+    }
+});
+
 router.post('/import/config', requireAdminMiddleware, async (request, response) => {
     let uploadPath = '';
 
@@ -560,12 +651,16 @@ router.post('/plugins/list', requireAdminMiddleware, async (_request, response) 
     try {
         const plugins = await listInstalledServerPlugins(SERVER_PLUGINS_DIRECTORY);
         const enabled = !!getConfigValue('enableServerPlugins', false, 'boolean');
+        const withDependencies = plugins.map((plugin) => ({
+            ...plugin,
+            dependencyStatus: getPluginDependencyStatus(plugin.path),
+        }));
 
         return response.json({
             ok: true,
             enabled,
             pluginsPath: path.resolve(SERVER_PLUGINS_DIRECTORY),
-            plugins,
+            plugins: withDependencies,
         });
     } catch (error) {
         console.error('Server plugin list failed:', error);
@@ -581,6 +676,7 @@ router.post('/plugins/install', requireAdminMiddleware, async (request, response
         }
 
         const plugin = await installServerPlugin(SERVER_PLUGINS_DIRECTORY, repoUrl);
+        plugin.dependencyStatus = getPluginDependencyStatus(plugin.path);
         const enabled = !!getConfigValue('enableServerPlugins', false, 'boolean');
 
         return response.json({
@@ -605,6 +701,7 @@ router.post('/plugins/update', requireAdminMiddleware, async (request, response)
         }
 
         const plugin = await updateServerPlugin(SERVER_PLUGINS_DIRECTORY, directory);
+        plugin.dependencyStatus = getPluginDependencyStatus(plugin.path);
 
         return response.json({
             ok: true,
@@ -613,6 +710,32 @@ router.post('/plugins/update', requireAdminMiddleware, async (request, response)
         });
     } catch (error) {
         console.error('Server plugin update failed:', error);
+        const statusCode = Number(error?.statusCode);
+        const status = Number.isFinite(statusCode) && statusCode >= 400 ? statusCode : 500;
+        return response.status(status).json({ error: String(error?.message || error) });
+    }
+});
+
+router.post('/plugins/install-dependencies', requireAdminMiddleware, async (request, response) => {
+    try {
+        const directory = String(request.body?.directory || '').trim();
+        if (!directory) {
+            return response.status(400).json({ error: 'Missing plugin directory name' });
+        }
+
+        const result = await installPluginDependencies(SERVER_PLUGINS_DIRECTORY, directory);
+
+        return response.json({
+            ok: true,
+            manager: result.manager,
+            installed: result.installed,
+            plugin: {
+                directory: result.directory,
+                dependencyStatus: getPluginDependencyStatus(result.path),
+            },
+        });
+    } catch (error) {
+        console.error('Server plugin dependency install failed:', error);
         const statusCode = Number(error?.statusCode);
         const status = Number.isFinite(statusCode) && statusCode >= 400 ? statusCode : 500;
         return response.status(status).json({ error: String(error?.message || error) });
@@ -846,6 +969,7 @@ router.post('/create', requireAdminMiddleware, async (request, response) => {
         const password = request.body.password ? getPasswordHash(request.body.password, salt) : '';
         const adminSettings = await getAdminSettings();
         const defaultQuotaBytes = Number(adminSettings?.storage?.defaultUserQuotaBytes);
+        const initialSeen = await getInitialSeenVersionFields();
 
         const newUser = {
             handle: handle,
@@ -856,6 +980,7 @@ router.post('/create', requireAdminMiddleware, async (request, response) => {
             admin: !!request.body.admin,
             enabled: true,
             storageQuotaBytes: Number.isFinite(defaultQuotaBytes) && defaultQuotaBytes >= 0 ? Math.floor(defaultQuotaBytes) : undefined,
+            ...initialSeen,
         };
 
         await storage.setItem(toKey(handle), newUser);
@@ -1008,9 +1133,11 @@ router.post('/announcements/delete', requireAdminMiddleware, async (request, res
 // existing /storage/* user-account endpoints above).
 //
 // Concurrency model: a module-level `_migrationState` object holds resume
-// state for the in-flight migration (or null if none is running) and blocks
-// overlapping migrations whose target fingerprint differs. The migration
-// itself is synchronous from the HTTP caller's perspective — we don't return
+// state for the most recent attempt (null before the first run and after a
+// successful swap); `_migrationActive` says whether a request is executing
+// right now. The on-disk migration lock blocks overlapping migrations whose
+// target fingerprint differs. The migration itself is synchronous from the
+// HTTP caller's perspective — we don't return
 // until the per-user copy + verify pass is done (no SSE / progress stream).
 // The endpoint flips the global
 // read-only flag via setReadOnly() for the duration; the storage error
@@ -1018,6 +1145,10 @@ router.post('/announcements/delete', requireAdminMiddleware, async (request, res
 // into a 503.
 
 let _migrationState = null;
+// Whether a /storage/migrate request is executing right now. Distinct from
+// `_migrationState`, which is retained after a failed run so a retry can
+// resume the users that already finished.
+let _migrationActive = false;
 let _lastMigrationAt = null;
 
 /**
@@ -1050,7 +1181,7 @@ function buildRepos(engine) {
 router.post('/storage/status', requireAdminMiddleware, async (_request, response) => {
     return response.send({
         currentMode: detectCurrentMode(),
-        migrationInProgress: _migrationState != null,
+        migrationInProgress: _migrationActive,
         readOnly: isReadOnly(),
         lastMigration: _lastMigrationAt,
         state: serializeStatus(_migrationState, Date.now()),
@@ -1155,7 +1286,24 @@ router.post('/storage/migrate', requireAdminMiddleware, async (request, response
     // 409 return) and stopped in the matching `finally` below.
     const heartbeat = startHeartbeat({ dataRoot, holderId: lockHolderId });
 
+    // The lock is ours and the request is doing migration work from here on;
+    // status must report an active run even during setup before the per-user
+    // loop starts. Cleared in the finally below.
+    _migrationActive = true;
+
     let destEngine;
+    let readOnlyAcquired = false;
+    const closeDestEngine = async () => {
+        const engineToClose = destEngine;
+        destEngine = null;
+        if (engineToClose?.close) {
+            try {
+                await engineToClose.close();
+            } catch (closeErr) {
+                console.error('Failed to close migration destination engine:', closeErr);
+            }
+        }
+    };
     try {
         const handles = await getAllUserHandles();
         if (decision.kind === 'fresh') {
@@ -1202,44 +1350,39 @@ router.post('/storage/migrate', requireAdminMiddleware, async (request, response
         const toRun = pendingHandles(_migrationState);
 
         setReadOnly(true);
-        try {
-            for (const handle of toRun) {
-                markStart(_migrationState, handle, new Date().toISOString());
-                try {
-                    const onProgress = (event) => {
-                        // Each runner-emitted stage carries (stage, counts) so
-                        // /storage/status surfaces per-user progress while the
-                        // migration is mid-flight.
-                        markStage(_migrationState, handle, {
-                            stage: event?.stage ?? null,
-                            counts: event?.counts ?? null,
-                        }, new Date().toISOString());
-                    };
-                    const stats = await runner.migrateUser(handle, { onProgress });
-                    markDone(_migrationState, handle, new Date().toISOString(), {
-                        settings: stats.settings,
-                        presets: stats.presets,
-                        preset_states: stats.preset_states,
-                        worlds: stats.worlds,
-                        chats: stats.chats,
-                        chat_states: stats.chat_states,
-                        named_docs: stats.named_docs,
-                        groups: stats.groups,
-                        stats: stats.stats,
-                    });
-                } catch (err) {
-                    markFailed(_migrationState, handle, err?.message || String(err), new Date().toISOString());
-                    console.error(`Storage migration error for ${handle}:`, err);
-                }
+        readOnlyAcquired = true;
+        for (const handle of toRun) {
+            markStart(_migrationState, handle, new Date().toISOString());
+            try {
+                const onProgress = (event) => {
+                    // Each runner-emitted progress update carries (stage, counts)
+                    // so /storage/status surfaces per-user progress while the
+                    // migration is mid-flight.
+                    markStage(_migrationState, handle, {
+                        stage: event?.stage ?? null,
+                        counts: event?.counts ?? null,
+                    }, new Date().toISOString());
+                };
+                const stats = await runner.migrateUser(handle, { onProgress });
+                markDone(_migrationState, handle, new Date().toISOString(), {
+                    settings: stats.settings,
+                    presets: stats.presets,
+                    preset_states: stats.preset_states,
+                    worlds: stats.worlds,
+                    chats: stats.chats,
+                    chat_states: stats.chat_states,
+                    named_docs: stats.named_docs,
+                    groups: stats.groups,
+                    stats: stats.stats,
+                });
+            } catch (err) {
+                markFailed(_migrationState, handle, err?.message || String(err), new Date().toISOString());
+                console.error(`Storage migration error for ${handle}:`, err);
             }
-        } finally {
-            setReadOnly(false);
         }
 
         if (!isAllDone(_migrationState)) {
-            if (destEngine?.close) {
-                try { await destEngine.close(); } catch { /* best-effort */ }
-            }
+            await closeDestEngine();
             return response.status(500).send({
                 ok: false,
                 perUser: _migrationState.perUser,
@@ -1249,16 +1392,33 @@ router.post('/storage/migrate', requireAdminMiddleware, async (request, response
             });
         }
 
-        // All users done — swap engine + persist config.
+        // All users done — drain pending settings autosaves before swapping
+        // storage and closing oldEngine so no queued backup runs against a
+        // closed engine or holds a stale autosave entry.
+        const flushOutcomes = await Promise.allSettled(
+            handles.map(handle => flushSettingsBackups(getUserDirectories(handle).root)),
+        );
+        for (let i = 0; i < flushOutcomes.length; i += 1) {
+            if (flushOutcomes[i].status === 'rejected') {
+                console.error(`Settings autosave flush failed for ${handles[i]} before storage swap:`, flushOutcomes[i].reason);
+            }
+        }
+
+        await closeDestEngine();
+
         const oldEngine = sourceEngine;
-        initStorage({
+        await initStorage({
             mode: targetMode,
             directoriesByHandle: getUserDirectories,
             mysql: mysqlConfig,
             postgres: postgresConfig,
         });
         if (oldEngine?.close) {
-            try { await oldEngine.close(); } catch { /* best-effort */ }
+            try {
+                await oldEngine.close();
+            } catch (closeErr) {
+                console.error('Failed to close previous storage engine:', closeErr);
+            }
         }
         _lastMigrationAt = new Date().toISOString();
         const finalPerUser = _migrationState.perUser;
@@ -1287,14 +1447,15 @@ router.post('/storage/migrate', requireAdminMiddleware, async (request, response
         });
     } catch (err) {
         console.error('Storage migration failed:', err);
-        if (destEngine?.close) {
-            try { await destEngine.close(); } catch { /* best-effort */ }
-        }
+        await closeDestEngine();
         return response.status(500).send({
             error: 'migration_error',
             message: err?.message || String(err),
         });
     } finally {
+        if (readOnlyAcquired) {
+            setReadOnly(false);
+        }
         // Always release the lock, whether the migration ran to completion,
         // returned a 500 partial-failure, threw, or short-circuited via an
         // early `return response.status(...)` from inside the try. Release
@@ -1305,6 +1466,7 @@ router.post('/storage/migrate', requireAdminMiddleware, async (request, response
         // means we can't race ourselves (a tick already fired but mid-acquire
         // would re-write the lockfile after release rms it). `stopHeartbeat`
         // is null-safe so this is fine even if we never got that far.
+        _migrationActive = false;
         stopHeartbeat(heartbeat);
         await releaseMigrationLock({ dataRoot, holderId: lockHolderId });
     }
@@ -1315,6 +1477,12 @@ router.post('/storage/migrate/reset', requireAdminMiddleware, async (request, re
         return response.status(400).send({
             error: 'reset_requires_confirm',
             message: 'pass { confirm: true } to reset in-memory migration state',
+        });
+    }
+    if (_migrationActive) {
+        return response.status(409).send({
+            error: 'migration_in_progress',
+            message: 'a migration is currently running; wait for it to finish before resetting',
         });
     }
     _migrationState = null;

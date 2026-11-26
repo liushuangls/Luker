@@ -6,8 +6,11 @@ const saveSettingsCalls = [];
 
 // Match the shim shape used by editor-persist-presets.test.js so the
 // same module chain evaluates cleanly under jsdom-free node env.
+const __defaultStateErrors = globalThis.Luker?.getContext?.()?.stateErrors;
+
 globalThis.Luker = {
     getContext: () => ({
+        stateErrors: __defaultStateErrors,
         constants: {
             promptRoles: { SYSTEM: 0, USER: 1, ASSISTANT: 2 },
             wiPosition: { before: 0, after: 1, ANTop: 2, ANBottom: 3, EMTop: 4, EMBottom: 5, atDepth: 6 },
@@ -31,7 +34,7 @@ jest.unstable_mockModule('../../public/scripts/extensions/connection-manager/pro
 jest.unstable_mockModule('../../public/scripts/extensions.js', () => ({
     extension_settings: extensionSettings,
     getContext: () => ({}),
-    writeExtensionField: async (id, key, value) => { writes.push({ id, key, value }); },
+    writeExtensionField: async (id, key, value) => { writes.push({ id, key, value }); return true; },
     UNSET_VALUE: Symbol('unset'),
 }));
 jest.unstable_mockModule('../../public/script.js', () => ({
@@ -197,7 +200,11 @@ describe('persistRuntimeLimitsPatch — character scope', () => {
         };
         const ctx = {
             characters: [character],
-            writeExtensionField: async (id, key, value) => { writes.push({ id, key, value }); },
+            writeExtensionField: async (id, key, value) => {
+                if (typeof value === 'function') value = await value(structuredClone(ctx.characters[id].data.extensions[key]));
+                ctx.characters[id].data.extensions[key] = value;
+                writes.push({ id, key, value }); return true;
+            },
         };
         await persist.persistRuntimeLimitsPatch(ctx, extensionSettings.orchestrator, 'director', 'character', {
             maxRounds: 55,

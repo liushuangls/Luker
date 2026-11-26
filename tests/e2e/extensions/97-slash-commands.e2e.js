@@ -21,11 +21,11 @@
 // assert against the *actual* documented behavior, not the brief's
 // shorthand. Each sub-test documents the divergence inline.
 
-import { test, expect } from '@playwright/test';
+import { test, expect } from '../../harness/playwright.js';
 import { resolve } from 'node:path';
 import { copyFileSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { write as writeCharaPng } from '../../../src/character-card-parser.js';
-import { startServer, tearDownServer } from '../_lib/server.js';
+import { startServer } from '../../harness/server.js';
 import { startMockLLM } from '../_lib/mockLLM.js';
 import { bootstrapCustomBackend, appendConnectionProfile, markOnboarded } from '../_lib/fixtures.js';
 import {
@@ -110,7 +110,7 @@ async function runSlashViaSendButton(page, pipeline, { expectsReply = false, tim
             const t = setTimeout(() => reject(new Error('reply timeout')), to);
             const off = ctx.eventSource.on(ctx.eventTypes.GENERATION_ENDED, () => {
                 clearTimeout(t);
-                try { ctx.eventSource.removeListener(ctx.eventTypes.GENERATION_ENDED, off); } catch {}
+                try { ctx.eventSource.removeListener(ctx.eventTypes.GENERATION_ENDED, off); } catch { /* ignore */ }
                 resolve(true);
             });
         }), timeoutMs);
@@ -141,7 +141,8 @@ async function chatSnapshot(page) {
     });
 }
 
-test.beforeAll(async () => {
+test.beforeAll(async ({ workerResources }, testInfo) => {
+    const scope = await workerResources.scenario(testInfo.file);
     mock = await startMockLLM({ scriptedReplies: [
         '*Ash trims the lantern.* "The reef is settling."',
         '*Ash watches the gull rocks.* "Quieter than yesterday."',
@@ -152,7 +153,7 @@ test.beforeAll(async () => {
         '*Ash glances up.* "Another step."',
         '*Ash glances up again.* "And another."',
     ] });
-    server = await startServer({ batchKey: 'extensions', scenarioId: '97-slash-commands' });
+    server = await startServer({ scope, batchKey: 'extensions', scenarioId: '97-slash-commands' });
     markOnboarded({ dataRoot: server.dataRoot });
     bootstrapCustomBackend({ dataRoot: server.dataRoot, baseURL: mock.baseURL });
     appendConnectionProfile({ dataRoot: server.dataRoot, baseURL: mock.baseURL });
@@ -166,7 +167,7 @@ test.beforeAll(async () => {
 });
 
 test.afterAll(async () => {
-    await tearDownServer(server);
+
     await mock?.stop();
 });
 
@@ -188,7 +189,7 @@ test.describe('#97 — Slash commands regression (real send-textarea + send-butt
         const before = await chatSnapshot(page);
         await runSlashViaSendButton(page, '/send The lantern wick is fraying again.');
         const after = await chatSnapshot(page);
-        expect(after.length).toBe(before.length + 1);
+        expect(after).toHaveLength(before.length + 1);
         const tail = after.messages[after.length - 1];
         expect(tail.isUser).toBe(true);
         expect(tail.mes).toContain('lantern wick is fraying');
@@ -280,7 +281,7 @@ test.describe('#97 — Slash commands regression (real send-textarea + send-butt
         const cutTargetId = before.length - 1;
         await runSlashViaSendButton(page, `/cut ${cutTargetId}`);
         const after = await chatSnapshot(page);
-        expect(after.length).toBe(before.length - 1);
+        expect(after).toHaveLength(before.length - 1);
         const tail = after.messages[after.length - 1];
         expect(tail.mes).not.toContain('sentinel-cut-target');
     });
@@ -297,7 +298,7 @@ test.describe('#97 — Slash commands regression (real send-textarea + send-butt
         const beforeText = before.messages[before.length - 1].mes;
         await continueViaUI(page);
         const after = await chatSnapshot(page);
-        expect(after.length).toBe(before.length);
+        expect(after).toHaveLength(before.length);
         expect(after.messages[after.length - 1].mes.length).toBeGreaterThanOrEqual(beforeText.length);
     });
 
@@ -309,7 +310,7 @@ test.describe('#97 — Slash commands regression (real send-textarea + send-butt
         const before = await chatSnapshot(page);
         await regenerateViaUI(page);
         const after = await chatSnapshot(page);
-        expect(after.length).toBe(before.length);
+        expect(after).toHaveLength(before.length);
         const tail = after.messages[after.length - 1];
         expect(tail.isUser).toBe(false);
         expect(typeof tail.mes).toBe('string');

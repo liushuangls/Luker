@@ -16,10 +16,10 @@
 //   3. Send → wait for Approve → assert diagnostic payload was returned
 //      in Turn 1's tool message context → Approve → verify final disk state.
 
-import { test, expect } from '@playwright/test';
+import { test, expect } from '../../harness/playwright.js';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { startServer, tearDownServer } from '../_lib/server.js';
+import { startServer } from '../../harness/server.js';
 import { startMockLLM } from '../_lib/mockLLM.js';
 import { bootstrapCustomBackend, appendConnectionProfile, markOnboarded } from '../_lib/fixtures.js';
 import { awaitMainUI } from '../_lib/page.js';
@@ -63,12 +63,13 @@ function readActiveDirectorPreset(dataRoot) {
     return activeId ? (lib[activeId] || null) : null;
 }
 
-test.beforeAll(async () => {
+test.beforeAll(async ({ workerResources }, testInfo) => {
+    const scope = await workerResources.scenario(testInfo.file);
     mock = await startMockLLM({});
-    server = await startServer({
+    server = await startServer({ scope,
         batchKey: 'iterstudio',
         scenarioId: '90-orch-anchor-drift-diagnosis',
-        extraConfig: { 'storage.mode': 'fs' },
+        extraConfig: { storage: { mode: 'fs' } },
     });
     markOnboarded({ dataRoot: server.dataRoot });
     bootstrapCustomBackend({ dataRoot: server.dataRoot, baseURL: mock.baseURL });
@@ -77,7 +78,7 @@ test.beforeAll(async () => {
 });
 
 test.afterAll(async () => {
-    await tearDownServer(server);
+
     await mock?.stop();
 });
 
@@ -139,19 +140,7 @@ test.describe('#90 — Orchestrator iter-studio: anchor drift → whitespace_dri
         // drain continues → Turn 2 (correct patch → proposal → Approve
         // clicked) → drain → Turn 3 emits no tool call → loop exits.
         await sendIterPrompt(page, 'orch', 'Update analyst_b line two.');
-        // Approve loop covers ALL pending proposals across the multi-round
-        // drain: Turn 0 (create-subagent) approve → drain fires Turn 1
-        // (patch with dedented anchor, fails → tool_result with
-        // match_diagnosis, no proposal) → Turn 2 (patch with correct
-        // anchor, succeeds → proposal → approve) → drain → Turn 3 (text)
-        // exits. Between-pass poll catches late-arriving Approves after
-        // a drain settles.
-        for (let pass = 0; pass < 3; pass++) {
-            await applyIterBatch(page, 'orch');
-            const popup2 = page.locator('.popup:visible').last();
-            const next = popup2.locator('[data-proposal-action="approve"]').first();
-            if (!(await next.isVisible({ timeout: 5000 }).catch(() => false))) break;
-        }
+        await applyIterBatch(page, 'orch');
 
         // Assertion 1 — inspect the request bodies. The Turn-2 request
         // should carry a tool message with

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+import { dispatchLog as console } from '../../logging.js';
 // Copyright (C) 2026 FunnyCups (https://github.com/funnycups)
 //
 // Pure dispatch for Chutes images. Extracted from
@@ -20,8 +21,18 @@
 
 import { SECRET_KEYS } from '../../../endpoints/secrets.js';
 import { extractImageMeta } from '../../../request-inspector.js';
+import { rejectUnsupportedReferences, resolveSdSecret } from './sd-auth.js';
 
-const API_URL = 'https://image.chutes.ai/generate';
+const DEFAULT_API_URL = 'https://image.chutes.ai/generate';
+
+function resolveChutesUrl(rawApiUrl) {
+    const trimmed = String(rawApiUrl || '').trim().replace(/\/+$/, '');
+    if (!trimmed) return DEFAULT_API_URL;
+    if (/https?:\/\/llm\.chutes\.ai\b/i.test(trimmed)) {
+        return DEFAULT_API_URL;
+    }
+    return trimmed.endsWith('/generate') ? trimmed : `${trimmed}/generate`;
+}
 
 /**
  * @param {object} ctx DispatchContext
@@ -31,16 +42,26 @@ export async function dispatchSdChutes(ctx) {
     const body = ctx.body || {};
     ctx.inspection.startImage(extractImageMeta('chutes', body));
 
-    const key = ctx.secrets.read(SECRET_KEYS.CHUTES);
-    if (!key) {
+    try {
+        rejectUnsupportedReferences('Chutes', body.references);
+    } catch (err) {
+        ctx.inspection.failImage(err, 400);
+        ctx.emit.error(err);
+        return;
+    }
+
+    let key;
+    try {
+        key = resolveSdSecret(ctx, [SECRET_KEYS.CHUTES]);
+    } catch (err) {
         console.warn('Chutes key not found.');
-        const err = new Error('Chutes key not found');
         ctx.inspection.failImage(err, 400);
         ctx.emit.error(err);
         return;
     }
 
     try {
+        const apiUrl = resolveChutesUrl(body.api_url);
         const bodyParams = {
             model: body.model,
             prompt: body.prompt,
@@ -53,8 +74,8 @@ export async function dispatchSdChutes(ctx) {
 
         console.debug('Chutes request:', bodyParams);
 
-        ctx.inspection.attach(API_URL, key);
-        const result = await ctx.fetch(API_URL, {
+        ctx.inspection.attach(apiUrl, key);
+        const result = await ctx.fetch(apiUrl, {
             method: 'POST',
             headers: {
                 'Authorization': `Bearer ${key}`,
@@ -87,7 +108,7 @@ export async function dispatchSdChutes(ctx) {
         const buffer = await result.arrayBuffer();
         const base64 = Buffer.from(buffer).toString('base64');
 
-        ctx.inspection.completeImage({ sizeBytes: buffer.byteLength });
+        ctx.inspection.completeImage({ format: 'jpg', data: base64 });
 
         const encoder = new TextEncoder();
         ctx.emit.chunk(encoder.encode(JSON.stringify({ image: base64 })));

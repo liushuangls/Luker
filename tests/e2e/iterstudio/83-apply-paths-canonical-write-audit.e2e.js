@@ -13,10 +13,10 @@
 //        legacy flat fields stayed untouched (regression 990c2d738)
 //      - CEA   → /api/characters/edit
 
-import { test, expect } from '@playwright/test';
+import { test, expect } from '../../harness/playwright.js';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { startServer, tearDownServer } from '../_lib/server.js';
+import { startServer } from '../../harness/server.js';
 import { startMockLLM } from '../_lib/mockLLM.js';
 import { bootstrapCustomBackend, appendConnectionProfile, markOnboarded } from '../_lib/fixtures.js';
 import { awaitMainUI, selectCharacterByName } from '../_lib/page.js';
@@ -36,12 +36,13 @@ function normalizeSettings(dataRoot) {
     writeFileSync(sp, JSON.stringify(s, null, 4));
 }
 
-test.beforeAll(async () => {
+test.beforeAll(async ({ workerResources }, testInfo) => {
+    const scope = await workerResources.scenario(testInfo.file);
     mock = await startMockLLM({});
-    server = await startServer({
+    server = await startServer({ scope,
         batchKey: 'iterstudio',
         scenarioId: '83-apply-path-audit',
-        extraConfig: { 'storage.mode': 'fs' },
+        extraConfig: { storage: { mode: 'fs' } },
     });
     markOnboarded({ dataRoot: server.dataRoot });
     bootstrapCustomBackend({ dataRoot: server.dataRoot, baseURL: mock.baseURL });
@@ -50,7 +51,7 @@ test.beforeAll(async () => {
 });
 
 test.afterAll(async () => {
-    await tearDownServer(server);
+
     await mock?.stop();
 });
 
@@ -171,7 +172,7 @@ test.describe('#83 — All 4 iter-studio Apply paths route through canonical wri
         }
     });
 
-    test('CEA Character Apply (real click) → /api/characters/edit', async ({ page }) => {
+    test('CEA Character Apply (real click) → /api/characters/patch or /api/characters/edit', async ({ page }) => {
         await awaitMainUI(page, server.baseURL);
         await selectCharacterByName(page, 'Seraphina');
         await installFetchRecorder(page);
@@ -189,8 +190,8 @@ test.describe('#83 — All 4 iter-studio Apply paths route through canonical wri
         await closeIterStudio(page);
 
         const reqs = await readFetchLogSince(page, before);
-        const editCall = reqs.find(r => /\/api\/characters\/edit\b/.test(r.url));
-        expect(editCall, `CEA Apply must hit /api/characters/edit; saw ${JSON.stringify(reqs.map(r => r.url))}`).toBeTruthy();
+        const editCall = reqs.find(r => /\/api\/characters\/(edit|patch)\b/.test(r.url));
+        expect(editCall, `CEA Apply must hit /api/characters/edit or /api/characters/patch; saw ${JSON.stringify(reqs.map(r => r.url))}`).toBeTruthy();
         expect(editCall.method).toBe('POST');
     });
 });

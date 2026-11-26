@@ -24,8 +24,8 @@
 // to be hidden AND no `body[data-swiping]` AND ALSO sleep a short
 // settle window after every swipe to let the JS state machine clear.
 
-import { test, expect } from '@playwright/test';
-import { startServer, tearDownServer } from '../_lib/server.js';
+import { test, expect } from '../../harness/playwright.js';
+import { startServer } from '../../harness/server.js';
 import { startMockLLM } from '../_lib/mockLLM.js';
 import { bootstrapCustomBackend, appendConnectionProfile, markOnboarded } from '../_lib/fixtures.js';
 import {
@@ -45,16 +45,17 @@ const REPLIES = [
 
 let server, mock;
 
-test.beforeAll(async () => {
+test.beforeAll(async ({ workerResources }, testInfo) => {
+    const scope = await workerResources.scenario(testInfo.file);
     mock = await startMockLLM({ scriptedReplies: REPLIES });
-    server = await startServer({ batchKey: 'chat', scenarioId: 'multi-swipe' });
+    server = await startServer({ scope, batchKey: 'chat', scenarioId: 'multi-swipe' });
     markOnboarded({ dataRoot: server.dataRoot });
     bootstrapCustomBackend({ dataRoot: server.dataRoot, baseURL: mock.baseURL });
     appendConnectionProfile({ dataRoot: server.dataRoot, baseURL: mock.baseURL });
 });
 
 test.afterAll(async () => {
-    await tearDownServer(server);
+
     await mock?.stop();
 });
 
@@ -64,7 +65,7 @@ test.afterAll(async () => {
  */
 async function readSwipesCounter(page) {
     const text = await page.locator('#chat .last_mes .swipes-counter').first().innerText().catch(() => '');
-    return text.replace(/[​]/g, '');
+    return text.replace(/[\u200b]/g, '');
 }
 
 /**
@@ -104,10 +105,14 @@ async function swipeRightToVariant(page, targetCounter, marker, { timeoutMs = 30
     });
     await page.waitForFunction(
         ({ targetCounter, marker }) => {
+            const stop = document.querySelector('#mes_stop');
+            const stopHidden = !stop || getComputedStyle(stop).display === 'none';
+            const swiping = document.body.dataset.swiping === 'true';
+            const generating = document.body.dataset.generating === 'true';
             const counter = document.querySelector('#chat .last_mes .swipes-counter');
             const mes = document.querySelector('#chat .last_mes .mes_text');
-            if (!counter || !mes) return false;
-            const counterText = (counter.innerText || '').replace(/[​]/g, '');
+            if (!stopHidden || swiping || generating || !counter || counter.hidden || !mes) return false;
+            const counterText = (counter.innerText || '').replace(/[\u200b]/g, '');
             return counterText === targetCounter && (mes.innerText || '').includes(marker);
         },
         { targetCounter, marker },
@@ -139,7 +144,7 @@ test.describe('#3 — multi-swipe persistence', () => {
         await page.waitForFunction(() => {
             const counter = document.querySelector('#chat .last_mes .swipes-counter');
             const mes = document.querySelector('#chat .last_mes .mes_text');
-            const counterText = counter ? (counter.innerText || '').replace(/[​]/g, '') : '';
+            const counterText = counter ? (counter.innerText || '').replace(/[\u200b]/g, '') : '';
             return counterText === '2/3' && (mes?.innerText || '').includes('Second variant');
         }, { timeout: 15_000 });
 
@@ -160,7 +165,7 @@ test.describe('#3 — multi-swipe persistence', () => {
         const before = await getChatSnapshot(page);
         const lastBefore = before.messages[before.messages.length - 1];
         expect(lastBefore.swipes).toBeTruthy();
-        expect(lastBefore.swipes.length).toBe(3);
+        expect(lastBefore.swipes).toHaveLength(3);
         expect(lastBefore.swipe_id).toBe(1);
         expect(lastBefore.swipes[0]).toContain('First variant');
         expect(lastBefore.swipes[1]).toContain('Second variant');
@@ -183,7 +188,7 @@ test.describe('#3 — multi-swipe persistence', () => {
         const after = await getChatSnapshot(page);
         const lastAfter = after.messages[after.messages.length - 1];
         expect(lastAfter.swipes).toBeTruthy();
-        expect(lastAfter.swipes.length, 'swipes count should survive restart').toBe(3);
+        expect(lastAfter.swipes, 'swipes count should survive restart').toHaveLength(3);
         expect(lastAfter.swipe_id, 'selected swipe index should survive restart').toBe(1);
         expect(lastAfter.swipes[0]).toContain('First variant');
         expect(lastAfter.swipes[1]).toContain('Second variant');

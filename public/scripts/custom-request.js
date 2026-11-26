@@ -3,9 +3,62 @@ import { extractJsonFromData, extractMessageFromData, getGenerateUrl, getRequest
 import { getTextGenServer, createTextGenGenerationData, setting_names, textgenerationwebui_settings } from './textgen-settings.js';
 import { extractReasoningFromData } from './reasoning.js';
 import { formatInstructModeChat, formatInstructModePrompt, getInstructStoppingSequences } from './instruct-mode.js';
-import { getStreamingReply, tryParseStreamingError, createGenerationParameters, isOpenAIConnectionPresetField, settingsToUpdate, oai_settings } from './openai.js';
+import { tryParseStreamingError, createGenerationParameters, isOpenAIConnectionPresetField, settingsToUpdate, oai_settings } from './openai.js';
+import { ProtocolParseError, createProtocolStreamParser, isParsedTurnEmpty, parseCompatChatCompletionResponse, resolveWireProtocol } from './lib/protocol-parser/index.js';
 import { unescapeMacroBracesInRequestData } from './macros/util/escape.js';
 import EventSourceStream from './sse-stream.js';
+import { acquireActivityLease, resolveRequestActivityLeaseOptions, withActivityLease } from './activity-guard.js';
+
+function resolveCustomRequestLeaseOptions(requestOptions) {
+    const activity = requestOptions && typeof requestOptions === 'object' ? requestOptions.activity : undefined;
+    return resolveRequestActivityLeaseOptions(activity, 'core:custom-request');
+}
+
+function runWithRequestActivityLease(leaseOptions, fn) {
+    return leaseOptions ? withActivityLease(leaseOptions, fn) : fn();
+}
+
+function wrapStreamFactoryWithActivityLease(leaseOptions, createStream) {
+    if (!leaseOptions) {
+        return createStream;
+    }
+    return async function* streamData() {
+        const release = acquireActivityLease(leaseOptions);
+        try {
+            yield* createStream();
+        } finally {
+            release();
+        }
+    };
+}
+
+async function openSseStreamWithLease(url, sanitizedData, signal, leaseOptions, { allowJsonFallback = false } = {}) {
+    return await runWithRequestActivityLease(leaseOptions, async () => {
+        const response = await fetch(url, {
+            method: 'POST',
+            headers: getRequestHeaders(),
+            cache: 'no-cache',
+            body: JSON.stringify(sanitizedData),
+            signal: signal ?? new AbortController().signal,
+        });
+
+        if (!response.ok) {
+            const text = await response.text();
+            tryParseStreamingError(response, text, { quiet: true });
+
+            throw new Error(`Got response status ${response.status}`);
+        }
+
+        const contentType = String(response.headers?.get?.('content-type') || '').toLowerCase();
+        if (allowJsonFallback && contentType.includes('application/json')) {
+            return { response, reader: null, eventStream: null, isJsonFallback: true };
+        }
+
+        const eventStream = new EventSourceStream();
+        response.body.pipeThrough(eventStream);
+        return { response, reader: eventStream.readable.getReader(), eventStream, isJsonFallback: false };
+    });
+}
 
 // #region Type Definitions
 /**
@@ -113,58 +166,45 @@ export class TextCompletionService {
      * @param {TextCompletionPayload} data Request data
      * @param {boolean?} extractData Extract message from the response. Default true
      * @param {AbortSignal?} signal
+     * @param {{ activity?: boolean|object }} [requestOptions]
      * @returns {Promise<ExtractedData | (() => AsyncGenerator<StreamResponse>)>} If not streaming, returns extracted data; if streaming, returns a function that creates an AsyncGenerator
      * @throws {Error}
      */
-    static async sendRequest(data, extractData = true, signal = null) {
+    static async sendRequest(data, extractData = true, signal = null, requestOptions = {}) {
         const sanitizedData = unescapeMacroBracesInRequestData(data);
+        const leaseOptions = resolveCustomRequestLeaseOptions(requestOptions);
         if (!data.stream) {
-            const response = await fetch(getGenerateUrl(this.TYPE), {
-                method: 'POST',
-                headers: getRequestHeaders(),
-                cache: 'no-cache',
-                body: JSON.stringify(sanitizedData),
-                signal: signal ?? new AbortController().signal,
+            return await runWithRequestActivityLease(leaseOptions, async () => {
+                const response = await fetch(getGenerateUrl(this.TYPE), {
+                    method: 'POST',
+                    headers: getRequestHeaders(),
+                    cache: 'no-cache',
+                    body: JSON.stringify(sanitizedData),
+                    signal: signal ?? new AbortController().signal,
+                });
+
+                const json = await response.json();
+                if (!response.ok || json.error) {
+                    throw new Error(String(json.error?.message || 'Response not OK'));
+                }
+
+                if (!extractData) {
+                    return json;
+                }
+
+                return {
+                    content: extractMessageFromData(json, this.TYPE),
+                    reasoning: extractReasoningFromData(json, {
+                        mainApi: this.TYPE,
+                        textGenType: data.api_type,
+                        ignoreShowThoughts: true,
+                    }),
+                };
             });
-
-            const json = await response.json();
-            if (!response.ok || json.error) {
-                throw new Error(String(json.error?.message || 'Response not OK'));
-            }
-
-            if (!extractData) {
-                return json;
-            }
-
-            return {
-                content: extractMessageFromData(json, this.TYPE),
-                reasoning: extractReasoningFromData(json, {
-                    mainApi: this.TYPE,
-                    textGenType: data.api_type,
-                    ignoreShowThoughts: true,
-                }),
-            };
         }
 
-        const response = await fetch('/api/backends/text-completions/generate', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            cache: 'no-cache',
-            body: JSON.stringify(sanitizedData),
-            signal: signal ?? new AbortController().signal,
-        });
-
-        if (!response.ok) {
-            const text = await response.text();
-            tryParseStreamingError(response, text, { quiet: true });
-
-            throw new Error(`Got response status ${response.status}`);
-        }
-
-        const eventStream = new EventSourceStream();
-        response.body.pipeThrough(eventStream);
-        const reader = eventStream.readable.getReader();
-        return async function* streamData() {
+        const { response, reader } = await openSseStreamWithLease('/api/backends/text-completions/generate', sanitizedData, signal, leaseOptions);
+        return wrapStreamFactoryWithActivityLease(leaseOptions, async function* streamData() {
             let text = '';
             const swipes = [];
             const state = { reasoning: '', finishReason: null };
@@ -193,7 +233,7 @@ export class TextCompletionService {
 
                 yield { text, swipes, state };
             }
-        };
+        });
     }
 
     /**
@@ -288,7 +328,7 @@ export class TextCompletionService {
      * @throws {Error}
      */
     static async processRequest(requestData, options = {}, extractData = true, signal = null) {
-        const { presetName, instructName } = options;
+        const { presetName, instructName, instructSettings, activity } = options || {};
 
         // remove any undefined params in given request data
         requestData = this.createRequestData(requestData);
@@ -302,7 +342,7 @@ export class TextCompletionService {
                 const instructPresetManager = getPresetManager('instruct');
                 instructPreset = instructPresetManager?.getCompletionPresetByName(instructName);
                 if (instructPreset) {
-                    requestData.prompt = this.constructPrompt(prompt, instructPreset, options.instructSettings);
+                    requestData.prompt = this.constructPrompt(prompt, instructPreset, instructSettings);
                     const stoppingStrings = getInstructStoppingSequences({ customInstruct: instructPreset, useStopStrings: false });
                     requestData.stop = stoppingStrings;
                     requestData.stopping_strings = stoppingStrings;
@@ -333,7 +373,7 @@ export class TextCompletionService {
             }
         }
 
-        const response = await this.sendRequest(requestData, extractData, signal);
+        const response = await this.sendRequest(requestData, extractData, signal, { activity });
 
         // Remove stopping strings from the end
         if (!requestData.stream && extractData) {
@@ -463,86 +503,195 @@ export class ChatCompletionService {
      * @param {ChatCompletionPayload} data Request data
      * @param {boolean?} extractData Extract message from the response. Default true
      * @param {AbortSignal?} signal Abort signal
+     * @param {{ activity?: boolean|object }} [requestOptions]
      * @returns {Promise<ExtractedData | (() => AsyncGenerator<StreamResponse>)>} If not streaming, returns extracted data; if streaming, returns a function that creates an AsyncGenerator
      * @throws {Error}
      */
-    static async sendRequest(data, extractData = true, signal = null) {
-        const response = await fetch('/api/backends/chat-completions/generate', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            cache: 'no-cache',
-            body: JSON.stringify(unescapeMacroBracesInRequestData(data)),
-            signal: signal ?? new AbortController().signal,
-        });
-
+    static async sendRequest(data, extractData = true, signal = null, requestOptions = {}) {
+        const sanitizedData = unescapeMacroBracesInRequestData(data);
+        const leaseOptions = resolveCustomRequestLeaseOptions(requestOptions);
         if (!data.stream) {
-            const json = await response.json();
-            if (!response.ok || json.error) {
-                throw new Error(String(json.error?.message || 'Response not OK'));
-            }
+            return await runWithRequestActivityLease(leaseOptions, async () => {
+                const response = await fetch('/api/backends/chat-completions/generate', {
+                    method: 'POST',
+                    headers: getRequestHeaders(),
+                    cache: 'no-cache',
+                    body: JSON.stringify(sanitizedData),
+                    signal: signal ?? new AbortController().signal,
+                });
 
-            if (!extractData) {
-                return json;
-            }
+                const json = await response.json();
+                const arrayError = Array.isArray(json) ? json[0]?.error : null;
+                const nativeMessageError = !Array.isArray(json)
+                    && json && typeof json === 'object'
+                    && typeof json.message === 'string' && json.message.trim().length > 0
+                    && !Array.isArray(json.choices) && !Array.isArray(json.candidates) && !Array.isArray(json.content) && !Array.isArray(json.output);
+                if (!response.ok || json?.error || arrayError || nativeMessageError) {
+                    const errObj = json?.error ?? arrayError;
+                    const errMsg = typeof errObj === 'string'
+                        ? errObj
+                        : (errObj?.message || (nativeMessageError ? json.message : 'Response not OK'));
+                    throw new Error(String(errMsg || 'Response not OK'));
+                }
 
-            const result = {
-                content: extractMessageFromData(json, this.TYPE),
-                reasoning: extractReasoningFromData(json, {
-                    mainApi: this.TYPE,
-                    textGenType: data.chat_completion_source,
-                    ignoreShowThoughts: true,
-                }),
-            };
-            // Try parse JSON
-            if (data.json_schema) {
-                result.content = JSON.parse(extractJsonFromData(json, { mainApi: this.TYPE, chatCompletionSource: data.chat_completion_source }));
-            }
-            return result;
+                if (!extractData) {
+                    return json;
+                }
+
+                const protocol = resolveWireProtocol(data.chat_completion_source);
+                let result;
+                if (protocol) {
+                    const turn = parseCompatChatCompletionResponse(protocol, json);
+                    result = {
+                        content: turn.text,
+                        reasoning: turn.reasoning,
+                    };
+                } else {
+                    result = {
+                        content: extractMessageFromData(json, this.TYPE),
+                        reasoning: extractReasoningFromData(json, {
+                            mainApi: this.TYPE,
+                            chatCompletionSource: data.chat_completion_source,
+                            ignoreShowThoughts: true,
+                        }),
+                    };
+                }
+                // Try parse JSON
+                if (data.json_schema) {
+                    result.content = JSON.parse(
+                        extractJsonFromData(json, { mainApi: this.TYPE, chatCompletionSource: data.chat_completion_source }),
+                    );
+                }
+                return result;
+            });
         }
 
-        if (!response.ok) {
-            const text = await response.text();
-            tryParseStreamingError(response, text, { quiet: true });
-
-            throw new Error(`Got response status ${response.status}`);
+        const { response, reader, eventStream, isJsonFallback } = await openSseStreamWithLease(
+            '/api/backends/chat-completions/generate',
+            sanitizedData,
+            signal,
+            leaseOptions,
+            { allowJsonFallback: true },
+        );
+        if (isJsonFallback) {
+            const source = data.chat_completion_source || 'openai';
+            return wrapStreamFactoryWithActivityLease(leaseOptions, async function* streamJsonFallback() {
+                const json = await response.json();
+                const protocol = resolveWireProtocol(source);
+                const turn = protocol
+                    ? parseCompatChatCompletionResponse(protocol, json)
+                    : { text: extractMessageFromData(json, ChatCompletionService.TYPE), reasoning: '', images: [], swipes: [], signature: '', finishReason: null };
+                yield {
+                    text: turn.text ?? '',
+                    swipes: Array.isArray(turn.swipes) ? turn.swipes : [],
+                    state: {
+                        reasoning: turn.reasoning ?? '',
+                        images: Array.isArray(turn.images) ? turn.images : [],
+                        signature: turn.signature || '',
+                        finishReason: turn.finishReason ?? null,
+                    },
+                };
+            });
         }
-
-        const eventStream = new EventSourceStream();
-        response.body.pipeThrough(eventStream);
-        const reader = eventStream.readable.getReader();
-        return async function* streamData() {
+        let streamParser;
+        try {
+            streamParser = createProtocolStreamParser(data.chat_completion_source || 'openai');
+        } catch (err) {
+            try { await reader.cancel(); } catch { /* ignore cancel failure */ }
+            try { reader.releaseLock(); } catch { /* already released */ }
+            throw err;
+        }
+        return wrapStreamFactoryWithActivityLease(leaseOptions, async function* streamData() {
             let text = '';
             const swipes = [];
-            const state = { reasoning: '', images: [], signature: '', toolSignatures: {}, finishReason: null };
-            while (true) {
-                const { done, value } = await reader.read();
-                if (done) return;
-                const rawData = value.data;
-                if (rawData === '[DONE]') return;
-                tryParseStreamingError(response, rawData, { quiet: true });
-                const parsed = JSON.parse(rawData);
+            const state = { reasoning: '', images: [], signature: '', finishReason: null };
+            let sawDirectText = false;
+            let sawAnyFrame = false;
+            let finishedNormally = false;
+            try {
+                while (true) {
+                    const { done, value } = await reader.read();
+                    if (done) {
+                        if (!signal?.aborted) {
+                            const invalidSse = eventStream?.getInvalidDiagnostic?.();
+                            if (!sawAnyFrame && invalidSse) {
+                                throw new ProtocolParseError({
+                                    protocol: streamParser.protocol,
+                                    stage: 'sse',
+                                    location: 'stream',
+                                    message: 'Expected text/event-stream SSE frames, received non-SSE response body.',
+                                    rawDiagnostic: invalidSse,
+                                });
+                            }
+                            let finalTurn;
+                            try {
+                                finalTurn = streamParser.finish();
+                            } catch (err) {
+                                if (err instanceof ProtocolParseError && err.stage === 'eof') {
+                                    const snap = streamParser.getSnapshot();
+                                    if (!isParsedTurnEmpty(snap) || text.length > 0) {
+                                        console.warn('[custom-request] Stream closed without terminal marker; preserving received output:', err.message);
+                                        finalTurn = snap;
+                                    } else {
+                                        throw err;
+                                    }
+                                } else {
+                                    throw err;
+                                }
+                            }
+                            const prevSig = state.signature;
+                            const prevFinish = state.finishReason;
+                            state.signature = finalTurn.signature || state.signature;
+                            state.finishReason = finalTurn.finishReason;
+                            if (state.signature !== prevSig || state.finishReason !== prevFinish) {
+                                yield { text, swipes, state };
+                            }
+                        }
+                        finishedNormally = true;
+                        return;
+                    }
+                    sawAnyFrame = true;
+                    const rawData = value.data;
+                    if (rawData === '[DONE]') {
+                        streamParser.feedFrame('[DONE]');
+                        continue;
+                    }
+                    const frame = streamParser.feedFrame(rawData, value.event);
+                    if (frame.textDelta) {
+                        sawDirectText = true;
+                        text += frame.textDelta;
+                    } else if (!sawDirectText && frame.refusalDelta) {
+                        text += frame.refusalDelta;
+                    }
+                    if (frame.choiceTextDeltas) {
+                        for (const [choiceIdxKey, deltaStr] of Object.entries(frame.choiceTextDeltas)) {
+                            const swipeIdx = Number(choiceIdxKey) - 1;
+                            if (swipeIdx >= 0 && deltaStr) {
+                                swipes[swipeIdx] = (swipes[swipeIdx] || '') + deltaStr;
+                            }
+                        }
+                    }
+                    if (frame.reasoningDelta) {
+                        state.reasoning += frame.reasoningDelta;
+                    }
+                    if (Array.isArray(frame.imagesDelta) && frame.imagesDelta.length > 0) {
+                        state.images.push(...frame.imagesDelta);
+                    }
+                    if (frame.hasMetadataUpdate) {
+                        const snap = streamParser.getSnapshot();
+                        state.signature = snap.signature || '';
+                        state.finishReason = snap.finishReason;
+                    }
 
-                const reply = getStreamingReply(parsed, state, {
-                    chatCompletionSource: data.chat_completion_source,
-                    overrideShowThoughts: true,
-                });
-                if (Array.isArray(parsed?.choices) && parsed?.choices?.[0]?.index > 0) {
-                    const swipeIndex = parsed.choices[0].index - 1;
-                    swipes[swipeIndex] = (swipes[swipeIndex] || '') + reply;
-                } else {
-                    text += reply;
+                    yield { text, swipes: swipes, state };
                 }
-
-                const rawFinish = parsed?.choices?.[0]?.finish_reason
-                    ?? parsed?.choices?.[0]?.delta?.finish_reason
-                    ?? null;
-                if (rawFinish) {
-                    state.finishReason = String(rawFinish);
+            } finally {
+                if (!finishedNormally) {
+                    try { await reader.cancel(); } catch { /* ignore cancel failure */ }
                 }
-
-                yield { text, swipes: swipes, state };
+                try { reader.releaseLock(); } catch { /* already released */ }
             }
-        };
+        });
     }
 
     /**
@@ -550,13 +699,14 @@ export class ChatCompletionService {
      * @param {ChatCompletionPayload} requestData - payload data, overriding preset if given
      * @param {Object} options - Configuration options
      * @param {string?} [options.presetName] - Name of the preset to use for generation settings
+     * @param {boolean|object} [options.activity] - Activity guard lease override or `false` to opt out
      * @param {boolean} [extractData=true] - Whether to extract structured data from response
      * @param {AbortSignal?} [signal] - Abort signal
      * @returns {Promise<ExtractedData | (() => AsyncGenerator<StreamResponse>)>} If not streaming, returns extracted data; if streaming, returns a function that creates an AsyncGenerator
      * @throws {Error}
      */
-    static async processRequest(requestData, options, extractData = true, signal = null) {
-        const { presetName } = options;
+    static async processRequest(requestData, options = {}, extractData = true, signal = null) {
+        const { presetName, activity } = options || {};
         requestData = this.createRequestData(requestData);
 
         // Apply generation preset if specified
@@ -575,7 +725,7 @@ export class ChatCompletionService {
             }
         }
 
-        return await this.sendRequest(requestData, extractData, signal);
+        return await this.sendRequest(requestData, extractData, signal, { activity });
     }
 
     /**
@@ -611,6 +761,9 @@ export class ChatCompletionService {
             // The order is: connection profile => CC preset => CC settings
             overridePayload[field] = overridePayload[field] || settings[field] || oai_settings[field];
         });
+        if (overridePayload.chat_completion_source) {
+            settings.chat_completion_source = overridePayload.chat_completion_source;
+        }
 
         // Convert from settings to generation payload
         const data = await createGenerationParameters(settings, overridePayload.model, 'quiet', overridePayload.messages);

@@ -1,6 +1,5 @@
 import { characters, saveSettingsDebounced, substituteParams, substituteParamsExtended, this_chid } from '../../../script.js';
 import { extension_settings, writeExtensionField } from '../../extensions.js';
-import { t } from '../../i18n.js';
 import { getPresetManager } from '../../preset-manager.js';
 import { regexFromString } from '../../utils.js';
 import { lodash } from '../../../lib.js';
@@ -43,7 +42,14 @@ const REGEX_SCRIPT_TYPE_LABELS = Object.freeze({
 });
 const warnedInvalidPlacementScripts = new Set();
 let shownInvalidPlacementToast = false;
-const pendingPersistedRegexScriptCleanups = new Set();
+
+function normalizeCharacterId(value) {
+    if (value === undefined || value === null || value === '') {
+        return null;
+    }
+    const parsed = Number(value);
+    return Number.isInteger(parsed) && parsed >= 0 ? parsed : null;
+}
 
 function isPersistedRegexScriptRecord(script) {
     return Boolean(script) && typeof script === 'object' && !Array.isArray(script);
@@ -53,113 +59,158 @@ function filterValidPersistedRegexScripts(scripts) {
     return Array.isArray(scripts) ? scripts.filter(isPersistedRegexScriptRecord) : [];
 }
 
-function getPersistedRegexScriptCleanupKey(scriptType) {
+function cloneValidPersistedRegexScripts(scripts) {
+    return filterValidPersistedRegexScripts(scripts).map(script => structuredClone(script));
+}
+
+/**
+ * Captures the current storage target identity for a regex script type before async work.
+ * @param {SCRIPT_TYPES} scriptType
+ * @returns {{ scriptType: SCRIPT_TYPES, characterId?: number | null, character?: object | null, avatar?: string, presetApiId?: string | null, presetName?: string | null }}
+ */
+export function captureRegexTarget(scriptType) {
     switch (scriptType) {
-        case SCRIPT_TYPES.GLOBAL:
-            return 'global';
-        case SCRIPT_TYPES.SCOPED:
-            return `scoped:${String(characters?.[this_chid]?.avatar || '').trim()}`;
+        case SCRIPT_TYPES.SCOPED: {
+            const characterId = normalizeCharacterId(this_chid);
+            const character = characterId !== null ? (characters?.[characterId] ?? null) : null;
+            return {
+                scriptType,
+                characterId,
+                character,
+                avatar: String(character?.avatar || '').trim(),
+            };
+        }
         case SCRIPT_TYPES.PRESET:
-            return `preset:${String(getCurrentPresetAPI?.() || '').trim()}:${String(getCurrentPresetName?.() || '').trim()}`;
+            return {
+                scriptType,
+                presetApiId: getCurrentPresetAPI?.() ?? null,
+                presetName: getCurrentPresetName?.() ?? null,
+            };
+        case SCRIPT_TYPES.GLOBAL:
         default:
-            return '';
+            return { scriptType };
     }
 }
 
-function getPersistedRegexScriptCleanupToastMessage(scriptType) {
-    switch (scriptType) {
-        case SCRIPT_TYPES.GLOBAL:
-            return t`Global regex entries contained invalid data. Invalid entries were removed automatically. Check the browser console for details.`;
-        case SCRIPT_TYPES.SCOPED:
-            return t`Character-scoped regex entries contained invalid data. Invalid entries were removed automatically. Check the browser console for details.`;
-        case SCRIPT_TYPES.PRESET:
-            return t`Preset regex entries contained invalid data. Invalid entries were removed automatically. Check the browser console for details.`;
-        default:
-            return t`Some regex scripts contained invalid data. Invalid entries were removed automatically. Check the browser console for details.`;
+const CHARACTER_API_PROXY_TARGET = Symbol.for('luker.characterApiProxyTarget');
+
+function unwrapCharacterTarget(value) {
+    let current = value;
+    while (current && typeof current === 'object') {
+        const unwrapped = current[CHARACTER_API_PROXY_TARGET];
+        if (!unwrapped || unwrapped === current) {
+            break;
+        }
+        current = unwrapped;
     }
+    return current;
 }
 
-function schedulePersistedRegexScriptCleanup(scriptType, scripts) {
-    const cleanupKey = getPersistedRegexScriptCleanupKey(scriptType);
-    if (!cleanupKey || pendingPersistedRegexScriptCleanups.has(cleanupKey)) {
-        return;
-    }
-
-    const nextScripts = structuredClone(filterValidPersistedRegexScripts(scripts));
-    const targetChid = Number(this_chid);
-    const targetPresetApiId = String(getCurrentPresetAPI?.() || '').trim();
-    const targetPresetName = String(getCurrentPresetName?.() || '').trim();
-    pendingPersistedRegexScriptCleanups.add(cleanupKey);
-
-    if (typeof toastr !== 'undefined') {
-        toastr.error(getPersistedRegexScriptCleanupToastMessage(scriptType), t`Regex script error`);
-    }
-
-    queueMicrotask(() => {
-        void (async () => {
-            try {
-                switch (scriptType) {
-                    case SCRIPT_TYPES.GLOBAL:
-                        extension_settings.regex = nextScripts;
-                        saveSettingsDebounced();
-                        break;
-                    case SCRIPT_TYPES.SCOPED: {
-                        if (!Number.isInteger(targetChid)) {
-                            return;
-                        }
-                        await writeExtensionField(targetChid, 'regex_scripts', nextScripts);
-                        break;
-                    }
-                    case SCRIPT_TYPES.PRESET: {
-                        if (!targetPresetApiId || !targetPresetName) {
-                            return;
-                        }
-                        const presetManager = getPresetManager(targetPresetApiId);
-                        if (!presetManager) {
-                            return;
-                        }
-                        await presetManager.writePresetExtensionField({ name: targetPresetName, path: 'regex_scripts', value: nextScripts });
-                        break;
-                    }
-                    default:
-                        break;
-                }
-            } catch (error) {
-                console.warn('[Regex] Failed to persist sanitized regex scripts', {
-                    scriptType: REGEX_SCRIPT_TYPE_LABELS[scriptType] || String(scriptType),
-                    cleanupKey,
-                    error,
-                });
-            } finally {
-                pendingPersistedRegexScriptCleanups.delete(cleanupKey);
+function resolveScopedCharacterTarget(target = null) {
+    if (target && Object.prototype.hasOwnProperty.call(target, 'character')) {
+        const expectedCharacter = unwrapCharacterTarget(target.character);
+        if (!expectedCharacter) {
+            return null;
+        }
+        const preferredId = normalizeCharacterId(target.characterId);
+        if (preferredId !== null && unwrapCharacterTarget(characters?.[preferredId]) === expectedCharacter) {
+            const matched = characters[preferredId];
+            return {
+                characterId: preferredId,
+                character: matched,
+                avatar: String(matched.avatar || '').trim(),
+            };
+        }
+        if (Array.isArray(characters)) {
+            const reindexed = characters.findIndex(entry => unwrapCharacterTarget(entry) === expectedCharacter);
+            if (reindexed !== -1) {
+                const matched = characters[reindexed];
+                return {
+                    characterId: reindexed,
+                    character: matched,
+                    avatar: String(matched.avatar || '').trim(),
+                };
             }
-        })();
-    });
+        }
+        return null;
+    }
+
+    if (target && (Object.prototype.hasOwnProperty.call(target, 'characterId') || Object.prototype.hasOwnProperty.call(target, 'avatar'))) {
+        const preferredId = normalizeCharacterId(target.characterId);
+        const requestedAvatar = typeof target.avatar === 'string' ? target.avatar.trim() : '';
+        if (preferredId !== null) {
+            const candidate = characters?.[preferredId] ?? null;
+            if (candidate && (!requestedAvatar || String(candidate.avatar || '').trim() === requestedAvatar)) {
+                return {
+                    characterId: preferredId,
+                    character: candidate,
+                    avatar: String(candidate.avatar || '').trim(),
+                };
+            }
+        }
+        if (requestedAvatar && Array.isArray(characters)) {
+            const byAvatar = characters.findIndex(entry => String(entry?.avatar || '').trim() === requestedAvatar);
+            if (byAvatar !== -1) {
+                const candidate = characters[byAvatar];
+                return {
+                    characterId: byAvatar,
+                    character: candidate,
+                    avatar: String(candidate.avatar || '').trim(),
+                };
+            }
+        }
+        return null;
+    }
+
+    const characterId = normalizeCharacterId(this_chid);
+    const character = characterId !== null ? (characters?.[characterId] ?? null) : null;
+    if (characterId === null || !character) {
+        return null;
+    }
+    return {
+        characterId,
+        character,
+        avatar: String(character.avatar || '').trim(),
+    };
 }
 
-function sanitizePersistedRegexScriptList(scripts, scriptType) {
+function resolvePresetTarget(target = null) {
+    if (target && (Object.prototype.hasOwnProperty.call(target, 'presetApiId') || Object.prototype.hasOwnProperty.call(target, 'presetName'))) {
+        return {
+            presetApiId: String(target.presetApiId || '').trim() || null,
+            presetName: String(target.presetName || '').trim() || null,
+        };
+    }
+    return {
+        presetApiId: String(getCurrentPresetAPI?.() || '').trim() || null,
+        presetName: String(getCurrentPresetName?.() || '').trim() || null,
+    };
+}
+
+function sanitizePersistedRegexScriptList(scripts, scriptType, { clone = true, onInvalid = null } = {}) {
     if (!Array.isArray(scripts)) {
         return [];
     }
 
+    const validScripts = [];
     const invalidEntries = [];
-    for (let index = scripts.length - 1; index >= 0; index--) {
+    for (let index = 0; index < scripts.length; index++) {
         if (isPersistedRegexScriptRecord(scripts[index])) {
+            validScripts.push(clone ? structuredClone(scripts[index]) : scripts[index]);
             continue;
         }
         invalidEntries.push({ index, type: scripts[index] === null ? 'null' : typeof scripts[index] });
-        scripts.splice(index, 1);
     }
 
     if (invalidEntries.length > 0) {
-        console.warn('[Regex] Removed invalid persisted regex entries', {
+        console.error('[Regex] Detected invalid persisted regex entries; skipping them', {
             scriptType: REGEX_SCRIPT_TYPE_LABELS[scriptType] || String(scriptType),
             invalidEntries,
         });
-        schedulePersistedRegexScriptCleanup(scriptType, scripts);
+        onInvalid?.(invalidEntries);
     }
 
-    return scripts;
+    return validScripts;
 }
 
 function summarizeRegexScriptForLog(script) {
@@ -176,7 +227,7 @@ function summarizeRegexScriptForLog(script) {
         replaceLength: String(script.replaceString || '').length,
         promptOnly: Boolean(script.promptOnly),
         markdownOnly: Boolean(script.markdownOnly),
-        pluginOnly: Boolean(script.pluginOnly),
+        pluginLanes: getPluginLanes(script),
         runOnEdit: Boolean(script.runOnEdit),
     };
 }
@@ -282,12 +333,28 @@ function normalizeManagedRuntimeRegexScript(script, ownerId) {
         ...script,
         id: scriptId,
         scriptName,
+        trimStrings: normalizeRuntimeTrimStrings(script.trimStrings),
     };
+}
+
+/**
+ * Normalizes `trimStrings` for scripts handed in at runtime.
+ *
+ * The regex editor is the only writer that guarantees the field exists.
+ * Runtime scripts bypass it, and the engine reads the value directly as
+ * soon as a replacement references a capture group.
+ *
+ * @param {unknown} trimStrings The trim strings to normalize
+ * @returns {string[]} The normalized trim strings
+ */
+function normalizeRuntimeTrimStrings(trimStrings) {
+    return Array.isArray(trimStrings) ? trimStrings.map(String) : [];
 }
 
 /**
  * Creates and registers a managed runtime regex provider backed by engine-owned script storage.
  * This is useful for plugins that want `upsert/remove/set/clear` semantics instead of a pure callback provider.
+ * Each script must include a non-empty `id` and `scriptName`. `trimStrings` is filled with an empty list when omitted.
  *
  * @param {string} owner Unique owner id, usually plugin/module name
  * @param {RuntimeRegexProviderOptions} [options] Provider options
@@ -461,7 +528,8 @@ export class RegexProvider {
 /**
  * Registers an in-memory runtime regex provider.
  * Providers are evaluated on each getRegexScripts() call and are never persisted.
- * Each returned script must include a non-empty `scriptName`.
+ * Each returned script must include a non-empty `scriptName`. `trimStrings` is
+ * filled with an empty list when omitted.
  *
  * @param {string} owner Unique owner id, usually plugin/module name
  * @param {(options?: GetRegexScriptsOptions) => RegexScript[] | null | undefined} provider Script provider callback
@@ -521,20 +589,29 @@ function collectRuntimeRegexScripts(options = DEFAULT_GET_REGEX_SCRIPTS_OPTIONS)
             const provider = runtimeProvider?.provider;
             const value = provider?.(options);
             if (!Array.isArray(value)) {
+                if (options.throwOnError && value != null) throw new Error(`Regex provider "${owner}" did not return a script array.`);
+                if (value != null) {
+                    options.onInvalid?.([{ owner, type: typeof value }]);
+                }
                 continue;
             }
             for (const script of value) {
-                if (!script || typeof script !== 'object') {
+                if (!script || typeof script !== 'object' || Array.isArray(script)) {
+                    if (options.throwOnError) throw new Error(`Regex provider "${owner}" returned an invalid script.`);
+                    options.onInvalid?.([{ owner, type: script === null ? 'null' : (Array.isArray(script) ? 'array' : typeof script) }]);
                     continue;
                 }
                 const scriptName = String(script.scriptName || '').trim();
                 if (!scriptName) {
+                    if (options.throwOnError) throw new Error(`Regex provider "${owner}" returned a script without a name.`);
                     console.warn(`collectRuntimeRegexScripts: provider "${owner}" returned a script without scriptName; skipped.`);
+                    options.onInvalid?.([{ owner, type: 'missing_name' }]);
                     continue;
                 }
-                scripts.push({ ...script, scriptName, __runtime_owner: owner });
+                scripts.push({ ...script, scriptName, trimStrings: normalizeRuntimeTrimStrings(script.trimStrings), __runtime_owner: owner });
             }
         } catch (error) {
+            if (options.throwOnError) throw error;
             console.error(`collectRuntimeRegexScripts: provider "${owner}" failed`, error);
         }
     }
@@ -566,31 +643,68 @@ export function getRegexScripts(options = DEFAULT_GET_REGEX_SCRIPTS_OPTIONS) {
 }
 
 /**
+ * Freeze enabled script data without retaining provider callbacks or performance
+ * state. Preset-only tasks do not collect character or runtime-context providers.
+ */
+export function captureRegexScripts({ includeCharacter = true, preset = null } = {}) {
+    if (extension_settings.disabledExtensions.includes('regex')) return [];
+    const copyScripts = value => {
+        const scripts = value ?? [];
+        if (!Array.isArray(scripts) || scripts.some(script => !isPersistedRegexScriptRecord(script))) {
+            throw new Error('Cannot capture invalid persisted regex scripts. Correct them in the Regex settings.');
+        }
+        return JSON.parse(JSON.stringify(scripts));
+    };
+    const scripts = copyScripts(extension_settings.regex);
+    const presetAllowed = preset
+        && extension_settings.preset_allowed_regex?.[preset.apiId]?.includes(preset.name);
+    if (presetAllowed) {
+        scripts.push(...copyScripts(preset.settings.extensions?.regex_scripts));
+    }
+    if (includeCharacter) {
+        const character = characters[this_chid];
+        if (isScopedScriptsAllowed(character)) {
+            scripts.push(...copyScripts(character?.data?.extensions?.regex_scripts));
+        }
+        scripts.push(...collectRuntimeRegexScripts({ allowedOnly: true, throwOnError: true }));
+    }
+    return JSON.parse(JSON.stringify(scripts.filter(script => !isRegexScriptPaused(script.id))));
+}
+
+/**
  * Retrieves the regex scripts for a specific type.
+ * Returned arrays and script records are isolated copies of the persisted entries.
  * @param {SCRIPT_TYPES} scriptType The type of regex scripts to retrieve.
- * @param {GetRegexScriptsOptions} options Options for retrieving the regex scripts
+ * @param {GetRegexScriptsOptions & { target?: ReturnType<typeof captureRegexTarget> | null }} options Options for retrieving the regex scripts
  * @returns {RegexScript[]} An array of regex scripts for the specified type.
  */
-export function getScriptsByType(scriptType, { allowedOnly } = DEFAULT_GET_REGEX_SCRIPTS_OPTIONS) {
+export function getScriptsByType(scriptType, { allowedOnly = false, target = null, clone = true, onInvalid = null } = DEFAULT_GET_REGEX_SCRIPTS_OPTIONS) {
     switch (scriptType) {
         case SCRIPT_TYPE_UNKNOWN:
             return [];
         case SCRIPT_TYPES.GLOBAL:
-            return sanitizePersistedRegexScriptList(extension_settings.regex ?? [], SCRIPT_TYPES.GLOBAL);
+            return sanitizePersistedRegexScriptList(extension_settings.regex ?? [], SCRIPT_TYPES.GLOBAL, { clone, onInvalid });
         case SCRIPT_TYPES.SCOPED: {
-            if (allowedOnly && !extension_settings?.character_allowed_regex?.includes(characters?.[this_chid]?.avatar)) {
+            const scoped = resolveScopedCharacterTarget(target);
+            if (!scoped) {
                 return [];
             }
-            const scopedScripts = characters[this_chid]?.data?.extensions?.regex_scripts;
-            return sanitizePersistedRegexScriptList(scopedScripts, SCRIPT_TYPES.SCOPED);
+            if (allowedOnly && !extension_settings?.character_allowed_regex?.includes(scoped.avatar)) {
+                return [];
+            }
+            const scopedScripts = scoped.character?.data?.extensions?.regex_scripts;
+            return sanitizePersistedRegexScriptList(scopedScripts, SCRIPT_TYPES.SCOPED, { clone, onInvalid });
         }
         case SCRIPT_TYPES.PRESET: {
-            if (allowedOnly && !extension_settings?.preset_allowed_regex?.[getCurrentPresetAPI()]?.includes(getCurrentPresetName())) {
+            const preset = resolvePresetTarget(target);
+            if (allowedOnly && !extension_settings?.preset_allowed_regex?.[preset.presetApiId]?.includes(preset.presetName)) {
                 return [];
             }
-            const presetManager = getPresetManager();
-            const presetScripts = presetManager?.readPresetExtensionField({ path: 'regex_scripts' });
-            return sanitizePersistedRegexScriptList(presetScripts, SCRIPT_TYPES.PRESET);
+            const presetManager = getPresetManager(preset.presetApiId || undefined);
+            const presetScripts = presetManager?.readPresetExtensionField(
+                preset.presetName ? { name: preset.presetName, path: 'regex_scripts' } : { path: 'regex_scripts' },
+            );
+            return sanitizePersistedRegexScriptList(presetScripts, SCRIPT_TYPES.PRESET, { clone, onInvalid });
         }
         default:
             console.warn(`getScriptsByType: Invalid script type ${scriptType}`);
@@ -599,45 +713,155 @@ export function getScriptsByType(scriptType, { allowedOnly } = DEFAULT_GET_REGEX
 }
 
 /**
+ * Serializes a read-modify-write update against character-scoped regex scripts on the captured target character.
+ * @param {(currentScripts: RegexScript[]) => RegexScript[] | null} updater Returns the next script array, or null to skip writing cleanly.
+ * @param {ReturnType<typeof captureRegexTarget> | null} [target=null] Captured scoped character target
+ * @returns {Promise<{ changed: boolean, character: object, characterId: number, scripts: RegexScript[] }>}
+ */
+export async function updateScopedRegexScripts(updater, target = null) {
+    const scoped = resolveScopedCharacterTarget(target);
+    if (!scoped) {
+        console.error('[Regex] Scoped scripts target character is unavailable', {
+            requestedChid: target?.characterId ?? this_chid ?? null,
+            requestedAvatar: target?.avatar ?? null,
+        });
+        throw new Error('Failed to save character-scoped regex scripts: target character is unavailable.');
+    }
+
+    let shouldPersist = true;
+    let computedScripts = [];
+    const saved = await writeExtensionField(
+        scoped.characterId,
+        'regex_scripts',
+        async (currentRaw) => {
+            const currentValid = cloneValidPersistedRegexScripts(currentRaw);
+            const nextRaw = await updater(currentValid);
+            if (nextRaw === null) {
+                shouldPersist = false;
+                computedScripts = currentValid;
+                return currentRaw;
+            }
+            shouldPersist = true;
+            computedScripts = cloneValidPersistedRegexScripts(nextRaw);
+            return computedScripts;
+        },
+        { isCurrent: () => shouldPersist },
+    );
+
+    if (!shouldPersist) {
+        return {
+            changed: false,
+            character: scoped.character,
+            characterId: scoped.characterId,
+            scripts: computedScripts,
+        };
+    }
+
+    if (!saved) {
+        console.error('[Regex] Scoped scripts failed to persist to character extension field', {
+            chid: scoped.characterId,
+            avatar: scoped.avatar || null,
+            scriptCount: computedScripts.length,
+        });
+        throw new Error('Failed to save character-scoped regex scripts.');
+    }
+
+    console.info('[Regex] Scoped scripts persisted to character extension field', {
+        scriptType: REGEX_SCRIPT_TYPE_LABELS[SCRIPT_TYPES.SCOPED],
+        scriptCount: computedScripts.length,
+        chid: scoped.characterId,
+        avatar: scoped.avatar || null,
+        scripts: computedScripts.slice(0, 5).map(summarizeRegexScriptForLog),
+    });
+
+    return {
+        changed: true,
+        character: scoped.character,
+        characterId: scoped.characterId,
+        scripts: computedScripts,
+    };
+}
+
+/**
  * Saves an array of regex scripts for a specific type.
  * @param {RegexScript[]} scripts An array of regex scripts to save.
  * @param {SCRIPT_TYPES} scriptType The type of regex scripts to save.
+ * @param {{ target?: ReturnType<typeof captureRegexTarget> | null, persistGlobal?: (() => Promise<{ ok?: boolean, status?: string, error?: string }>) | null }} [options]
  * @returns {Promise<void>}
  */
-export async function saveScriptsByType(scripts, scriptType) {
-    const normalizedScripts = filterValidPersistedRegexScripts(scripts);
-    const character = characters?.[this_chid];
+export async function saveScriptsByType(scripts, scriptType, options = {}) {
+    const normalizedScripts = cloneValidPersistedRegexScripts(scripts);
+    const scopedTarget = scriptType === SCRIPT_TYPES.SCOPED ? resolveScopedCharacterTarget(options?.target) : null;
+    const presetTarget = scriptType === SCRIPT_TYPES.PRESET ? resolvePresetTarget(options?.target) : null;
+    const character = scriptType === SCRIPT_TYPES.SCOPED ? scopedTarget?.character : characters?.[this_chid];
+    const targetChid = scriptType === SCRIPT_TYPES.SCOPED ? scopedTarget?.characterId : this_chid;
     const context = {
         scriptType: REGEX_SCRIPT_TYPE_LABELS[scriptType] || String(scriptType),
         scriptCount: normalizedScripts.length,
-        chid: this_chid ?? null,
+        chid: targetChid ?? null,
         avatar: character?.avatar || null,
-        currentPresetApi: getCurrentPresetAPI?.() || null,
-        currentPresetName: getCurrentPresetName?.() || null,
+        currentPresetApi: presetTarget?.presetApiId || getCurrentPresetAPI?.() || null,
+        currentPresetName: presetTarget?.presetName || getCurrentPresetName?.() || null,
         scripts: normalizedScripts.slice(0, 5).map(summarizeRegexScriptForLog),
     };
 
     console.info('[Regex] saveScriptsByType requested', context);
 
     switch (scriptType) {
-        case SCRIPT_TYPES.GLOBAL:
+        case SCRIPT_TYPES.GLOBAL: {
+            const previousGlobalScripts = extension_settings.regex;
             extension_settings.regex = normalizedScripts;
+            if (typeof options?.persistGlobal === 'function') {
+                let outcome;
+                try {
+                    outcome = await options.persistGlobal();
+                } catch (error) {
+                    if (extension_settings.regex === normalizedScripts) {
+                        extension_settings.regex = previousGlobalScripts;
+                    }
+                    console.error('[Regex] Global scripts immediate persistence threw', { ...context, error });
+                    throw error;
+                }
+                if (!outcome?.ok || outcome.status !== 'saved') {
+                    if (extension_settings.regex === normalizedScripts) {
+                        extension_settings.regex = previousGlobalScripts;
+                    }
+                    console.error('[Regex] Global scripts immediate persistence failed', { ...context, outcome });
+                    throw new Error(outcome?.error || `Failed to save global regex scripts (${outcome?.status || 'failed'}).`);
+                }
+                console.info('[Regex] Global scripts persisted to extension settings', context);
+                break;
+            }
             saveSettingsDebounced();
             console.info('[Regex] Global scripts staged in extension settings', context);
             break;
-        case SCRIPT_TYPES.SCOPED:
-            await writeExtensionField(this_chid, 'regex_scripts', normalizedScripts);
+        }
+        case SCRIPT_TYPES.SCOPED: {
+            if (!scopedTarget) {
+                console.error('[Regex] Scoped scripts target character is unavailable', context);
+                throw new Error('Failed to save character-scoped regex scripts: target character is unavailable.');
+            }
+            const saved = await writeExtensionField(scopedTarget.characterId, 'regex_scripts', normalizedScripts);
+            if (!saved) {
+                console.error('[Regex] Scoped scripts failed to persist to character extension field', context);
+                throw new Error('Failed to save character-scoped regex scripts.');
+            }
             console.info('[Regex] Scoped scripts persisted to character extension field', context);
             break;
+        }
         case SCRIPT_TYPES.PRESET: {
-            const presetManager = getPresetManager();
-            await presetManager.writePresetExtensionField({ path: 'regex_scripts', value: normalizedScripts });
+            const presetManager = getPresetManager(presetTarget?.presetApiId || undefined);
+            if (!presetManager || !presetTarget?.presetName) {
+                console.error('[Regex] Preset scripts target preset is unavailable', context);
+                throw new Error('Failed to save preset regex scripts: target preset is unavailable.');
+            }
+            await presetManager.writePresetExtensionField({ name: presetTarget.presetName, path: 'regex_scripts', value: normalizedScripts });
             console.info('[Regex] Preset scripts persisted to preset extension field', context);
             break;
         }
         default:
             console.warn(`saveScriptsByType: Invalid script type ${scriptType}`);
-            break;
+            throw new Error(`Invalid regex script type: ${scriptType}`);
     }
 }
 
@@ -814,15 +1038,64 @@ function sanitizeRegexMacro(x) {
         }) : x;
 }
 
+const PLUGIN_LANES = new Set(['request', 'reply']);
+
+/**
+ * Resolve the plugin application points for a script.
+ * Legacy persisted scripts used `pluginOnly` for both points.
+ * @param {object} script The regex script
+ * @returns {Array<'request' | 'reply'>} The selected plugin lanes
+ */
+export function getPluginLanes(script) {
+    if (Array.isArray(script?.pluginLanes)) {
+        return [...new Set(script.pluginLanes.filter(lane => PLUGIN_LANES.has(lane)))];
+    }
+    return script?.pluginOnly ? ['request', 'reply'] : [];
+}
+
+/**
+ * Remove the legacy plugin scope field from a script without mutating it.
+ * @param {object} script The regex script
+ * @returns {object} A copy without the legacy plugin scope field
+ */
+export function omitLegacyPluginScope(script) {
+    if (!script || typeof script !== 'object') {
+        return script;
+    }
+    const { pluginOnly: _legacyPluginOnly, ...rest } = script;
+    return rest;
+}
+
+/**
+ * Normalize a script record so it carries plugin lanes and no legacy field.
+ * @param {object} script The regex script
+ * @returns {object} A copy with `pluginLanes` and without the legacy field
+ */
+export function normalizePluginScriptRecord(script) {
+    if (!script || typeof script !== 'object') {
+        return script;
+    }
+    return { ...omitLegacyPluginScope(script), pluginLanes: getPluginLanes(script) };
+}
+
 /**
  * Parent function to fetch a regexed version of a raw string
  * @param {string} rawString The raw string to be regexed
  * @param {regex_placement} placement The placement of the string
  * @param {RegexParams} params The parameters to use for the regex script
  * @returns {string} The regexed string
- * @typedef {{characterOverride?: string, isMarkdown?: boolean, isPrompt?: boolean, isPluginPrompt?: boolean, isEdit?: boolean, depth?: number }} RegexParams The parameters to use for the regex script
+ * @typedef {{characterOverride?: string, isMarkdown?: boolean, isPrompt?: boolean, isPluginInput?: boolean, isPluginOutput?: boolean, isEdit?: boolean, depth?: number }} RegexParams The parameters to use for the regex script
  */
-export function getRegexedString(rawString, placement, { characterOverride, isMarkdown, isPrompt, isPluginPrompt, isEdit, depth } = {}) {
+export function getRegexedString(rawString, placement, {
+    characterOverride, isMarkdown, isPrompt, isPluginInput, isPluginOutput, isEdit, depth,
+    scripts, substitute, isolated = false,
+} = {}) {
+    if ((scripts !== undefined && !Array.isArray(scripts)) || (isolated && scripts === undefined)) {
+        throw new TypeError('Captured regex execution requires a script snapshot.');
+    }
+    if (isolated && typeof substitute !== 'function') {
+        throw new TypeError('Captured regex execution requires a macro snapshot processor.');
+    }
     // WTF have you passed me?
     if (typeof rawString !== 'string') {
         console.warn('getRegexedString: rawString is not a string. Returning empty string.');
@@ -830,60 +1103,74 @@ export function getRegexedString(rawString, placement, { characterOverride, isMa
     }
 
     let finalString = rawString;
-    if (extension_settings.disabledExtensions.includes('regex') || !rawString || placement === undefined) {
+    if ((!isolated && extension_settings.disabledExtensions.includes('regex')) || !rawString || placement === undefined) {
         return finalString;
     }
 
-    const allRegex = getRegexScripts({ allowedOnly: true });
+    const allRegex = scripts ?? getRegexScripts({ allowedOnly: true, clone: false });
+    const trackPerformance = !isolated && extension_settings.regex_perf_detection !== false;
     allRegex.forEach((script, index) => {
         if (!script || typeof script !== 'object') {
             return;
         }
 
-        const placementList = Array.isArray(script.placement) ? script.placement : null;
+        const pluginLanes = getPluginLanes(script);
+        const placementList = Array.isArray(script.placement)
+            ? script.placement
+            : pluginLanes.length > 0 ? [] : null;
         if (!placementList) {
+            if (isolated) throw new Error(`Regex script "${script.scriptName}" has invalid placement settings.`);
             warnInvalidRegexPlacement(script, index);
             return;
         }
 
-        const hasScopedTarget = Boolean(script.markdownOnly || script.promptOnly || script.pluginOnly);
+        const hasScopedTarget = Boolean(script.markdownOnly || script.promptOnly || pluginLanes.length > 0);
         const matchesScopedTarget =
             // Script applies to Markdown and input is Markdown
             (script.markdownOnly && isMarkdown) ||
-            // Script applies to Generate and input is Generate
+            // Script applies to the main outgoing prompt and input is that prompt
             (script.promptOnly && isPrompt) ||
-            // Script applies to plugin-built messages
-            (script.pluginOnly && isPluginPrompt);
+            // Plugin request lane: text going into a plugin request.
+            (pluginLanes.includes('request') && isPluginInput) ||
+            // Plugin reply lane: assistant text a plugin request returns.
+            (pluginLanes.includes('reply') && isPluginOutput);
+
+        // The reply is always assistant text. Placement describes message
+        // kinds within a stream, so it does not gate the reply lane.
+        const isReplyLane = isPluginOutput && pluginLanes.includes('reply');
 
         if ((hasScopedTarget && matchesScopedTarget) ||
             // Script applies to the persisted chat content only when no scoped target is enabled.
-            (!hasScopedTarget && !isMarkdown && !isPrompt && !isPluginPrompt)) {
+            (!hasScopedTarget && !isMarkdown && !isPrompt && !isPluginInput && !isPluginOutput)) {
             if (isEdit && !script.runOnEdit) {
-                console.debug(`getRegexedString: Skipping script ${script.scriptName} because it does not run on edit`);
+                if (!isolated) console.debug(`getRegexedString: Skipping script ${script.scriptName} because it does not run on edit`);
                 return;
             }
 
-            // Check if the depth is within the min/max depth
-            if (typeof depth === 'number') {
+            // The reply pass has no depth; depth filtering applies to every
+            // other lane that reaches this branch.
+            if (typeof depth === 'number' && !isReplyLane) {
                 if (!isNaN(script.minDepth) && script.minDepth !== null && script.minDepth >= -1 && depth < script.minDepth) {
-                    console.debug(`getRegexedString: Skipping script ${script.scriptName} because depth ${depth} is less than minDepth ${script.minDepth}`);
+                    if (!isolated) console.debug(`getRegexedString: Skipping script ${script.scriptName} because depth ${depth} is less than minDepth ${script.minDepth}`);
                     return;
                 }
 
                 if (!isNaN(script.maxDepth) && script.maxDepth !== null && script.maxDepth >= 0 && depth > script.maxDepth) {
-                    console.debug(`getRegexedString: Skipping script ${script.scriptName} because depth ${depth} is greater than maxDepth ${script.maxDepth}`);
+                    if (!isolated) console.debug(`getRegexedString: Skipping script ${script.scriptName} because depth ${depth} is greater than maxDepth ${script.maxDepth}`);
                     return;
                 }
             }
 
-            if (placementList.includes(placement)) {
-                if (isRegexScriptPaused(script.id)) {
+            if (isReplyLane || placementList.includes(placement)) {
+                if (!isolated && isRegexScriptPaused(script.id)) {
                     return;
                 }
-                const __regexStart = performance.now();
-                finalString = runRegexScript(script, finalString, { characterOverride });
-                const __regexElapsed = performance.now() - __regexStart;
-                recordRegexExecution(script, __regexElapsed);
+                const __regexStart = trackPerformance ? performance.now() : 0;
+                finalString = runRegexScript(script, finalString, { characterOverride, substitute, isolated });
+                if (trackPerformance) {
+                    const __regexElapsed = performance.now() - __regexStart;
+                    recordRegexExecution(script, __regexElapsed);
+                }
             }
         }
     });
@@ -899,7 +1186,7 @@ export function getRegexedString(rawString, placement, { characterOverride, isMa
  * @returns {string} The new string
  * @typedef {{characterOverride?: string}} RegexScriptParams The parameters to use for the regex script
  */
-export function runRegexScript(regexScript, rawString, { characterOverride } = {}) {
+export function runRegexScript(regexScript, rawString, { characterOverride, substitute, isolated = false } = {}) {
     let newString = rawString;
     if (!regexScript || !!(regexScript.disabled) || !regexScript?.findRegex || !rawString) {
         return newString;
@@ -910,19 +1197,23 @@ export function runRegexScript(regexScript, rawString, { characterOverride } = {
             case substitute_find_regex.NONE:
                 return regexScript.findRegex;
             case substitute_find_regex.RAW:
-                return substituteParamsExtended(regexScript.findRegex);
+                return substitute ? substitute(regexScript.findRegex) : substituteParamsExtended(regexScript.findRegex);
             case substitute_find_regex.ESCAPED:
-                return substituteParamsExtended(regexScript.findRegex, {}, sanitizeRegexMacro);
+                return substitute
+                    ? substitute(regexScript.findRegex, { postProcessFn: sanitizeRegexMacro })
+                    : substituteParamsExtended(regexScript.findRegex, {}, sanitizeRegexMacro);
             default:
+                if (isolated) throw new Error(`Regex script "${regexScript.scriptName}" has an unknown substitution mode.`);
                 console.warn(`runRegexScript: Unknown substituteRegex value ${regexScript.substituteRegex}. Using raw regex.`);
                 return regexScript.findRegex;
         }
     };
     const regexString = getRegexString();
-    const findRegex = RegexProvider.instance.get(regexString);
+    const findRegex = isolated ? regexFromString(regexString) : RegexProvider.instance.get(regexString);
 
     // The user skill issued. Return with nothing.
     if (!findRegex) {
+        if (isolated) throw new Error(`Regex script "${regexScript.scriptName}" has an invalid expression.`);
         return newString;
     }
 
@@ -946,13 +1237,13 @@ export function runRegexScript(regexScript, rawString, { characterOverride } = {
             }
 
             // Remove trim strings from the match
-            const filteredMatch = filterString(match, regexScript.trimStrings, { characterOverride });
+            const filteredMatch = filterString(match, regexScript.trimStrings, { characterOverride, substitute });
 
             return filteredMatch;
         });
 
         // Substitute at the end
-        return substituteParams(replaceWithGroups);
+        return (substitute ?? substituteParams)(replaceWithGroups);
     });
 
     return newString;
@@ -965,10 +1256,10 @@ export function runRegexScript(regexScript, rawString, { characterOverride } = {
  * @param {RegexScriptParams} params The parameters to use for the regex filter
  * @returns {string} The filtered string
  */
-function filterString(rawString, trimStrings, { characterOverride } = {}) {
+function filterString(rawString, trimStrings, { characterOverride, substitute = substituteParams } = {}) {
     let finalString = rawString;
     trimStrings.forEach((trimString) => {
-        const subTrimString = substituteParams(trimString, { name2Override: characterOverride });
+        const subTrimString = substitute(trimString, { name2Override: characterOverride });
         finalString = finalString.replaceAll(subTrimString, '');
     });
 

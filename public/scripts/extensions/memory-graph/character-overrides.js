@@ -19,11 +19,8 @@
  * sibling overrides (e.g. schemaOverride when writing advancedOverride)
  * survive the round-trip.
  *
- * Removal is implemented via the `UNSET_VALUE` sentinel. Since
- * `writeExtensionField` is replace-mode, omitting a subkey on the new
- * blob already drops it — but `UNSET_VALUE` is still the way to remove
- * a key from the blob's payload without changing the rest of the shape
- * (the server's `processUnsetSentinels` sweep deletes it post-merge).
+ * Removal omits the selected subkey from the queued replacement, keeping
+ * the acknowledged local and persisted namespace shapes identical.
  *
  * To keep this module decoupled from main.js, callers wire an explicit
  * `deps` object once at module bootstrap (`configure({...})`) carrying:
@@ -35,8 +32,9 @@
  *   - `getSettings`               accessor for the current global settings
  */
 
+import { migrateLegacyWorldInfoToggle } from './config-iteration/advanced-settings.js';
+
 const getContext = Luker.getContext;
-const UNSET_VALUE = Luker.getContext().constants.unset;
 
 let deps = {
     MODULE_NAME: 'memory_graph',
@@ -102,10 +100,16 @@ export function getCharacterSchemaOverrideByAvatar(context, avatar) {
 export function getCharacterAdvancedOverrideByAvatar(context, avatar) {
     const extensionData = getCharacterExtensionDataByAvatar(context, avatar);
     const override = extensionData?.[CHARACTER_ADVANCED_OVERRIDE_KEY];
-    if (!override || typeof override !== 'object') {
+    if (!override || typeof override !== 'object' || Array.isArray(override)) {
         return null;
     }
-    return deps.normalizeAdvancedSettings(override, deps.defaultSettings);
+    if (Object.keys(override).length === 0) {
+        return null;
+    }
+    // Return the raw sparse payload. The caller merges it over the normalized
+    // globals, so filling every registered key here would mask global edits
+    // with stale per-card copies.
+    return { ...override };
 }
 
 export function getEffectiveAdvancedSettings(context = null, settings = null) {
@@ -117,6 +121,7 @@ export function getEffectiveAdvancedSettings(context = null, settings = null) {
     if (!override) {
         return base;
     }
+    migrateLegacyWorldInfoToggle(override);
     return deps.normalizeAdvancedSettings({ ...base, ...override }, base);
 }
 
@@ -174,9 +179,7 @@ export function getAdvancedScopeInfo(context = null, settings = null) {
     const characterName = hasAvatar ? getCharacterDisplayNameByAvatar(ctx, avatar) : '';
     const overrideSettings = hasAvatar ? getCharacterAdvancedOverrideByAvatar(ctx, avatar) : null;
     const hasOverride = Boolean(overrideSettings);
-    const effectiveSettings = hasOverride
-        ? deps.normalizeAdvancedSettings(overrideSettings, currentSettings)
-        : deps.normalizeAdvancedSettings(currentSettings, deps.defaultSettings);
+    const effectiveSettings = getEffectiveAdvancedSettings(ctx, currentSettings);
     return {
         avatar,
         hasAvatar,
@@ -187,7 +190,7 @@ export function getAdvancedScopeInfo(context = null, settings = null) {
     };
 }
 
-export async function persistCharacterSchemaOverride(context, avatar, schema) {
+export async function persistCharacterSchemaOverride(context, avatar, schema, options = {}) {
     const target = String(avatar || '').trim();
     if (!target || typeof context?.writeExtensionField !== 'function') {
         return false;
@@ -196,16 +199,18 @@ export async function persistCharacterSchemaOverride(context, avatar, schema) {
     if (characterIndex < 0) {
         return false;
     }
-    const previous = getCharacterExtensionDataByAvatar(context, target);
-    const next = {
+    const normalized = deps.normalizeNodeTypeSchema(schema);
+    const updater = previous => ({
         ...previous,
-        [CHARACTER_SCHEMA_OVERRIDE_KEY]: deps.normalizeNodeTypeSchema(schema),
-    };
-    await context.writeExtensionField(characterIndex, deps.MODULE_NAME, next);
-    return true;
+        [CHARACTER_SCHEMA_OVERRIDE_KEY]: normalized,
+    });
+    if (options?.requireSaved) {
+        return await context.writeExtensionField(characterIndex, deps.MODULE_NAME, updater, { requireSaved: true });
+    }
+    return await context.writeExtensionField(characterIndex, deps.MODULE_NAME, updater);
 }
 
-export async function removeCharacterSchemaOverride(context, avatar) {
+export async function removeCharacterSchemaOverride(context, avatar, options = {}) {
     const target = String(avatar || '').trim();
     if (!target || typeof context?.writeExtensionField !== 'function') {
         return false;
@@ -214,19 +219,64 @@ export async function removeCharacterSchemaOverride(context, avatar) {
     if (characterIndex < 0) {
         return false;
     }
-    const previous = getCharacterExtensionDataByAvatar(context, target);
-    if (!Object.prototype.hasOwnProperty.call(previous, CHARACTER_SCHEMA_OVERRIDE_KEY)) {
-        return true;
+    const updater = current => {
+        const next = { ...current };
+        delete next[CHARACTER_SCHEMA_OVERRIDE_KEY];
+        return next;
+    };
+    if (options?.requireSaved) {
+        return await context.writeExtensionField(characterIndex, deps.MODULE_NAME, updater, { requireSaved: true });
     }
-    const next = { ...previous };
-    // Use UNSET_VALUE so the server's processUnsetSentinels sweep deletes
-    // the key from the on-disk blob. Plain `null` would only set the field
-    // to null and leave the key in place.
-    next[CHARACTER_SCHEMA_OVERRIDE_KEY] = UNSET_VALUE;
-    await context.writeExtensionField(characterIndex, deps.MODULE_NAME, next);
-    return true;
+    return await context.writeExtensionField(characterIndex, deps.MODULE_NAME, updater);
 }
 
+/**
+ * Apply a sparse patch to the card's advanced-settings override.
+ *
+ * Reads the raw sparse object, shallow-copies it, writes `patch.set`, deletes
+ * `patch.unset` keys, and writes the result back. The payload is not
+ * normalized: only the keys the caller touched differ from the globals. When
+ * no keys remain, the override key is removed from the namespace. Sibling
+ * keys such as `schemaOverride` pass through untouched. A failed write
+ * propagates to the caller.
+ */
+export async function persistCharacterAdvancedOverridePatch(context, avatar, patch = {}, options = {}) {
+    const target = String(avatar || '').trim();
+    if (!target || typeof context?.writeExtensionField !== 'function') {
+        return false;
+    }
+    const characterIndex = getCharacterIndexByAvatar(context, target);
+    if (characterIndex < 0) {
+        return false;
+    }
+    const setValues = structuredClone(patch?.set && typeof patch.set === 'object' ? patch.set : {});
+    const unsetKeys = Array.isArray(patch?.unset) ? patch.unset.map(String) : [];
+    const updater = previous => {
+        const current = previous?.[CHARACTER_ADVANCED_OVERRIDE_KEY];
+        const nextOverride = current && typeof current === 'object' && !Array.isArray(current) ? { ...current } : {};
+        migrateLegacyWorldInfoToggle(nextOverride);
+        Object.assign(nextOverride, setValues);
+        for (const key of unsetKeys) delete nextOverride[key];
+        const next = { ...previous };
+        if (Object.keys(nextOverride).some(key => key !== 'promptDefaultsInitialized')) {
+            next[CHARACTER_ADVANCED_OVERRIDE_KEY] = { ...nextOverride, promptDefaultsInitialized: true };
+        } else {
+            delete next[CHARACTER_ADVANCED_OVERRIDE_KEY];
+        }
+        return next;
+    };
+    if (options?.requireSaved) {
+        return await context.writeExtensionField(characterIndex, deps.MODULE_NAME, updater, { requireSaved: true });
+    }
+    return await context.writeExtensionField(characterIndex, deps.MODULE_NAME, updater);
+}
+
+/**
+ * Legacy full-snapshot write path: normalizes `advancedSettings` into all
+ * registered keys and replaces the card's `advancedOverride` with it. New
+ * writes go through {@link persistCharacterAdvancedOverridePatch} so the card
+ * only stores the keys that differ from the globals.
+ */
 export async function persistCharacterAdvancedOverride(context, avatar, advancedSettings) {
     const target = String(avatar || '').trim();
     if (!target || typeof context?.writeExtensionField !== 'function') {
@@ -236,13 +286,14 @@ export async function persistCharacterAdvancedOverride(context, avatar, advanced
     if (characterIndex < 0) {
         return false;
     }
-    const previous = getCharacterExtensionDataByAvatar(context, target);
-    const next = {
-        ...previous,
-        [CHARACTER_ADVANCED_OVERRIDE_KEY]: deps.normalizeAdvancedSettings(advancedSettings, deps.defaultSettings),
+    const normalized = {
+        ...deps.normalizeAdvancedSettings(advancedSettings, deps.defaultSettings),
+        promptDefaultsInitialized: true,
     };
-    await context.writeExtensionField(characterIndex, deps.MODULE_NAME, next);
-    return true;
+    return await context.writeExtensionField(characterIndex, deps.MODULE_NAME, previous => ({
+        ...previous,
+        [CHARACTER_ADVANCED_OVERRIDE_KEY]: normalized,
+    }), { requireSaved: true });
 }
 
 export async function removeCharacterAdvancedOverride(context, avatar) {
@@ -254,14 +305,9 @@ export async function removeCharacterAdvancedOverride(context, avatar) {
     if (characterIndex < 0) {
         return false;
     }
-    const previous = getCharacterExtensionDataByAvatar(context, target);
-    if (!Object.prototype.hasOwnProperty.call(previous, CHARACTER_ADVANCED_OVERRIDE_KEY)) {
-        return true;
-    }
-    const next = { ...previous };
-    // Same reasoning as removeCharacterSchemaOverride: use UNSET_VALUE so
-    // the server actually deletes the key instead of leaving a null value.
-    next[CHARACTER_ADVANCED_OVERRIDE_KEY] = UNSET_VALUE;
-    await context.writeExtensionField(characterIndex, deps.MODULE_NAME, next);
-    return true;
+    return await context.writeExtensionField(characterIndex, deps.MODULE_NAME, current => {
+        const next = { ...current };
+        delete next[CHARACTER_ADVANCED_OVERRIDE_KEY];
+        return next;
+    });
 }

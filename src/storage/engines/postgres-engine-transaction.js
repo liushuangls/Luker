@@ -1,6 +1,9 @@
-import { NotFoundError } from '../errors.js';
+import { ConflictError, NotFoundError } from '../errors.js';
 import { assertSafeRepoNameShape } from '../name-validation.js';
-import { normalizeLookupText } from '../../util.js';
+import { chatHeaderWithIntegrity, chatLocation, parseChatDocument, parseChatJson } from './chat-record.js';
+import { registerSqlChatMove } from './chat-move.js';
+import { randomUUID } from 'node:crypto';
+import { findNameMatch } from '../../util.js';
 
 // PgTransaction — pg-driver port of MysqlTransaction / SqliteTransaction.
 // Same handler surface and per-kind methods so Repos remain engine-agnostic.
@@ -48,11 +51,15 @@ export class PgTransaction {
     }
 
     async getResource(key)       { return this._h(key.kind, 'getResource').get(key); }
+    async readResource(key)      { return this._h(key.kind, 'readResource').read(key); }
     async putResource(key, rec)  { return this._h(key.kind, 'putResource').put(key, rec); }
-    async deleteResource(key)    { return this._h(key.kind, 'deleteResource').delete(key); }
+    async deleteResource(key, options) { return this._h(key.kind, 'deleteResource').delete(key, options); }
     async listResources(filter)  { return this._h(filter.kind, 'listResources').list(filter); }
 
     async putResourceIfMatch(key, expectedIntegrity, record) {
+        if (key.kind === 'chat' && expectedIntegrity === null) {
+            return { updated: await this._h('chat', 'putResourceIfMatch').put(key, record, { ifAbsent: true }) };
+        }
         const existing = await this.getResource(key);
         if (expectedIntegrity === null) {
             if (existing !== null) return { updated: false };
@@ -101,10 +108,10 @@ function chatKeyToParams(key) {
 export function registerChatHandler(tx) {
     const client = tx._client;
 
-    async function readRow(p) {
+    async function readRow(p, { lock = false } = {}) {
         const r = await client.query(
-            `SELECT doc, integrity, updated_at, created_at
-             FROM chats WHERE handle=$1 AND char_dir=$2 AND name=$3 AND is_group=$4 AND group_id=$5`,
+            `SELECT doc::text AS doc, integrity, updated_at, created_at
+             FROM chats WHERE handle=$1 AND char_dir=$2 AND name=$3 AND is_group=$4 AND group_id=$5${lock ? ' FOR UPDATE' : ''}`,
             [p.handle, p.char_dir, p.name, p.is_group, p.group_id],
         );
         return r.rows[0] || null;
@@ -115,10 +122,7 @@ export function registerChatHandler(tx) {
             const p = chatKeyToParams(key);
             const row = await readRow(p);
             if (!row) return null;
-            const parsed = coerceJson(row.doc);
-            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
-            if (!parsed.header || typeof parsed.header !== 'object' || Array.isArray(parsed.header)) return null;
-            if (!Array.isArray(parsed.body)) return null;
+            const parsed = parseChatDocument(row.doc, key);
             return {
                 key,
                 header: parsed.header,
@@ -128,7 +132,7 @@ export function registerChatHandler(tx) {
                 createdAt: row.created_at,
             };
         },
-        async put(key, record) {
+        async put(key, record, { ifAbsent = false } = {}) {
             if (key.isGroup) {
                 assertSafeRepoNameShape(key.groupId ?? key.name, { field: 'chat.groupId' });
             } else {
@@ -136,19 +140,19 @@ export function registerChatHandler(tx) {
                 assertSafeRepoNameShape(key.name, { field: 'chat.name' });
             }
             const p = chatKeyToParams(key);
-            const headerWithIntegrity = {
-                ...record.header,
-                chat_metadata: {
-                    ...(record.header.chat_metadata ?? {}),
-                    integrity: record.integrity,
-                },
-            };
+            const headerWithIntegrity = chatHeaderWithIntegrity(record);
             const doc = JSON.stringify({ header: headerWithIntegrity, body: record.body });
             // Preserve existing created_at on upsert; only set fresh on first insert.
             const existing = await readRow(p);
             const now = Date.now();
             const updatedAt = record.updatedAt ?? now;
             const createdAt = record.createdAt ?? existing?.created_at ?? now;
+            if (ifAbsent) {
+                const result = await client.query(`INSERT INTO chats (handle, char_dir, name, is_group, group_id, doc, updated_at, created_at)
+                    VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8)
+                    ON CONFLICT (handle, char_dir, name, is_group, group_id) DO NOTHING`, [p.handle, p.char_dir, p.name, p.is_group, p.group_id, doc, updatedAt, createdAt]);
+                return result.rowCount > 0;
+            }
             await client.query(
                 `INSERT INTO chats (handle, char_dir, name, is_group, group_id, doc, updated_at, created_at)
                  VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8)
@@ -208,19 +212,28 @@ export function registerChatHandler(tx) {
     });
 
     // Sidecar tx methods — direct on tx, matching MysqlTransaction surface.
-    tx.getChatState = async (chatKey, namespace) => {
+    tx.hasChatResource = async chatKey => {
+        const p = chatKeyToParams(chatKey);
+        const result = await client.query('SELECT 1 FROM chats WHERE handle=$1 AND char_dir=$2 AND name=$3 AND is_group=$4 AND group_id=$5', [p.handle, p.char_dir, p.name, p.is_group, p.group_id]);
+        return result.rows.length > 0;
+    };
+
+    tx.getChatState = async (chatKey, namespace, { required = false } = {}) => {
         const p = chatKeyToParams(chatKey);
         const r = await client.query(
-            `SELECT doc FROM chat_states
+            `SELECT doc::text AS doc FROM chat_states
              WHERE handle=$1 AND char_dir=$2 AND name=$3 AND is_group=$4 AND group_id=$5 AND namespace=$6`,
             [p.handle, p.char_dir, p.name, p.is_group, p.group_id, namespace],
         );
         const row = r.rows[0];
-        if (!row) return null;
-        return coerceJson(row.doc);
+        if (!row) {
+            if (required) throw new Error(`Cannot read enumerated chat state at ${chatLocation(chatKey, namespace)}: row is missing`);
+            return null;
+        }
+        return parseChatJson(row.doc, chatLocation(chatKey, namespace));
     };
 
-    tx.putChatState = async (chatKey, namespace, doc) => {
+    tx.putChatState = async (chatKey, namespace, doc, { ifAbsent = false } = {}) => {
         const p = chatKeyToParams(chatKey);
         // Precheck parent exists so we raise a typed NotFoundError instead of
         // bubbling Postgres's raw FK error (foreign_key_violation, SQLSTATE
@@ -235,6 +248,13 @@ export function registerChatHandler(tx) {
                 charDir: chatKey.charDir,
                 name: chatKey.name,
             });
+        }
+        if (ifAbsent) {
+            const result = await client.query(`INSERT INTO chat_states (handle, char_dir, name, is_group, group_id, namespace, doc)
+                VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)
+                ON CONFLICT (handle, char_dir, name, is_group, group_id, namespace) DO NOTHING`, [p.handle, p.char_dir, p.name, p.is_group, p.group_id, namespace, JSON.stringify(doc)]);
+            if (result.rowCount === 0) throw new ConflictError('rename_target_exists', { ...chatKey, namespace });
+            return;
         }
         await client.query(
             `INSERT INTO chat_states (handle, char_dir, name, is_group, group_id, namespace, doc)
@@ -264,6 +284,20 @@ export function registerChatHandler(tx) {
         );
         return r.rows.map((row) => row.namespace);
     };
+
+    const params = key => { const p = chatKeyToParams(key); return [p.handle, p.char_dir, p.name, p.is_group, p.group_id]; };
+    registerSqlChatMove(tx, {
+        readParent: key => readRow(chatKeyToParams(key), { lock: true }),
+        readStates: async key => (await client.query(`SELECT namespace, doc::text AS doc FROM chat_states
+            WHERE handle=$1 AND char_dir=$2 AND name=$3 AND is_group=$4 AND group_id=$5 FOR UPDATE`, params(key))).rows,
+        insertParent: async (key, row) => (await client.query(`INSERT INTO chats (handle, char_dir, name, is_group, group_id, doc, updated_at, created_at)
+            VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8)
+            ON CONFLICT (handle, char_dir, name, is_group, group_id) DO NOTHING`, [...params(key), row.doc, row.updated_at, row.created_at])).rowCount > 0,
+        insertState: async (key, state) => (await client.query(`INSERT INTO chat_states (handle, char_dir, name, is_group, group_id, namespace, doc)
+            VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)
+            ON CONFLICT (handle, char_dir, name, is_group, group_id, namespace) DO NOTHING`, [...params(key), state.namespace, state.doc])).rowCount > 0,
+        deleteParent: key => client.query('DELETE FROM chats WHERE handle=$1 AND char_dir=$2 AND name=$3 AND is_group=$4 AND group_id=$5', params(key)),
+    });
 }
 
 export function registerSettingsHandler(tx) {
@@ -273,6 +307,31 @@ export function registerSettingsHandler(tx) {
             const r = await client.query('SELECT doc FROM settings WHERE handle=$1', [key.handle]);
             if (!r.rows.length) return null;
             return coerceJson(r.rows[0].doc);
+        },
+        async read(key) {
+            const r = await client.query('SELECT doc FROM settings WHERE handle=$1', [key.handle]);
+            if (!r.rows.length) return { exists: false };
+            return { exists: true, valid: true, value: coerceJson(r.rows[0].doc) };
+        },
+        async getResourceField(key, segments) {
+            const r = await client.query(
+                'SELECT jsonb_typeof(doc #> $2::text[]) AS type, doc #> $2::text[] AS value FROM settings WHERE handle=$1',
+                [key.handle, segments],
+            );
+            if (!r.rows.length || r.rows[0].type == null) return { exists: false };
+            return {
+                exists: true,
+                value: r.rows[0].value,
+                type: String(r.rows[0].type),
+            };
+        },
+        async getResourceFieldType(key, segments) {
+            const r = await client.query(
+                'SELECT jsonb_typeof(doc #> $2::text[]) AS type FROM settings WHERE handle=$1',
+                [key.handle, segments],
+            );
+            if (!r.rows.length || r.rows[0].type == null) return { exists: false };
+            return { exists: true, type: String(r.rows[0].type) };
         },
         async put(key, record) {
             await client.query(
@@ -287,6 +346,8 @@ export function registerSettingsHandler(tx) {
         },
         list() { throw new Error('PgTransaction.list: settings is a singleton'); },
     });
+    tx.getResourceField = (key, segments) => tx._h('settings', 'getResourceField').getResourceField(key, segments);
+    tx.getResourceFieldType = (key, segments) => tx._h('settings', 'getResourceFieldType').getResourceFieldType(key, segments);
 }
 
 function presetKeyToParams(key) {
@@ -306,6 +367,19 @@ export function registerPresetHandler(tx) {
             const parsed = coerceJson(r.rows[0].doc);
             if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
             return null;
+        },
+        async read(key) {
+            const p = presetKeyToParams(key);
+            const r = await client.query(
+                'SELECT doc FROM presets WHERE handle=$1 AND dir_key=$2 AND name=$3',
+                [p.handle, p.dir_key, p.name],
+            );
+            if (!r.rows.length) return { exists: false };
+            const parsed = coerceJson(r.rows[0].doc);
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                return { exists: true, valid: true, value: parsed };
+            }
+            return { exists: true, valid: false, detail: 'Preset document is not valid JSON.' };
         },
         async put(key, record) {
             assertSafeRepoNameShape(key.name, { field: 'preset.name' });
@@ -381,17 +455,22 @@ export function registerPresetHandler(tx) {
         );
         return r.rows.map((row) => row.namespace);
     };
+    tx.listPresetStateRecords = async ({ handle, dirKey }) => {
+        const result = await client.query('SELECT name, namespace FROM preset_states WHERE handle=$1 AND dir_key=$2 ORDER BY name, namespace', [handle, dirKey]);
+        return result.rows;
+    };
 }
 
 export function registerWorldInfoHandler(tx) {
     const client = tx._client;
 
     async function listAllNames(handle) {
-        const r = await client.query('SELECT name FROM worlds WHERE handle=$1', [handle]);
+        const r = await client.query('SELECT name FROM worlds WHERE handle=$1 ORDER BY name ASC', [handle]);
         return r.rows;
     }
 
-    async function resolveCanonical(handle, requested) {
+    async function resolveCanonical(handle, requested, catalog) {
+        if (catalog) return findNameMatch(catalog, requested) || null;
         const trimmed = String(requested || '').trim();
         if (!trimmed) return null;
         // Exact match first (cheap path; VARCHAR comparison in Postgres is
@@ -402,11 +481,8 @@ export function registerWorldInfoHandler(tx) {
         );
         if (exactRows.rows.length) return exactRows.rows[0].name;
         // Tolerant fallback via normalizeLookupText (NFC + variation-selector strip).
-        const normalizedRequested = normalizeLookupText(trimmed);
-        if (!normalizedRequested) return null;
         const all = await listAllNames(handle);
-        const tolerant = all.find((r) => normalizeLookupText(r.name) === normalizedRequested);
-        return tolerant ? tolerant.name : null;
+        return findNameMatch(all.map(row => row.name), trimmed) || null;
     }
 
     tx._handlers.set('world', {
@@ -430,19 +506,25 @@ export function registerWorldInfoHandler(tx) {
             const canonical = await resolveCanonical(key.handle, key.name);
             const targetName = canonical ?? String(key.name || '').trim();
             if (!targetName) throw new Error(`world put: invalid name ${key.name}`);
+            const revision = randomUUID();
             await client.query(
-                `INSERT INTO worlds (handle, name, doc, updated_at) VALUES ($1, $2, $3::jsonb, $4)
-                 ON CONFLICT (handle, name) DO UPDATE SET doc = EXCLUDED.doc, updated_at = EXCLUDED.updated_at`,
-                [key.handle, targetName, JSON.stringify(record.doc), Date.now()],
+                `INSERT INTO worlds (handle, name, doc, updated_at, revision) VALUES ($1, $2, $3::jsonb, $4, $5)
+                 ON CONFLICT (handle, name) DO UPDATE SET doc = EXCLUDED.doc, updated_at = EXCLUDED.updated_at, revision = EXCLUDED.revision`,
+                [key.handle, targetName, JSON.stringify(record.doc), Date.now(), revision],
             );
+            return revision;
         },
-        async delete(key) {
-            const canonical = await resolveCanonical(key.handle, key.name);
-            if (canonical == null) return false;
+        async delete(key, { expectedVersion, resolvedTarget } = {}) {
+            const canonical = resolvedTarget === undefined ? await resolveCanonical(key.handle, key.name) : resolvedTarget?.locator ?? null;
+            if (canonical == null) {
+                if (expectedVersion !== undefined) throw new ConflictError('world_changed');
+                return false;
+            }
             const r = await client.query(
-                'DELETE FROM worlds WHERE handle=$1 AND name=$2',
-                [key.handle, canonical],
+                'DELETE FROM worlds WHERE handle=$1 AND name=$2' + (expectedVersion === undefined ? '' : ' AND revision=$3'),
+                expectedVersion === undefined ? [key.handle, canonical] : [key.handle, canonical, expectedVersion],
             );
+            if (expectedVersion !== undefined && !r.rowCount) throw new ConflictError('world_changed');
             return r.rowCount > 0;
         },
         async list(filter) {
@@ -468,8 +550,32 @@ export function registerWorldInfoHandler(tx) {
         },
     });
 
+    tx.listWorldNames = async (handle) => {
+        const r = await client.query(
+            'SELECT name FROM worlds WHERE handle=$1 ORDER BY name ASC',
+            [handle],
+        );
+        return r.rows.map((row) => row.name);
+    };
+
     // Returns the canonical world name (no extension) — what WorldInfoRepo.get/save expect.
     tx.resolveWorldName = async (key) => resolveCanonical(key.handle, key.name);
+    tx.captureWorldInfoIdentity = async handle => {
+        const names = (await listAllNames(handle)).map(row => row.name);
+        return {
+            resolve: async requested => {
+                const name = await resolveCanonical(handle, requested, names);
+                return name === null ? null : { name, locator: name };
+            },
+            has: locator => names.includes(locator),
+        };
+    };
+    tx.getWorldInfoVersion = async (key) => {
+        const canonical = await resolveCanonical(key.handle, key.name);
+        if (canonical == null) return null;
+        const r = await client.query('SELECT revision FROM worlds WHERE handle=$1 AND name=$2', [key.handle, canonical]);
+        return r.rows[0]?.revision ?? null;
+    };
 }
 
 export function registerNamedDocHandler(tx) {
@@ -484,6 +590,18 @@ export function registerNamedDocHandler(tx) {
             const parsed = coerceJson(r.rows[0].doc);
             if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
             return parsed;
+        },
+        async read(key) {
+            const r = await client.query(
+                'SELECT doc FROM named_docs WHERE handle=$1 AND bucket=$2 AND name=$3',
+                [key.handle, key.bucket, key.name],
+            );
+            if (!r.rows.length) return { exists: false };
+            const parsed = coerceJson(r.rows[0].doc);
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                return { exists: true, valid: true, value: parsed };
+            }
+            return { exists: true, valid: false, detail: 'Document is not valid JSON.' };
         },
         async put(key, record) {
             assertSafeRepoNameShape(key.name, { field: 'named-doc.name' });

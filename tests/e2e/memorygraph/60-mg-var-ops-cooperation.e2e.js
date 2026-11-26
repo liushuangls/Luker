@@ -23,29 +23,34 @@
 //      (read via the Layer-1 read API for stable assertion) should
 //      contain the literal token; substituteParams resolves it to "7.5".
 
-import { test, expect } from '@playwright/test';
-import { writeFileSync, mkdtempSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { test, expect } from '../../harness/playwright.js';
+import { writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { startServer, tearDownServer } from '../_lib/server.js';
+import { startServer } from '../../harness/server.js';
 import { startMockLLM } from '../_lib/mockLLM.js';
 import { bootstrapCustomBackend, appendConnectionProfile, markOnboarded } from '../_lib/fixtures.js';
 import {
     awaitMainUI,
     selectCharacterByName,
     sendMessageAndAwaitReply,
-    openExtensionsDrawer,
-    openInlineDrawer,
 } from '../_lib/page.js';
-import { openVarOpsPanel, getRenderedVarOpsRows, openMgGraphView } from '../_lib/ui-mg-varops.js';
+import { closeWorkbench } from '../_lib/ui-workbench.js';
+import {
+    openVarOpsPanel,
+    getRenderedVarOpsRows,
+    openMgGraphView,
+    importMgGraph,
+    setMgSettings,
+} from '../_lib/ui-mg-varops.js';
 
 let server, mock, importPath;
 
 const SETVAR_REPLY = '*Seraphina lifts the chart with both hands.* {{setvar::current_omen_threshold::7.5}} "The threshold for tonight reads 7.5 — anything past that and we lift the watch."';
 
-test.beforeAll(async () => {
+test.beforeAll(async ({ workerResources }, testInfo) => {
+    const scope = await workerResources.scenario(testInfo.file);
     mock = await startMockLLM({ scriptedReplies: [SETVAR_REPLY] });
-    server = await startServer({ batchKey: 'memorygraph', scenarioId: 'mg-var-ops' });
+    server = await startServer({ scope, batchKey: 'memorygraph', scenarioId: 'mg-var-ops' });
     markOnboarded({ dataRoot: server.dataRoot });
     bootstrapCustomBackend({ dataRoot: server.dataRoot, baseURL: mock.baseURL });
     appendConnectionProfile({ dataRoot: server.dataRoot, baseURL: mock.baseURL });
@@ -53,7 +58,7 @@ test.beforeAll(async () => {
     // The node we import carries the macro token in its identity field;
     // the macro should round-trip verbatim on storage and expand only
     // when read through substituteParams.
-    const tmpDir = mkdtempSync(resolve(tmpdir(), 'mg-varops-'));
+    const tmpDir = (await scope.directory('mg-varops')).path;
     importPath = resolve(tmpDir, 'macro-node.json');
     writeFileSync(importPath, JSON.stringify({
         version: 2,
@@ -77,34 +82,9 @@ test.beforeAll(async () => {
 });
 
 test.afterAll(async () => {
-    await tearDownServer(server);
+
     await mock?.stop();
 });
-
-async function enableMgViaCheckbox(page) {
-    await openExtensionsDrawer(page);
-    await openInlineDrawer(page, 'memory_graph_settings').catch(() => {});
-    await page.evaluate(() => {
-        const el = document.getElementById('luker_rpg_memory_enabled');
-        if (el && !el.checked) {
-            el.checked = true;
-            el.dispatchEvent(new Event('input', { bubbles: true }));
-            el.dispatchEvent(new Event('change', { bubbles: true }));
-        }
-    });
-}
-
-async function importBindLatest(page, filePath) {
-    await openExtensionsDrawer(page);
-    await openInlineDrawer(page, 'memory_graph_settings').catch(() => {});
-    await page.locator('#luker_rpg_memory_import').click();
-    await page.locator('#luker_rpg_memory_import_file').setInputFiles(filePath);
-    const popup = page.locator('.popup:visible').last();
-    await popup.waitFor({ state: 'visible', timeout: 10_000 });
-    await popup.locator('.popup-button-custom', { hasText: /Bind Latest|绑定最新/ }).first().click();
-    await popup.waitFor({ state: 'detached', timeout: 15_000 }).catch(() => {});
-    await page.waitForTimeout(500);
-}
 
 test.describe('#60 — MG + var_ops co-operation via macro expansion', () => {
     test.setTimeout(180_000);
@@ -112,12 +92,12 @@ test.describe('#60 — MG + var_ops co-operation via macro expansion', () => {
     test('setvar from reply lands in flask panel; MG field expands {{getvar::*}} via substituteParams', async ({ page }) => {
         await awaitMainUI(page, server.baseURL);
         await selectCharacterByName(page, 'Seraphina');
-        await enableMgViaCheckbox(page);
+        await setMgSettings(page, { enabled: true }, { closeAfter: true });
 
         await page.waitForFunction(() => {
             const ctx = window.Luker.getContext();
             return Array.isArray(ctx.chat) && ctx.chat.length >= 1;
-        }, { timeout: 10_000 }).catch(() => {});
+        }, { timeout: 10_000 });
 
         // Send a user turn; the mock reply embeds a setvar macro that
         // the var-op-log extractor will record on the assistant message.
@@ -134,8 +114,8 @@ test.describe('#60 — MG + var_ops co-operation via macro expansion', () => {
         expect(rows).toEqual([
             { op: 'setvar', key: 'current_omen_threshold', value: '7.5', path: '' },
         ]);
-        await page.locator('.popup:visible .popup-button-cancel').last().click().catch(() => {});
-        await page.locator('.var-ops-panel').waitFor({ state: 'detached', timeout: 5000 }).catch(() => {});
+        await page.locator('.popup:visible .popup-button-cancel').last().click();
+        await page.locator('.var-ops-panel').waitFor({ state: 'detached', timeout: 5000 });
 
         // Confirm the chat variable was actually set (apply ran).
         const varSeen = await page.evaluate(() => {
@@ -145,18 +125,18 @@ test.describe('#60 — MG + var_ops co-operation via macro expansion', () => {
         expect(varSeen).toBe('7.5');
 
         // Import the MG node carrying the macro token in its identity field.
-        await importBindLatest(page, importPath);
+        await importMgGraph(page, importPath, { mode: 'bind-latest' });
+        await page.waitForTimeout(500);
 
-        // Open the real View Graph popup — confirms the node renders.
+        // Open the embedded Memory Lens Graph view — confirms the node renders.
         await openMgGraphView(page);
         await page.waitForFunction(() => {
-            const cy = document.querySelector('.luker-rpg-memory-graph-cy');
-            if (!cy) return false;
-            const inst = window.cy || cy.__cytoscape__ || null;
-            if (inst && typeof inst.nodes === 'function') return inst.nodes().length > 0;
-            return !!cy.querySelector('canvas');
+            const canvas = document.querySelector('.wbench .mlens .ml-graph-canvas canvas');
+            const counts = Array.from(document.querySelectorAll('.wbench .mlens .ml-legend-count'))
+                .reduce((sum, el) => sum + Number(el.textContent || 0), 0);
+            return Boolean(canvas) && counts >= 1;
         }, null, { timeout: 15_000 });
-        await page.locator('.popup:visible .popup-button-ok, .popup:visible .popup-button-close, .popup:visible .popup-button-cancel').first().click().catch(() => {});
+        await closeWorkbench(page);
 
         // Read the imported node via Layer-1 — fields are stored
         // verbatim; the raw text must still contain the macro token.

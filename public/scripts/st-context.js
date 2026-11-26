@@ -66,6 +66,8 @@ import {
     updateChatState,
     setVariable,
     getPresetState,
+    listPresetDocuments,
+    readPresetDocument,
     getPresetStateBatch,
     patchPresetState,
     updatePresetState,
@@ -106,8 +108,10 @@ import {
     converter,
     sendTextareaMessage,
     buildObjectPatchOperationsAsync,
+    settingsReady,
 } from '../script.js';
 import {
+    extensionNames,
     extension_settings,
     getExtensionManifest,
     ModuleWorkerWrapper,
@@ -120,6 +124,12 @@ import {
     updateCharacterState,
     getCharacterStateBatch,
     deleteCharacterState,
+    getGlobalState,
+    setGlobalState,
+    patchGlobalState,
+    updateGlobalState,
+    getGlobalStateBatch,
+    deleteGlobalState,
     renderExtensionTemplate,
     renderExtensionTemplateAsync,
     saveMetadataDebounced,
@@ -128,11 +138,11 @@ import {
     writeExtensionFieldBulk,
 } from './extensions.js';
 import { groups, openGroupChat, selected_group, unshallowGroupMembers } from './group-chats.js';
-import { addLocaleData, getCurrentLocale, t, translate } from './i18n.js';
+import { addLocaleData, createScopedI18n, getCurrentLocale, t, translate } from './i18n.js';
 import { hideLoader, showLoader } from './loader.js';
 import { loader } from './action-loader.js';
 import { MacrosParser } from './macros.js';
-import { getChatCompletionModel, oai_settings, openai_settings, openai_setting_names, sendOpenAIRequest, proxies, ZAI_ENDPOINT, stripOpenAIConnectionFieldsFromPreset, saveOpenAIPreset, hasUnsavedOpenAIPresetChanges, promptManager, applyPresetByName } from './openai.js';
+import { getChatCompletionModel, oai_settings, openai_settings, openai_setting_names, sendOpenAIRequest, proxies, ZAI_ENDPOINT, stripOpenAIConnectionFieldsFromPreset, saveOpenAIPreset, hasUnsavedOpenAIPresetChanges, promptManager, applyPresetByName, syncSavedCharacterBoundPreset } from './openai.js';
 import { callGenericPopup, Popup, POPUP_RESULT, POPUP_TYPE } from './popup.js';
 import { power_user, registerDebugFunction, performFuzzySearch } from './power-user.js';
 import { getPresetManager } from './preset-manager.js';
@@ -145,7 +155,22 @@ import {
     importEmbeddedBookForCharacter,
     rebindPreviousPrimaryBook,
 } from './character/post-replace-actions.js';
-import { decodeCardBoundOptionValue } from './character/preset-ref-codec.js';
+import { decodeCardBoundOptionValue } from './lib/preset-ref-codec.js';
+import {
+    STATE_ERROR_REASONS,
+    CONFLICT_CODES,
+    STATE_HINT_MAX_LENGTH,
+    isValidReason,
+    makeStateError,
+    makeStateOk,
+} from './lib/state-errors.js';
+import {
+    formatHttpErrorHint,
+    formatTransportErrorHint,
+    formatConflictHint,
+    formatValidationArgsHint,
+    formatValidationTargetHint,
+} from './lib/state-errors-format.js';
 import { humanizedDateTime, isMobile, shouldSendOnEnter } from './RossAscends-mods.js';
 import { ScraperManager } from './scrapers.js';
 import { executeSlashCommands, executeSlashCommandsWithOptions, registerSlashCommand } from './slash-commands.js';
@@ -168,10 +193,29 @@ import { updateReasoningUI, parseReasoningFromString, getReasoningTemplateByName
 import { IGNORE_SYMBOL, inject_ids } from './constants.js';
 import { macros } from './macros/macro-system.js';
 import { MessageFormatter } from './message-formatter.js';
-import { getRegexedString, regex_placement } from './extensions/regex/engine.js';
+import * as regexEngine from './extensions/regex/engine.js';
+const { getRegexedString, regex_placement } = regexEngine;
 import { addMessages, updateMessages, deleteMessages, getMessage, getMessageCount } from './messages.js';
 import { createFloorState } from './floor-state.js';
 import { generateTask, generateTaskStream, GenerateTaskError, resolveOpenAiStreamFlag } from './generate-task.js';
+
+let substituteCapturedMacrosImpl = null;
+
+function substituteCapturedMacros(content, snapshot, options) {
+    if (typeof substituteCapturedMacrosImpl !== 'function') {
+        throw new Error('Captured task macro substitution is not initialized; capture a TaskPromptContext first.');
+    }
+    return substituteCapturedMacrosImpl(content, snapshot, options);
+}
+
+async function captureTaskPromptContext(options) {
+    const [taskCtxMod, snapshotMod] = await Promise.all([
+        import('./task-prompt-context.js'),
+        import('./macros/snapshot.js'),
+    ]);
+    substituteCapturedMacrosImpl = snapshotMod.substituteCapturedMacros;
+    return await taskCtxMod.captureTaskPromptContext(options);
+}
 import { createMessageEditorHandle, TakeoverError } from './message-takeover.js';
 import { generateHorde } from './horde.js';
 import { getKoboldGenerationData, kai_settings, koboldai_settings, koboldai_setting_names } from './kai-settings.js';
@@ -182,16 +226,29 @@ import { readPluginFloors, floorRecordToTaskMessage } from './lib/plugin-floors.
 import * as ITERATION_LIBRARY_API_NS from './iteration-library/index.js';
 import * as LUKER_TABS_API from './extensions/luker-tabs.js';
 import * as FIELD_HELP_API from './extensions/field-help.js';
+import * as BEHAVIOR_SUMMARY_API from './lens-shared/behavior-summary.js';
 import { skillsApi } from './skills/api.js';
+import { imageGenerationApi } from './image-generation/registry.js';
+import * as RUN_PANEL_API_NS from './run-panel/index.js';
+import * as WORKBENCH_REGISTRY from './workbench/registry.js';
+import {
+    acquireActivityLease,
+    withActivityLease,
+    hasUnloadGuard,
+    hasChatSwitchGuard,
+    hasKeepAliveHold,
+    getActiveActivities,
+    subscribeActivityGuard,
+} from './activity-guard.js';
 import { SECRET_KEYS, secret_state } from './secrets.js';
 import { EmbeddingService } from './embedding-service.js';
+import { accountsEnabled, currentUser } from './user.js';
 import * as LIB_BUNDLE from '../lib.js';
 
 /**
- * Layer 2 / Layer 3 export of the iteration-library surface.
- * Plugin-owned popups (CEA Character, CPA, MG Schema, Orchestrator) consume
- * this directly. The shell-era `iterationStudio` field was removed when the
- * iter-studio shell was retired.
+ * Layer 2 / Layer 3 export of the iteration-library surface, documented in
+ * docs/development/extension-api/iteration-studio.md. Plugin-owned
+ * iteration studios import the same modules at Layer 1.
  */
 const ITERATION_LIBRARY_API = Object.freeze({
     applyEdits: ITERATION_LIBRARY_API_NS.applyEdits,
@@ -201,13 +258,54 @@ const ITERATION_LIBRARY_API = Object.freeze({
     showConflictResolution: ITERATION_LIBRARY_API_NS.showConflictResolution,
     render: ITERATION_LIBRARY_API_NS.render,
     runner: ITERATION_LIBRARY_API_NS.runner,
-    storage: ITERATION_LIBRARY_API_NS.storage,
     textDiff: ITERATION_LIBRARY_API_NS.textDiff,
     zoomOverlay: ITERATION_LIBRARY_API_NS.zoomOverlay,
     ui: ITERATION_LIBRARY_API_NS.ui,
     tools: ITERATION_LIBRARY_API_NS.tools,
     proposalBus: ITERATION_LIBRARY_API_NS.proposalBus,
     bindIterWorkspaceResizer: ITERATION_LIBRARY_API_NS.bindIterWorkspaceResizer,
+});
+
+const RUN_PANEL_API = Object.freeze({
+    createRunStore: RUN_PANEL_API_NS.createRunStore,
+    createRunPanel: RUN_PANEL_API_NS.createRunPanel,
+    PanelRenderer: RUN_PANEL_API_NS.PanelRenderer,
+    DEFAULT_KIND_ICONS: RUN_PANEL_API_NS.DEFAULT_KIND_ICONS,
+    events: RUN_PANEL_API_NS.events,
+    withRound: RUN_PANEL_API_NS.withRound,
+    withStreamingSection: RUN_PANEL_API_NS.withStreamingSection,
+    attachDock: RUN_PANEL_API_NS.attachDock,
+    openRunDock: RUN_PANEL_API_NS.openRunDock,
+    toggleRunDock: RUN_PANEL_API_NS.toggleRunDock,
+    getRunRecorder: RUN_PANEL_API_NS.getRunRecorder,
+    getRunDockPrefs: RUN_PANEL_API_NS.getRunDockPrefs,
+    setRunDockPrefs: RUN_PANEL_API_NS.setRunDockPrefs,
+    resetRunDockPosition: RUN_PANEL_API_NS.resetRunDockPosition,
+    subscribeRunDockPrefs: RUN_PANEL_API_NS.subscribeRunDockPrefs,
+});
+
+const WORKBENCH_API = Object.freeze({
+    registerWorkspace: WORKBENCH_REGISTRY.registerWorkspace,
+    registerIterateTarget: WORKBENCH_REGISTRY.registerIterateTarget,
+    registerAskProvider: WORKBENCH_REGISTRY.registerAskProvider,
+    registerSuggestRuleProvider: WORKBENCH_REGISTRY.registerSuggestRuleProvider,
+    open: WORKBENCH_REGISTRY.open,
+    saveSettingsChecked: WORKBENCH_REGISTRY.saveSettingsChecked,
+    getWorkspaces: WORKBENCH_REGISTRY.getWorkspaces,
+    getIterateTargets: WORKBENCH_REGISTRY.getIterateTargets,
+    getAskProviders: WORKBENCH_REGISTRY.getAskProviders,
+    getSuggestRuleProviders: WORKBENCH_REGISTRY.getSuggestRuleProviders,
+    subscribe: WORKBENCH_REGISTRY.subscribe,
+});
+
+const ACTIVITY_GUARD_API = Object.freeze({
+    acquire: acquireActivityLease,
+    run: withActivityLease,
+    hasUnloadGuard,
+    hasChatSwitchGuard,
+    hasKeepAliveHold,
+    list: getActiveActivities,
+    subscribe: subscribeActivityGuard,
 });
 
 function safeClone(value, fallback = {}) {
@@ -240,12 +338,23 @@ function isPresetAvailable(manager, presetName) {
     return Boolean(findCanonicalNameInList(names, presetName));
 }
 
-function getPresetSnapshot(apiId, presetName = '') {
+function getPresetSnapshot(apiId, presetName = '', { strict = false } = {}) {
     const api = normalizePresetApi(apiId);
     const manager = getPresetManager(api);
     const selectedName = manager?.getSelectedPresetName?.() || '';
     const requestedName = findCanonicalNameInList(manager?.getAllPresets?.() || [], presetName) || String(presetName || '').trim();
     const targetName = requestedName || String(selectedName || '');
+    if (strict) {
+        if (!manager) throw new Error(`Prompt preset manager "${api}" is not initialized.`);
+        if (presetName && !isPresetAvailable(manager, requestedName)) {
+            throw new Error(`Prompt preset "${presetName}" was not found for "${api}".`);
+        }
+        const settings = requestedName
+            ? manager.getStoredPreset(requestedName)
+            : manager.getPresetSettings(targetName);
+        if (!isPlainObject(settings)) throw new Error(`Prompt preset "${targetName}" has invalid settings.`);
+        return { apiId: api, name: targetName, settings: JSON.parse(JSON.stringify(settings)) };
+    }
 
     let settings = {};
     let resolvedName = targetName;
@@ -283,6 +392,7 @@ function isPlainObject(value) {
 
 // Extension-facing character compatibility layer:
 // keep getContext().characters usable for legacy root-field reads/writes while routing data through V2-shaped fields.
+const CHARACTER_API_PROXY_TARGET = Symbol.for('luker.characterApiProxyTarget');
 const characterApiProxyTargetMap = new WeakMap();
 const characterApiArrayProxyCache = new WeakMap();
 const characterApiProxyCache = new WeakMap();
@@ -295,7 +405,7 @@ function rememberCharacterApiProxy(proxy, target) {
     return proxy;
 }
 
-function unwrapCharacterApiProxy(value) {
+export function unwrapCharacterApiProxy(value) {
     return characterApiProxyTargetMap.get(value) ?? value;
 }
 
@@ -587,6 +697,12 @@ function getCharacterApiExtensionsProxy(character) {
     }
 
     const proxy = rememberCharacterApiProxy(new Proxy(extensions, {
+        get(target, prop, receiver) {
+            if (prop === CHARACTER_API_PROXY_TARGET) {
+                return target;
+            }
+            return Reflect.get(target, prop, receiver);
+        },
         set(target, prop, value, receiver) {
             if (typeof prop === 'string' && characterExtensionsMirrorSpecs[prop]) {
                 const normalized = characterExtensionsMirrorSpecs[prop].normalize(unwrapCharacterApiProxy(value));
@@ -628,6 +744,10 @@ function getCharacterApiDataProxy(character) {
 
     const proxy = rememberCharacterApiProxy(new Proxy(data, {
         get(target, prop, receiver) {
+            if (prop === CHARACTER_API_PROXY_TARGET) {
+                return target;
+            }
+
             if (prop === 'extensions') {
                 return getCharacterApiExtensionsProxy(character);
             }
@@ -713,6 +833,10 @@ function getCharacterApiProxy(character) {
 
     const proxy = rememberCharacterApiProxy(new Proxy(character, {
         get(target, prop, receiver) {
+            if (prop === CHARACTER_API_PROXY_TARGET) {
+                return target;
+            }
+
             if (typeof prop === 'string' && legacyCharacterRootFieldSpecs[prop]) {
                 return legacyCharacterRootFieldSpecs[prop].read(target);
             }
@@ -822,6 +946,21 @@ function getCharacterArrayApiProxy(characterList) {
 
     const proxy = rememberCharacterApiProxy(new Proxy(characterList, {
         get(target, prop, receiver) {
+            if (prop === CHARACTER_API_PROXY_TARGET) {
+                return target;
+            }
+            if (prop === 'indexOf') {
+                return (...args) => target.indexOf(unwrapCharacterApiProxy(args[0]), ...args.slice(1));
+            }
+            if (prop === 'lastIndexOf') {
+                return (...args) => (args.length > 1
+                    ? target.lastIndexOf(unwrapCharacterApiProxy(args[0]), args[1])
+                    : target.lastIndexOf(unwrapCharacterApiProxy(args[0])));
+            }
+            if (prop === 'includes') {
+                return (...args) => target.includes(unwrapCharacterApiProxy(args[0]), ...args.slice(1));
+            }
+
             const value = Reflect.get(target, prop, receiver);
             if (isArrayIndexProperty(prop)) {
                 return getCharacterApiProxy(value);
@@ -830,10 +969,6 @@ function getCharacterArrayApiProxy(characterList) {
             return value;
         },
         set(target, prop, value, receiver) {
-            if (isArrayIndexProperty(prop)) {
-                return Reflect.set(target, prop, unwrapCharacterApiProxy(value), receiver);
-            }
-
             return Reflect.set(target, prop, unwrapCharacterApiProxy(value), receiver);
         },
     }), characterList);
@@ -1026,7 +1161,7 @@ function getLivePresetBody(collection = '') {
 // Server (`src/endpoints/presets.js`) sees this as an opaque preset name
 // string and stores it byte-for-byte under `{apiId, name}`. The prefix is
 // intentionally distinct from the DOM selector prefix `__luker_card__::`
-// (see character/preset-ref-codec.js); mixing them would let a naive server
+// (see lib/preset-ref-codec.js); mixing them would let a naive server
 // consumer double-decode and corrupt existing state slots.
 const CARD_BOUND_STATE_KEY_PREFIX = '__lc__::';
 
@@ -1107,7 +1242,22 @@ async function savePresetBody(target, body, options = {}) {
         // Layer 1 strips OpenAI connection fields, applies read-spread-overlay
         // to preserve sibling luker.* subkeys, and persists via writeExtensionField.
         // Errors bubble up per the no-fallback rule; the caller sees the throw.
+        const previousBody = safeClone(characterPresets.getCharacterBoundPreset(character, ref.name)?.preset || {}, {});
         await characterPresets.updateCharacterBoundPreset(character, ref.name, presetBody);
+        // Persisting the card slot does not touch the runtime option cache,
+        // oai_settings, or the rendered controls. Without this the saved body
+        // only appears after a reload.
+        const selectedRef = getSelectedPresetRef(ref.collection);
+        const isSelected = selectedRef?.origin?.kind === 'character'
+            && selectedRef.origin.avatar === ref.origin.avatar
+            && areLookupNamesEqual(selectedRef.name, ref.name);
+        if (isSelected) {
+            await syncSavedCharacterBoundPreset({
+                name: ref.name,
+                previousBody,
+                body: presetBody,
+            });
+        }
         const savedRef = { collection: ref.collection, name: ref.name, origin: ref.origin };
         return {
             ok: true,
@@ -1407,19 +1557,24 @@ function getActivePromptPresetEnvelope({
     instructPresetName = '',
     syspromptPresetName = '',
     reasoningPresetName = '',
+    capturedContext = null,
 } = {}) {
     const completionApi = normalizePresetApi(api);
     const requestedCompletionPreset = String(promptPresetName || completionPresetName || '').trim();
-    const completionPreset = getPresetSnapshot(completionApi, requestedCompletionPreset);
-    const contextPreset = getPresetSnapshot('context', contextPresetName);
-    const instructPreset = getPresetSnapshot('instruct', instructPresetName);
-    const syspromptPreset = getPresetSnapshot('sysprompt', syspromptPresetName);
-    const reasoningPreset = getPresetSnapshot('reasoning', reasoningPresetName);
+    const snapshotOptions = { strict: Boolean(capturedContext) };
+    const completionPreset = getPresetSnapshot(completionApi, requestedCompletionPreset, snapshotOptions);
+    const contextPreset = getPresetSnapshot('context', contextPresetName, snapshotOptions);
+    const instructPreset = getPresetSnapshot('instruct', instructPresetName, snapshotOptions);
+    const syspromptPreset = getPresetSnapshot('sysprompt', syspromptPresetName, snapshotOptions);
+    const reasoningPreset = getPresetSnapshot('reasoning', reasoningPresetName, snapshotOptions);
 
-    const fields = getCharacterCardFields({ chid: this_chid }) || {};
-    const character = characters?.[this_chid];
-    const syspromptRaw = cleanText(substituteParams(power_user?.sysprompt?.content || ''));
-    const postHistoryRaw = cleanText(substituteParams(power_user?.sysprompt?.post_history || ''));
+    const fields = capturedContext ? capturedContext.fields : getCharacterCardFields({ chid: this_chid }) || {};
+    const character = capturedContext ? capturedContext.character : characters?.[this_chid];
+    const substitute = capturedContext
+        ? text => substituteCapturedMacros(text, capturedContext.macroEnv)
+        : substituteParams;
+    const syspromptRaw = cleanText(substitute(power_user?.sysprompt?.content || ''));
+    const postHistoryRaw = cleanText(substitute(power_user?.sysprompt?.post_history || ''));
     const cardSystem = cleanText(fields?.system || '');
     const cardPostHistory = cleanText(fields?.jailbreak || '');
 
@@ -1556,11 +1711,11 @@ function normalizePromptMessages(messages) {
 // messages — not real chat depth — and had no way to skip messages whose
 // text was already regexed upstream (chat-floor conversions). The
 // dispatcher fixes both: unmarked user/assistant messages are cooked
-// once with { isPluginPrompt: true } and no depth, marked messages pass
+// once with { isPluginInput: true } and no depth, marked messages pass
 // through untouched, and the internal sourceFloorIndex marker is
 // stripped from every returned message.
 
-function applyPluginRegexToRuntimeWorldInfo(runtimeWorldInfo = null) {
+function applyPluginRegexToRuntimeWorldInfo(runtimeWorldInfo = null, applyRegex = getRegexedString) {
     if (!runtimeWorldInfo || typeof runtimeWorldInfo !== 'object') {
         return runtimeWorldInfo;
     }
@@ -1571,8 +1726,8 @@ function applyPluginRegexToRuntimeWorldInfo(runtimeWorldInfo = null) {
         if (!text) {
             return '';
         }
-        return getRegexedString(text, regex_placement.WORLD_INFO, {
-            isPluginPrompt: true,
+        return applyRegex(text, regex_placement.WORLD_INFO, {
+            isPluginInput: true,
             ...options,
         });
     };
@@ -1608,10 +1763,10 @@ function applyPluginRegexToRuntimeWorldInfo(runtimeWorldInfo = null) {
     });
 }
 
-function getPluginPromptOrderPreferredCharacterIds() {
+export function getPluginPromptOrderPreferredCharacterIds({ includeCharacter = true } = {}) {
     const ids = [];
     const manager = getPresetManager('openai');
-    const activeId = manager?.activeCharacter?.id;
+    const activeId = includeCharacter ? manager?.activeCharacter?.id : undefined;
     const normalizedActive = String(activeId ?? '').trim();
     if (normalizedActive) {
         ids.push(normalizedActive);
@@ -2060,7 +2215,7 @@ function canUseScriptInjectPrompt(prompt) {
     }
 }
 
-function collectScriptInjectPromptFields() {
+export function collectScriptInjectPromptFields({ substitute = substituteParams } = {}) {
     const injectEntries = Object.entries(extension_prompts || {})
         .filter(([key]) => String(key || '').startsWith('script_inject_'))
         .sort(([a], [b]) => String(a).localeCompare(String(b)))
@@ -2076,13 +2231,13 @@ function collectScriptInjectPromptFields() {
 
     const before = injectEntries
         .filter(prompt => Number(prompt?.position) === extension_prompt_types.BEFORE_PROMPT)
-        .map(prompt => substituteParams(String(prompt?.value ?? '').trim()))
+        .map(prompt => substitute(String(prompt?.value ?? '').trim()))
         .filter(Boolean)
         .join('\n')
         .trim();
     const after = injectEntries
         .filter(prompt => Number(prompt?.position) === extension_prompt_types.IN_PROMPT)
-        .map(prompt => substituteParams(String(prompt?.value ?? '').trim()))
+        .map(prompt => substitute(String(prompt?.value ?? '').trim()))
         .filter(Boolean)
         .join('\n')
         .trim();
@@ -2092,7 +2247,7 @@ function collectScriptInjectPromptFields() {
         if (Number(prompt?.position) !== extension_prompt_types.IN_CHAT) {
             continue;
         }
-        const content = substituteParams(String(prompt?.value ?? '').trim());
+        const content = substitute(String(prompt?.value ?? '').trim());
         if (!content) {
             continue;
         }
@@ -2117,7 +2272,9 @@ function collectScriptInjectPromptFields() {
     };
 }
 
-function resolveRuntimeWorldInfoForPromptAssembly(runtimeWorldInfo = null, { applyPluginRegex = false } = {}) {
+function resolveRuntimeWorldInfoForPromptAssembly(runtimeWorldInfo = null, {
+    applyPluginRegex = false, applyRegex = getRegexedString,
+} = {}) {
     const normalized = runtimeWorldInfo && typeof runtimeWorldInfo === 'object'
         ? normalizeRuntimeWorldInfo(runtimeWorldInfo)
         : normalizeRuntimeWorldInfo({
@@ -2127,7 +2284,7 @@ function resolveRuntimeWorldInfoForPromptAssembly(runtimeWorldInfo = null, { app
     if (!applyPluginRegex) {
         return normalized;
     }
-    return applyPluginRegexToRuntimeWorldInfo(normalized);
+    return applyPluginRegexToRuntimeWorldInfo(normalized, applyRegex);
 }
 
 function normalizeWorldInfoSourceMessages(messages) {
@@ -2140,7 +2297,11 @@ function normalizeWorldInfoSourceMessages(messages) {
             continue;
         }
         const hasChatShape = Object.hasOwn(message, 'mes') || Object.hasOwn(message, 'is_user') || Object.hasOwn(message, 'is_system');
-        const role = normalizeLayoutRole(message.role);
+        // Chat-shaped messages carry their role in `is_user` / `is_system`;
+        // an absent `role` must not default to 'system', or every real chat
+        // message gets filtered out below as a system message.
+        const hasRole = Object.hasOwn(message, 'role') && String(message.role ?? '').trim() !== '';
+        const role = hasRole ? normalizeLayoutRole(message.role) : (hasChatShape ? '' : 'system');
         const text = hasChatShape
             ? String(message.mes ?? message.content ?? message.text ?? '').trim()
             : String(message.content ?? message.text ?? '').trim();
@@ -2178,6 +2339,11 @@ async function resolveWorldInfoForMessages(messages = [], {
     globalScanData = undefined,
     fallbackToCurrentChat = true,
     postActivationHook = null,
+    dryRun = false,
+    isolated = false,
+    substitute = substituteParams,
+    applyRegex = getRegexedString,
+    throwOnError = false,
 } = {}) {
     const sourceMessages = Array.isArray(messages) && messages.length > 0
         ? messages
@@ -2192,6 +2358,10 @@ async function resolveWorldInfoForMessages(messages = [], {
         coreChat,
         type: String(type || 'quiet'),
         includeNames: includeNames !== false,
+        dryRun,
+        isolated,
+        substitute,
+        applyRegex,
     };
     const maxContextValue = Number(maxContext);
     if (Number.isFinite(maxContextValue) && maxContextValue > 0) {
@@ -2218,18 +2388,27 @@ async function resolveWorldInfoForMessages(messages = [], {
             activatedEntries: Array.isArray(resolution?.activatedEntries) ? resolution.activatedEntries : [],
         }, postActivationHook);
     } catch (error) {
+        if (throwOnError) throw error;
         console.warn('[LUKER] resolveWorldInfoForMessages failed', error);
         return normalizeRuntimeWorldInfo();
     }
 }
 
-function buildPluginMessagesFromPromptOrder(completionCore, envelope, normalizedMessages, runtimeWorldInfo = null) {
+function buildPluginMessagesFromPromptOrder(completionCore, envelope, normalizedMessages, runtimeWorldInfo = null, promptContext = null) {
+    const substitute = promptContext
+        ? text => substituteCapturedMacros(text, promptContext.macroEnv)
+        : substituteParams;
+    const applyRegex = promptContext
+        ? (text, placement, options) => getRegexedString(text, placement, {
+            ...options, scripts: promptContext.regexScripts, substitute, isolated: true,
+        })
+        : getRegexedString;
     const prompts = Array.isArray(completionCore?.prompts) ? completionCore.prompts : [];
     const promptMap = new Map(prompts
         .filter(prompt => prompt && typeof prompt === 'object' && typeof prompt.identifier === 'string')
         .map(prompt => [String(prompt.identifier), prompt]));
     const orderEntries = resolvePluginPromptOrderEntries(completionCore, {
-        preferredCharacterIds: getPluginPromptOrderPreferredCharacterIds(),
+        preferredCharacterIds: promptContext?.preferredCharacterIds ?? getPluginPromptOrderPreferredCharacterIds(),
     });
     if (orderEntries.length === 0) {
         return null;
@@ -2237,8 +2416,8 @@ function buildPluginMessagesFromPromptOrder(completionCore, envelope, normalized
 
     const result = [];
     let historyInjected = false;
-    const runtimePromptFields = resolveRuntimeWorldInfoForPromptAssembly(runtimeWorldInfo, { applyPluginRegex: true });
-    const scriptInjectFields = collectScriptInjectPromptFields();
+    const runtimePromptFields = resolveRuntimeWorldInfoForPromptAssembly(runtimeWorldInfo, { applyPluginRegex: true, applyRegex });
+    const scriptInjectFields = promptContext?.scriptInjectFields ?? collectScriptInjectPromptFields();
     const mergedWorldInfoDepth = [
         ...(Array.isArray(runtimePromptFields.worldInfoDepth) ? runtimePromptFields.worldInfoDepth : []),
         ...scriptInjectFields.depthEntries,
@@ -2289,7 +2468,7 @@ function buildPluginMessagesFromPromptOrder(completionCore, envelope, normalized
         if (prompt.marker === true) {
             content = resolvePluginMarkerPromptContent(identifier, envelope, runtimePromptFields);
         } else {
-            content = String(substituteParams(prompt.content || '')).trim();
+            content = String(substitute(prompt.content || '')).trim();
         }
 
         if (identifier === 'authorsNote') {
@@ -2339,6 +2518,7 @@ function buildPresetAwarePromptMessages({
     envelopeOptions = {},
     promptPresetName = '',
     runtimeWorldInfo = null,
+    promptContext = null,
 } = {}) {
     const normalizedMessages = normalizePromptMessages(messages);
     const resolvedEnvelopeOptions = envelopeOptions && typeof envelopeOptions === 'object'
@@ -2364,13 +2544,22 @@ function buildPresetAwarePromptMessages({
         }
     }
 
-    const pluginRegexMessages = applyPluginLaneRegex(normalizedMessages, { applyRegex: getRegexedString });
+    const applyRegex = promptContext
+        ? (text, placement, options) => getRegexedString(text, placement, {
+            ...options,
+            scripts: promptContext.regexScripts,
+            substitute: (value, args) => substituteCapturedMacros(value, promptContext.macroEnv, args),
+            isolated: true,
+        })
+        : getRegexedString;
+    const pluginRegexMessages = applyPluginLaneRegex(normalizedMessages, { applyRegex });
 
     const orderedMessages = buildPluginMessagesFromPromptOrder(
         resolvedEnvelope?.promptCore?.completion,
         resolvedEnvelope,
         pluginRegexMessages,
         runtimeWorldInfo,
+        promptContext,
     );
     if (Array.isArray(orderedMessages)) {
         return orderedMessages;
@@ -2439,30 +2628,30 @@ export function getContext() {
         getPastCharacterChats,
         deleteCharacterChat: deleteCharacterChatByName,
         saveSettingsDebounced,
-        // Prompt-scoped regex helpers. Third-party plugins (orchestrator,
-        // memory-graph, iter-studio, ...) that surface chat text to an
-        // LLM must rewrite it through the user's regex scripts, or their
-        // agents see raw `.mes` while the main generation pipeline sees
-        // the rewritten text. Direct `import` from
-        // `extensions/regex/engine.js` would transitively pull
-        // `public/script.js` and its DOM bootstrap chain into environments
-        // that can't handle it (jest ESM, isolated test rigs). Exposing
-        // the two primitives here keeps plugins DOM-clean and matches the
-        // three-layer API contract.
+        // Regex runtime & script API. Extensions and CardApp helpers consume
+        // regex capabilities exclusively through `getContext().regex` rather
+        // than importing `extensions/regex/engine.js` directly (which would
+        // pull `public/script.js` and its DOM bootstrap chain into isolated
+        // environments and couple plugins to internal engine paths).
         //
-        // - `applyRegex(rawString, placement, params?)` — thin alias for
-        //   `getRegexedString`. `placement` is a `regex_placement.*` value;
-        //   `params` mirrors the engine signature ({ characterOverride,
-        //   isMarkdown, isPrompt, isPluginPrompt, isEdit, depth }).
-        // - `placement` — the `regex_placement` enum (USER_INPUT / AI_OUTPUT
-        //   / SLASH_COMMAND / WORLD_INFO / REASONING).
-        //
-        // For READING chat floors as cooked prompt-ready records, prefer
+        //For READING chat floors as cooked prompt-ready records, prefer
         // `readPluginFloors` below over hand-rolling a chat walk — it
-        // already routes every floor through this lane with real depths.
+        // already routes every floor through the plugin regex lane with real depths.
         regex: {
-            applyRegex: getRegexedString,
-            placement: regex_placement,
+            applyRegex: regexEngine.getRegexedString,
+            runRegexScript: regexEngine.runRegexScript,
+            placement: regexEngine.regex_placement,
+            substituteFindRegex: regexEngine.substitute_find_regex,
+            SCRIPT_TYPES: regexEngine.SCRIPT_TYPES,
+            registerRegexProvider: regexEngine.registerRegexProvider,
+            registerManagedRegexProvider: regexEngine.registerManagedRegexProvider,
+            unregisterRegexProvider: regexEngine.unregisterRegexProvider,
+            getScripts: regexEngine.getRegexScripts,
+            getScriptsByType: regexEngine.getScriptsByType,
+            saveScriptsByType: regexEngine.saveScriptsByType,
+            getPluginLanes: regexEngine.getPluginLanes,
+            omitLegacyPluginScope: regexEngine.omitLegacyPluginScope,
+            normalizePluginScriptRecord: regexEngine.normalizePluginScriptRecord,
         },
         // Chat floor accessor for plugin LLM requests (lib/plugin-floors.js):
         // walks the current chat once, cooks each floor through the plugin
@@ -2475,10 +2664,15 @@ export function getContext() {
         readPluginFloors: (options = {}) => readPluginFloors(getContext(), options),
         floorRecordToTaskMessage,
         iterationLibrary: ITERATION_LIBRARY_API,
+        runPanel: RUN_PANEL_API,
+        workbench: WORKBENCH_API,
         edits: EDITS_API,
         renderLukerTabs: LUKER_TABS_API.renderLukerTabs,
         renderFieldHelpButton: FIELD_HELP_API.renderFieldHelpButton,
+        behaviorSummary: BEHAVIOR_SUMMARY_API,
         skills: skillsApi,
+        imageGeneration: imageGenerationApi,
+        activityGuard: ACTIVITY_GUARD_API,
         get onlineStatus() { return online_status; },
         get maxContext() { return Number(max_context); },
         get chatMetadata() { return chat_metadata; },
@@ -2488,7 +2682,7 @@ export function getContext() {
         // updateChatMetadata so it actually replaces module-scope `chat_metadata`.
         set chatMetadata(value) { updateChatMetadata(value, true); },
         saveMetadataDebounced,
-        streamingProcessor,
+        get streamingProcessor() { return streamingProcessor; },
         eventSource,
         eventTypes: event_types,
         generateTask,
@@ -2546,8 +2740,14 @@ export function getContext() {
         updateChatState,
         deleteChatState,
         createFloorState,
+        readFloorStateSnapshot: async (opts) => {
+            const mod = await import('./floor-state.js');
+            return mod.readFloorStateSnapshot?.(opts) ?? { ok: false, state: null };
+        },
         presets: {
             list: listPresetRefs,
+            listDocuments: listPresetDocuments,
+            readDocument: readPresetDocument,
             resolve: normalizePresetRef,
             resolveGlobalOnly: resolvePresetGlobalOnly,
             getSelected: getSelectedPresetRef,
@@ -2589,6 +2789,7 @@ export function getContext() {
                 remove: characterPresets.removeCharacterBoundPreset,
                 setDefault: characterPresets.setCharacterBoundDefault,
                 resolveByName: characterPresets.resolveCharacterBoundPresetByName,
+                rename: characterPresets.renameCharacterBoundPreset,
                 clearAll: characterPresets.clearAllCharacterBoundPresets,
             },
         },
@@ -2661,8 +2862,9 @@ export function getContext() {
         translate,
         getCurrentLocale,
         addLocaleData,
-        tags,
-        tagMap: tag_map,
+        createScopedI18n,
+        get tags() { return tags; },
+        get tagMap() { return tag_map; },
         get menuType() { return menu_type; },
         createCharacterData: create_save,
         /** @deprecated Legacy snake-case naming, compatibility with old extensions */
@@ -2767,6 +2969,8 @@ export function getContext() {
                 .then((m) => m.applyEmbeddedLorebookFromPreset(opts)),
         },
         getActivePromptPresetEnvelope,
+        captureTaskPromptContext,
+        substituteCapturedMacros,
         getActivePromptLayout,
         formatPromptPresetEnvelope,
         buildPresetAwarePromptMessages,
@@ -2791,12 +2995,32 @@ export function getContext() {
         listPostReplaceActions,
         importEmbeddedBookForCharacter,
         rebindPreviousPrimaryBook,
+        decodeCardBoundOptionValue,
+        stateErrors: Object.freeze({
+            STATE_ERROR_REASONS,
+            CONFLICT_CODES,
+            STATE_HINT_MAX_LENGTH,
+            isValidReason,
+            makeStateError,
+            makeStateOk,
+            formatHttpErrorHint,
+            formatTransportErrorHint,
+            formatConflictHint,
+            formatValidationArgsHint,
+            formatValidationTargetHint,
+        }),
         getCharacterState,
         setCharacterState,
         patchCharacterState,
         updateCharacterState,
         getCharacterStateBatch,
         deleteCharacterState,
+        getGlobalState,
+        setGlobalState,
+        patchGlobalState,
+        updateGlobalState,
+        getGlobalStateBatch,
+        deleteGlobalState,
         updateCharacterData,
         persistCharacterData,
         persistCharacterDataDebounced,
@@ -2848,6 +3072,14 @@ export function getContext() {
             getNames: getChatWorldInfoNames,
             setSelection: setChatWorldInfoSelection,
             get globalSelection() { return selected_world_info; },
+            getActivationTrace: async (scopeKey, opts) => {
+                const mod = await import('./world-info.js');
+                return mod.getActivationTraceSnapshot?.(scopeKey, opts) ?? null;
+            },
+        },
+        openRequestInspector: async (requestId = '') => {
+            const mod = await import('./request-inspector.js');
+            return mod.openRequestInspector?.(requestId);
         },
         openai: {
             get proxies() { return proxies; },
@@ -2863,6 +3095,10 @@ export function getContext() {
         textCompletion: {
             types: textgen_types,
         },
+        get accountsEnabled() { return Boolean(accountsEnabled); },
+        get currentUser() { return currentUser ? Object.freeze({ ...currentUser }) : null; },
+        get settingsReady() { return Boolean(settingsReady); },
+        listExtensionNames: () => Array.isArray(extensionNames) ? [...extensionNames] : [],
     };
 }
 

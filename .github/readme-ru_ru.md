@@ -15,6 +15,9 @@
 [![License](https://img.shields.io/github/license/funnycups/Luker.svg?style=flat)](../LICENSE)
 [![Docs](https://img.shields.io/badge/docs-luker.cups.moe-orange?style=flat)](https://luker.cups.moe)
 [![Android APK](https://img.shields.io/badge/download-Android%20APK-3ddc84?style=flat&logo=android&logoColor=white)](https://github.com/funnycups/Luker/releases)
+[![HarmonyOS HAP](https://img.shields.io/badge/build-HarmonyOS%20HAP-000000?style=flat)](https://luker.cups.moe/guide/harmonyos)
+[![iOS IPA](https://img.shields.io/badge/download-iOS%20IPA-000000?style=flat&logo=apple&logoColor=white)](https://github.com/funnycups/Luker/releases)
+[![Desktop app](https://img.shields.io/badge/download-Windows%2C%20macOS%20%26%20Linux-0078d4?style=flat)](https://luker.cups.moe/guide/desktop)
 
 </div>
 
@@ -29,11 +32,17 @@ Luker — платформа для ролевого общения нового
 
 ## Что такое Luker
 
-Luker — это среда, созданная специально для ролевой игры с большими языковыми моделями. В комплекте — долговременная память на основе графа, мультиагентный планировщик сцен с библиотекой переиспользуемых навыков, студия карточек персонажей с ИИ-ассистентом, помощник по пресетам, нативная синхронизация по локальной сети и настоящее Android-приложение, которое запускает весь бэкенд прямо на телефоне — всё это в одной установке, без сторонних расширений.
+Luker — это среда, созданная специально для ролевой игры с большими языковыми моделями. В комплекте — единый Workbench (`Alt+W`), долговременная память на основе графа, мультиагентный планировщик сцен с библиотекой переиспользуемых навыков и панелью выполнения, студия карточек персонажей с ИИ-ассистентом, помощник по пресетам, нативная синхронизация по локальной сети и настоящее Android-приложение, которое запускает весь бэкенд прямо на телефоне — всё это в одной установке, без сторонних расширений.
 
 Luker построен на базе [SillyTavern](https://github.com/SillyTavern/SillyTavern) и сохраняет с ним **100% совместимость данных**. Карточки персонажей, информация о мире, пресеты и чаты переносятся в обе стороны без каких-либо затрат на миграцию.
 
 ## Ключевые возможности
+
+### Workbench — диагностика и настройка в одном окне
+
+Откройте **Workbench** (`Alt+W`, меню волшебной палочки или кнопку в правом нижнем углу), чтобы просматривать разбивку токенов промпта, запускать локальные проверки без вызова ИИ, задавать вопросы диагностическому ассистенту в режиме чтения и редактировать пресеты, карточки персонажей, книги мира, структуры памяти и профили оркестратора в диалоге с просмотром diff и откатом каждого изменения.
+
+→ [Документация Workbench](https://luker.cups.moe/features/workbench)
 
 ### Memory Graph — персонажи действительно помнят
 
@@ -55,13 +64,13 @@ Luker построен на базе [SillyTavern](https://github.com/SillyTaver
 
 Переиспользуемые наборы знаний, которые агент читает по мере необходимости: правила письма, речевые конвенции, чек-листы против штампов. Формат совместим с Anthropic Claude Skills. Профиль Director, используемый оркестратором по умолчанию, поставляется со встроенными навыками, а ещё навыки можно передавать вместе с карточкой персонажа или пресетом.
 
-<img alt="Менеджер навыков с установленными и встроенными навыками" src="https://raw.githubusercontent.com/funnycups/Luker/release/docs/public/_screenshots/skills/manager-installed-tab.png" width="720">
+<img alt="Менеджер навыков с установленными и встроенными навыками" src="https://raw.githubusercontent.com/funnycups/Luker/release/docs/public/images/skills/manager-installed-tab.png" width="720">
 
 → [Документация Skills](https://luker.cups.moe/features/skills/)
 
 ### CardApp Studio и ИИ-редактор карточек — редактируйте карточки, разговаривая с ИИ
 
-Полноценная IDE для карточек персонажей: редактор CodeMirror-6, панель чата с ИИ и подтверждение правок в виде diff, по одной. Обычным карточкам достаётся редактор во всплывающем окне; карточки со встроенным **CardApp** — мини-приложением, живущим внутри карточки, — открываются в полноценной Studio с деревом файлов, живым предпросмотром и историей.
+Редактируйте карточки персонажей и книги мира прямо в **Workbench** или откройте **CardApp Studio** — полноценную IDE для карточек с редактором CodeMirror-6, панелью ИИ-чата, деревом файлов, живым предпросмотром, историей и подтверждением правок в виде diff по одной.
 
 ![Демонстрация CardApp Studio](https://raw.githubusercontent.com/funnycups/Luker/release/docs/public/images/branding/cardapp-studio-demo.gif)
 
@@ -69,7 +78,7 @@ Luker построен на базе [SillyTavern](https://github.com/SillyTaver
 
 ### Preset Assistant — создание пресета по описанию
 
-Расскажите помощнику, что должен делать ваш пресет чат-комплита. Он дорабатывает пресет вместе с вами, показывая правки в виде diff, пока результат вас не устроит: читает параметры, правит записи промптов и сравнивает с эталонным пресетом. Тот же подход работает и с пресетами оркестратора.
+Откройте **Workbench → AI iteration → Preset** (или значок волшебной палочки на панели пресетов) и расскажите помощнику, что должен делать пресет чат-комплита. Он дорабатывает пресет вместе с вами в виде diff — читает параметры, правит записи промптов, сравнивает с эталонным пресетом и извлекает переиспользуемые навыки.
 
 <img alt="Preset Assistant" src="https://raw.githubusercontent.com/funnycups/Luker/release/docs/public/images/preset-assistant/cpa-overview.png" width="720">
 
@@ -82,6 +91,28 @@ Luker построен на базе [SillyTavern](https://github.com/SillyTaver
 ![Демонстрация Android APK](https://raw.githubusercontent.com/funnycups/Luker/release/docs/public/images/branding/android-apk-demo.gif)
 
 → [Руководство по приложению для Android](https://luker.cups.moe/guide/android)
+
+### Нативное приложение для HarmonyOS — вся платформа в вашем устройстве
+
+Бэкенд Luker также работает *внутри* приложения для HarmonyOS. Соберите HAP из исходного кода с помощью DevEco Studio, подпишите его своим аккаунтом разработчика Huawei и установите — полноценный сервер вместе с интерфейсом работает на одном устройстве, без терминальных инструментов и без ручной установки Node.
+
+![Демонстрация HarmonyOS](https://raw.githubusercontent.com/funnycups/Luker/release/docs/public/images/branding/harmonyos-demo.gif)
+
+→ [Руководство по приложению для HarmonyOS](https://luker.cups.moe/guide/harmonyos)
+
+### Нативное приложение для iOS — вся платформа на iPhone и iPad
+
+Бэкенд Luker также работает *внутри* приложения для iOS. Установите неподписанную IPA, подпишите её своим Apple ID через AltStore или SideStore — и полноценный сервер вместе с интерфейсом будет работать на одном устройстве, без терминала, без ручной установки Node и без проброса портов.
+
+![Демонстрация iOS](https://raw.githubusercontent.com/funnycups/Luker/release/docs/public/images/branding/ios-demo.gif)
+
+→ [Руководство по приложению для iOS](https://luker.cups.moe/guide/ios)
+
+### Нативное приложение для десктопа — Windows, macOS и Linux
+
+Бэкенд Luker также работает *внутри* упакованного приложения для десктопа. Скачайте установщик или архив для своей платформы со страницы Releases, откройте его и разрешите предупреждение безопасности при первом запуске в macOS и Windows — полноценный сервер вместе с интерфейсом заработает в нативном окне, без терминала, без ручной установки Node и без проброса портов.
+
+→ [Руководство по приложению для десктопа](https://luker.cups.moe/guide/desktop)
 
 ### Поисковые инструменты — персонажи умеют искать в сети
 
@@ -99,7 +130,7 @@ Luker построен на базе [SillyTavern](https://github.com/SillyTaver
 
 Разделите длинный чат в любой реплике или объедините чаты — история ветвлений остаётся согласованной. Пригодится, когда сцена вышла из-под контроля и хочется ответвить интересные фрагменты, не потеряв всё остальное.
 
-<img alt="Объединение и разделение чатов" src="https://raw.githubusercontent.com/funnycups/Luker/release/docs/public/screenshots/chat-merge-split/07-split-dialog-three-segments.png" width="720">
+<img alt="Объединение и разделение чатов" src="https://raw.githubusercontent.com/funnycups/Luker/release/docs/public/images/chat-merge-split/07-split-dialog-three-segments.png" width="720">
 
 → [Управление чатами](https://luker.cups.moe/basics/chat-management)
 
@@ -107,7 +138,7 @@ Luker построен на базе [SillyTavern](https://github.com/SillyTaver
 
 Когда TTS включён, реплики в кавычках могут звучать голосом своего персонажа. Фоновый проход определяет, кому принадлежит реплика: обнаруженные NPC автоматически попадают в карту голосов, а имена, добавленные заранее, распознаются уже при первом воспроизведении.
 
-<img alt="Кнопки воспроизведения у реплик в сообщении чата" src="https://raw.githubusercontent.com/funnycups/Luker/release/docs/public/screenshots/tts-npc-attribution/03-inline-buttons-zoom.png" width="678">
+<img alt="Кнопки воспроизведения у реплик в сообщении чата" src="https://raw.githubusercontent.com/funnycups/Luker/release/docs/public/images/tts-npc-attribution/03-inline-buttons-zoom.png" width="678">
 
 → [Атрибуция реплик NPC в TTS](https://luker.cups.moe/features/tts-npc-attribution)
 
@@ -123,7 +154,7 @@ Luker построен на базе [SillyTavern](https://github.com/SillyTaver
 
 ---
 
-Завершает картину длинный хвост мелких удобств — группировка пресетов и промптов, блокировка персоны в чате, уведомления с отменой, трассировка того, какие записи Информации о мире сработали и почему, списки моделей, подгружаемые в реальном времени от каждого провайдера. Всё это описано в [документации](https://luker.cups.moe).
+Завершает картину длинный хвост мелких удобств — группировка пресетов и промптов, персоны, экспортируемые вместе с карточками персонажей, уведомления с отменой, трассировка того, какие записи Информации о мире сработали и почему, списки моделей, подгружаемые в реальном времени от каждого провайдера. Всё это описано в [документации](https://luker.cups.moe).
 
 ## Скриншоты
 
@@ -141,7 +172,9 @@ Luker построен на базе [SillyTavern](https://github.com/SillyTaver
 ## Начало работы
 
 - **Десктоп (Node.js)** — `git clone https://github.com/funnycups/Luker.git && cd Luker && npm install && node server.js`. Требуется Node.js 24 или новее. → [Начало работы](https://luker.cups.moe/guide/getting-started)
+- **Десктоп-приложение** — скачайте установщик или архив для своей платформы со страницы [Releases](https://github.com/funnycups/Luker/releases) и установите. → [Руководство по приложению для десктопа](https://luker.cups.moe/guide/desktop)
 - **Android APK** — скачайте последний подписанный APK со страницы [Releases](https://github.com/funnycups/Luker/releases) и установите. → [Руководство по приложению для Android](https://luker.cups.moe/guide/android)
+- **HarmonyOS HAP** — соберите неподписанный HAP из исходного кода, подпишите его своим аккаунтом разработчика Huawei и установите. → [Руководство по приложению для HarmonyOS](https://luker.cups.moe/guide/harmonyos)
 - **Docker** — `docker compose up` с использованием compose-файла в корне репозитория. → [Начало работы](https://luker.cups.moe/guide/getting-started)
 
 ## Переходите из SillyTavern?

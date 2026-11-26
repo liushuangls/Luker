@@ -1,4 +1,3 @@
-/* global globalThis */
 // Regression: onboarding "Import Global Extensions ZIP" must overwrite a
 // pre-existing read-only file inside the target extension folder.
 //
@@ -70,7 +69,6 @@ describe('users-admin /import/global-extensions', () => {
     });
 
     afterEach(async () => {
-        if (harness) await harness.cleanup();
         setGlobalExtensionsDirectory(previousGlobalExtensions);
         fs.rmSync(globalExtensionsDir, { recursive: true, force: true });
     });
@@ -84,7 +82,7 @@ describe('users-admin /import/global-extensions', () => {
         const zipPath = path.join(harness.dataRoot, 'extensions.zip');
         await buildExtensionsZip(zipPath);
 
-        const res = await request(harness.app)
+        const res = await request(harness.server)
             .post('/api/users/import/global-extensions')
             .attach('avatar', zipPath);
 

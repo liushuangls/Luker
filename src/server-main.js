@@ -16,6 +16,7 @@ import multer from 'multer';
 import responseTime from 'response-time';
 import helmet from 'helmet';
 import bodyParser from 'body-parser';
+import { ByteBudgetLedger } from './util/byte-budget.js';
 
 // Timestamp all console output and capture to circular log buffer.
 // JSON.stringify throws on circular references / BigInt — if the wrapper ever
@@ -24,7 +25,15 @@ import bodyParser from 'body-parser';
 // aborts with an empty stderr. So: serialize defensively, and never let buffer
 // bookkeeping interfere with the underlying console call.
 const BACKEND_LOG_MAX = 500;
+// Byte budget for the backend log buffer. Entries serialize whole objects
+// with JSON.stringify, so full provider bodies produce ~0.5 MB entries and
+// 500 of them would retain ~250 MB. 128 MB caps that at ~3% of Node's ~4 GB
+// default old-space while keeping the post-mortem tail of backend logs
+// useful. This buffer also ships inside /api/debug-export bundles, so the
+// bound protects bundle sizes too.
+const BACKEND_LOG_BYTE_BUDGET_BYTES = 128 * 1024 * 1024;
 export const backendLogBuffer = [];
+const backendLogLedger = new ByteBudgetLedger(BACKEND_LOG_BYTE_BUDGET_BYTES);
 let backendLogCounter = 0;
 function serializeLogArg(value) {
     if (typeof value === 'string') return value;
@@ -44,8 +53,18 @@ function serializeLogArg(value) {
         const ts = new Date().toISOString();
         try {
             const entry = { id: ++backendLogCounter, ts, level, message: args.map(serializeLogArg).join(' ') };
-            if (backendLogBuffer.length >= BACKEND_LOG_MAX) backendLogBuffer.shift();
+            if (backendLogBuffer.length >= BACKEND_LOG_MAX) {
+                backendLogLedger.untrack(backendLogBuffer[0]);
+                backendLogBuffer.shift();
+            }
             backendLogBuffer.push(entry);
+            backendLogLedger.track(entry);
+            // Byte budget: evict oldest first; the newest entry always
+            // survives so a single oversized line is still captured.
+            while (backendLogLedger.isOver() && backendLogBuffer.length > 1) {
+                backendLogLedger.untrack(backendLogBuffer[0]);
+                backendLogBuffer.shift();
+            }
         } catch { /* never let log capture wreck the underlying console call */ }
         original(`[${ts}]`, ...args);
     };
@@ -70,6 +89,8 @@ try {
 
 // local library imports
 import './fetch-patch.js';
+import { maybeLaunchBrowser } from './browser-launch.js';
+import { HAS_WASM } from './runtime-capabilities.js';
 import { serverDirectory } from './server-directory.js';
 
 import { serverEvents, EVENT_NAMES } from './server-events.js';
@@ -96,6 +117,7 @@ import {
 } from './users.js';
 import { initStorage, getStorageEngine } from './storage/index.js';
 import { maybeFailFast } from './storage/fail-fast.js';
+import { recoverTransientSessions } from './transient-sessions.js';
 
 import getWebpackServeMiddleware from './middleware/webpack-serve.js';
 import basicAuthMiddleware from './middleware/basicAuth.js';
@@ -112,6 +134,7 @@ import { storageErrorHandler } from './middleware/storage-errors.js';
 import {
     getVersion,
     checkRemoteVersion,
+    isUpdateCheckDisabled,
     color,
     removeColorFormatting,
     getSeparator,
@@ -128,22 +151,26 @@ import {
     SERVER_PLUGINS_DIRECTORY,
     setGlobalExtensionsDirectory,
     setServerPluginsDirectory,
+    setBackupsDirectory,
 } from './constants.js';
 
 // Routers
 import { router as usersPublicRouter } from './endpoints/users-public.js';
 import { router as syncRouter } from './endpoints/sync.js';
-import { syncInProgressMiddleware } from './sync/in-progress-gate.js';
+import { syncWriteGateMiddleware } from './sync/in-progress-gate.js';
+import { startSyncService } from './sync/sync-service.js';
 import { router as storageHealthRouter } from './endpoints/storage-health.js';
+import { createRendererCaptureRouter } from './endpoints/renderer-capture.js';
 import { init as statsInit, onExit as statsOnExit } from './endpoints/stats.js';
 import { checkForNewContent } from './endpoints/content-manager.js';
-import { init as settingsInit } from './endpoints/settings.js';
+import { flushSettingsBackups, init as settingsInit } from './endpoints/settings.js';
 import { ServerStartup, setupPrivateEndpoints } from './server-startup.js';
 import { verifyWsTicket } from './ws-ticket-router.js';
 import { createDeliveryServer } from './ws-delivery.js';
 import { diskCache } from './endpoints/characters.js';
 import { migrateFlatSecrets } from './endpoints/secrets.js';
 import { migrateGroupChatsMetadataFormat } from './endpoints/groups.js';
+import { migrateLegacyThemesForAllUsers } from './themes/theme-migration.js';
 import { initializeAllUserMetadata } from './endpoints/image-metadata.js';
 import { applyPendingSafeMode } from './safe-mode.js';
 
@@ -158,6 +185,7 @@ const cliArgs = globalThis.COMMAND_LINE_ARGS;
 
 setGlobalExtensionsDirectory(cliArgs.globalExtensionsPath);
 setServerPluginsDirectory(cliArgs.serverPluginsPath);
+setBackupsDirectory(cliArgs.backupsPath);
 
 if (!cliArgs.enableIPv6 && !cliArgs.enableIPv4) {
     console.error('error: You can\'t disable all internet protocols: at least IPv6 or IPv4 must be enabled.');
@@ -213,10 +241,6 @@ app.use((req, res, next) => {
     next();
 });
 
-app.use(bodyParser.json({ limit: '500mb' }));
-app.use(bodyParser.urlencoded({ extended: true, limit: '500mb' }));
-
-// CORS Settings //
 const corsEnabled = getConfigValue('cors.enabled', true, 'boolean');
 if (corsEnabled) {
     const corsOrigin = getConfigValue('cors.origin', 'null');
@@ -259,12 +283,13 @@ if (cliArgs.listen) {
     app.use(accessLoggerMiddleware());
 }
 
+const cookieSecret = getCookieSecret(globalThis.DATA_ROOT);
 app.use(cookieSession({
-    name: getCookieSessionName(),
+    name: getCookieSessionName(cookieSecret),
     sameSite: 'lax',
     httpOnly: true,
     maxAge: getSessionCookieAge(),
-    secret: getCookieSecret(globalThis.DATA_ROOT),
+    secret: cookieSecret,
 }));
 
 app.use(setUserDataMiddleware);
@@ -304,7 +329,7 @@ if (!cliArgs.disableCsrf) {
             // know the initiator's session-bound token.
             //
             // Limited to `/api/sync/v1/session/*` deliberately: the admin
-            // routes (`/peers`, `/pair/start`, `/pair/accept`, etc.) are
+            // routes (`/backends`, `/pair/start`, `/pair/accept`, etc.) are
             // browser-driven from the user's own page and remain CSRF-
             // gated.
             if (/^\/api\/sync\/v1\/session\//.test(req.path)) return true;
@@ -476,21 +501,25 @@ app.use('/api/storage', storageHealthRouter);
 
 // LAN-sync protocol. Mounted alongside the public router so peer-to-peer
 // session traffic (`/session/*`, bearer-token auth) is reachable without a
-// logged-in browser cookie. Basic auth still applies to `/health` via the
-// upstream middleware; the `isBasicAuthExemptRequest` patch lets the
-// `/session/*` paths through on their own token.
+// logged-in browser cookie. `isBasicAuthExemptRequest` lets `/health` and
+// the `/session/*` paths through basic auth; session routes check their
+// own token and offers their pairing credential.
 app.use('/api/sync/v1', syncRouter);
 
 // Everything below this line requires authentication
 app.use(requireLoginMiddleware);
 app.use(enforceUserQuotaMiddleware);
 
-// LAN-sync write-gate (spec §4.4). Returns HTTP 409 from user-initiated
-// save endpoints (`/api/chats/save`, `/api/settings/save`, etc.) while a
-// sync is mid-flight for the same user. Mounted AFTER the sync router
-// so /api/sync/v1/* is unaffected, and AFTER requireLoginMiddleware so
-// the middleware can read `request.user.profile.handle`.
-app.use(syncInProgressMiddleware());
+// Body parsing runs AFTER every access control above (Basic Auth, IP
+// whitelist, host validation, cookie session, CSRF, account login,
+// storage quota) so an unauthorized request is
+// rejected before a single body byte is buffered. Authenticated users
+// legitimately post large payloads (character imports, chat exports,
+// settings saves), so the generous limit applies only inside the trust
+// boundary.
+app.use(bodyParser.json({ limit: '500mb' }));
+app.use(bodyParser.urlencoded({ extended: true, limit: '500mb' }));
+
 app.post('/api/ping', (request, response) => {
     if (request.query.extend && request.session) {
         request.session.touch = Date.now();
@@ -531,6 +560,10 @@ function redactDebugExportValue(value) {
     }
     return value;
 }
+
+// On-demand capture of the renderer behind the embedded webview. Mounted
+// after requireLoginMiddleware so the admin predicate can read request.user.
+app.use('/api/debug/capture', createRendererCaptureRouter({ isAdmin: isRequestAdmin }));
 
 app.post('/api/debug/export', (request, response) => {
     const handle = String(request?.user?.profile?.handle || '');
@@ -599,13 +632,23 @@ app.use(multer({
 }).single('avatar'));
 app.use(multerMonkeyPatch);
 
+// Sync write gate. Gated write requests hold a per-user reader slot; a sync
+// snapshot or reconcile takes the writer side and new writes wait until it
+// releases. Mounted after the sync router so /api/sync/v1/* is unaffected,
+// after requireLoginMiddleware so request.user is populated, and after the
+// multipart parser so an upload streams into the uploads directory before
+// its request takes a slot. Every router that writes synced data is mounted
+// below this line by setupPrivateEndpoints.
+app.use(syncWriteGateMiddleware());
+
 app.get('/version', async function (_, response) {
     const data = await getVersion();
-    response.send(data);
+    response.send({ ...data, updateCheckDisabled: isUpdateCheckDisabled() });
 });
 
-app.post('/api/system/update-check', async function (_, response) {
-    const data = await checkRemoteVersion();
+app.post('/api/system/update-check', async function (request, response) {
+    const includePrerelease = request.body?.includePrerelease === true;
+    const data = await checkRemoteVersion({ includePrerelease });
     response.send(data);
 });
 
@@ -629,7 +672,7 @@ async function preSetupTasks() {
 
     // Print formatted header
     console.log();
-    console.log(`Luker ${version.pkgVersion}`);
+    console.log(`Luker ${version.lukerVersion}`);
     if (version.gitBranch && version.commitDate) {
         const date = new Date(version.commitDate);
         const localDate = date.toLocaleString('en-US', { timeZoneName: 'short' });
@@ -642,6 +685,9 @@ async function preSetupTasks() {
         });
     }
     console.log();
+    if (!HAS_WASM) {
+        console.log(color.yellow('Runtime: WebAssembly unavailable (JITless). HTTP uses node-fetch; local inference, AVIF/WebP images, and non-OpenAI exact tokenization are degraded.'));
+    }
 
     const directories = await getUserDirectoriesList();
 
@@ -653,6 +699,7 @@ async function preSetupTasks() {
     // Content seeding can add new characters/worlds; finish before the
     // metadata/cache stages scan those directories.
     await checkForNewContent(directories);
+    await migrateLegacyThemesForAllUsers(directories);
 
     migrateFlatSecrets(directories);
     cleanUploads();
@@ -688,6 +735,14 @@ async function preSetupTasks() {
     const exitProcess = async () => {
         if (isExiting) return;
         isExiting = true;
+        try {
+            const outcomes = await Promise.allSettled((await getUserDirectoriesList()).map(directories => flushSettingsBackups(directories.root)));
+            const failures = outcomes.filter(outcome => outcome.status === 'rejected').map(outcome => outcome.reason);
+            if (failures.length) throw new globalThis.AggregateError(failures, 'Settings backup shutdown failed');
+        } catch (error) {
+            console.error('Could not drain settings backups before shutdown:', error);
+            process.exitCode = 1;
+        }
         await statsOnExit();
         if (typeof cleanupPlugins === 'function') {
             await cleanupPlugins();
@@ -759,6 +814,8 @@ async function preSetupTasks() {
  * @returns {Promise<void>}
  */
 async function postSetupTasks(result) {
+    startSyncService().catch(error => console.error('[sync] scheduler start failed', error));
+
     // Mount the WS delivery layer. Every /api/ws-delivery upgrade must
     // carry a single-use ticket via `Sec-WebSocket-Protocol:
     // luker-ws-ticket.<ticket>`. Tickets are minted on
@@ -775,35 +832,12 @@ async function postSetupTasks(result) {
     const browserLaunchHostname = await cliArgs.getBrowserLaunchHostname(result);
     const browserLaunchUrl = cliArgs.getBrowserLaunchUrl(browserLaunchHostname);
     const browserLaunchApp = String(getConfigValue('browserLaunch.browser', 'default') ?? '');
-    const isAndroid = process.platform === 'android';
 
-    if (cliArgs.browserLaunchEnabled && !isAndroid) {
-        try {
-            // TODO: This should be converted to a regular import when support for Node 18 is dropped
-            const openModule = await import('open');
-            const { default: open, apps } = openModule;
-
-            function getBrowsers() {
-                return {
-                    'firefox': apps.firefox,
-                    'chrome': apps.chrome,
-                    'edge': apps.edge,
-                    'brave': apps.brave,
-                };
-            }
-
-            const validBrowsers = getBrowsers();
-            const appName = validBrowsers[browserLaunchApp.trim().toLowerCase()];
-            const openOptions = appName ? { app: { name: appName } } : {};
-
-            console.log(`Launching in a browser: ${browserLaunchApp}...`);
-            await open(browserLaunchUrl.toString(), openOptions);
-        } catch (error) {
-            console.error('Failed to launch the browser. Open the URL manually.', error);
-        }
-    } else if (cliArgs.browserLaunchEnabled && isAndroid) {
-        console.log('Skipping automatic browser launch on Android runtime.');
-    }
+    await maybeLaunchBrowser({
+        enabled: cliArgs.browserLaunchEnabled,
+        url: browserLaunchUrl,
+        browser: browserLaunchApp,
+    });
 
     if (cliArgs.heartbeatInterval > 0) {
         // Convert seconds to milliseconds for the timer
@@ -908,6 +942,7 @@ initUserStorage(globalThis.DATA_ROOT)
     // once and exit(1) on failure so the server doesn't accept traffic on a
     // broken storage stack. Default is false (lazy connect).
     .then(() => maybeFailFast(getStorageEngine(), getConfigValue('storage.failFast', false)))
+    .then(async () => recoverTransientSessions(await getUserDirectoriesList()))
     // Cross-mode restore scratch sweep — best-effort, runs in the background
     // so a slow disk doesn't block server start. Removes _xrestore_<id>
     // dirs under <dataRoot>/_storage-migrations/ older than 24h (left over

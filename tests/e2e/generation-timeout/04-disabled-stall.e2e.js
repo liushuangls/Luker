@@ -1,24 +1,25 @@
 // 连接配置请求超时 #4 — 0/缺省 = 禁用回归：profile 没配超时，上游静默时
 // 请求必须无限等待（不引入任何默认超时）；手动"停止生成"仍然工作。
-import { test, expect } from '@playwright/test';
-import { startServer, tearDownServer } from '../_lib/server.js';
+import { test, expect } from '../../harness/playwright.js';
+import { startServer } from '../../harness/server.js';
 import { startMockLLM } from '../_lib/mockLLM.js';
 import { bootstrapCustomBackend, appendConnectionProfile, markOnboarded } from '../_lib/fixtures.js';
 import { awaitMainUI, selectCharacterByName, abortGenerationViaUI } from '../_lib/page.js';
 
 let server, mock;
 
-test.beforeAll(async () => {
+test.beforeAll(async ({ workerResources }, testInfo) => {
+    const scope = await workerResources.scenario(testInfo.file);
     mock = await startMockLLM({ scriptedReplies: ['first beacon lantern stays lit while the tide turns'] });
     mock.setStreamStall({ afterChunks: 1, stallMs: 30_000 });
-    server = await startServer({ batchKey: 'generation', scenarioId: 'timeout-disabled' });
+    server = await startServer({ scope, batchKey: 'generation', scenarioId: 'timeout-disabled' });
     markOnboarded({ dataRoot: server.dataRoot });
     bootstrapCustomBackend({ dataRoot: server.dataRoot, baseURL: mock.baseURL });
     appendConnectionProfile({ dataRoot: server.dataRoot, baseURL: mock.baseURL, name: 'e2e-no-timeout' });
 });
 
 test.afterAll(async () => {
-    await tearDownServer(server);
+
     await mock?.stop();
 });
 
@@ -48,7 +49,7 @@ test('a profile without request-timeout never times out on its own; manual stop 
 
     // 静默 5s（远超一个"如果将错就错"的超时窗口）后仍在生成，且没有 abort。
     await page.waitForTimeout(5_000);
-    expect(abortRequests.length, 'disabled timeout must not abort').toBe(0);
+    expect(abortRequests, 'disabled timeout must not abort').toHaveLength(0);
     const stopVisible = await page.evaluate(() => {
         const stop = document.querySelector('#mes_stop');
         return !!stop && getComputedStyle(stop).display !== 'none';

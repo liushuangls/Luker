@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+import { dispatchLog as console } from '../../logging.js';
 // Copyright (C) 2026 FunnyCups (https://github.com/funnycups)
 //
 // Shared "text-completions" dispatch. Covers the 15 provider variants that
@@ -48,6 +49,7 @@ import { SECRET_KEYS } from '../../../endpoints/secrets.js';
 import { getOverrideHeaders } from '../../../additional-headers.js';
 import { trimV1, getConfigValue } from '../../../util.js';
 import { pipeResponseBodyToEmit } from '../../response-stream.js';
+import { resolveEffectiveApiKey } from '../../../request-inspector.js';
 
 /**
  * Per-api_type URL suffix. Mirrors legacy switch at
@@ -430,7 +432,7 @@ export async function dispatchTextCompletions(ctx) {
         }
 
         try {
-            ctx.inspection.attach(url, apiKey, upstreamBody);
+            ctx.inspection.attach(url, resolveEffectiveApiKey(headers, apiKey), upstreamBody);
             const resp = await ctx.fetch(url, {
                 method: 'POST',
                 body: JSON.stringify(upstreamBody),

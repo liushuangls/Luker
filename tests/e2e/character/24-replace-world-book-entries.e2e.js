@@ -15,17 +15,17 @@
 // real CardApp call site while still exercising the WI editor UI as
 // the load-bearing DOM-side assertion.
 
-import { test, expect } from '@playwright/test';
+import { test, expect } from '../../harness/playwright.js';
 import { resolve } from 'node:path';
 import { readFileSync } from 'node:fs';
-import { startServer, tearDownServer } from '../_lib/server.js';
+import { startServer } from '../../harness/server.js';
 import { startMockLLM } from '../_lib/mockLLM.js';
 import { bootstrapCustomBackend, appendConnectionProfile, markOnboarded, writeWorldBook, BRYN_ENTRIES } from '../_lib/fixtures.js';
 import { disableTagImportPopup, dismissAnyPopup, clickCharacterCard, writeEmbeddedCharacter } from './_helpers.js';
 import { awaitMainUI, reloadAndAwait, closeRightNavDrawer } from '../_lib/page.js';
 import { openWorldInfoDrawer, selectWorldBook, getRenderedWorldEntries } from '../_lib/ui-worldinfo.js';
 
-let server, mock, avatar, bookName;
+let server, mock, bookName;
 
 const ASH_NAME = 'Ash the Cartographer';
 const REPLACEMENT_ENTRIES = [
@@ -49,22 +49,23 @@ const REPLACEMENT_ENTRIES = [
     },
 ];
 
-test.beforeAll(async () => {
+test.beforeAll(async ({ workerResources }, testInfo) => {
+    const scope = await workerResources.scenario(testInfo.file);
     mock = await startMockLLM({});
-    server = await startServer({ batchKey: 'character', scenarioId: 'replace-wi' });
+    server = await startServer({ scope, batchKey: 'character', scenarioId: 'replace-wi' });
     markOnboarded({ dataRoot: server.dataRoot });
     disableTagImportPopup({ dataRoot: server.dataRoot });
     bootstrapCustomBackend({ dataRoot: server.dataRoot, baseURL: mock.baseURL });
     appendConnectionProfile({ dataRoot: server.dataRoot, baseURL: mock.baseURL });
     bookName = writeWorldBook({ dataRoot: server.dataRoot, name: 'bryn-headland-replace', entries: BRYN_ENTRIES });
-    avatar = writeEmbeddedCharacter({
+    writeEmbeddedCharacter({
         dataRoot: server.dataRoot,
         overrides: { extensions: { world: bookName } },
     });
 });
 
 test.afterAll(async () => {
-    await tearDownServer(server);
+
     await mock?.stop();
 });
 
@@ -79,7 +80,7 @@ test.describe('#24 — CardApp.replaceWorldBookEntries (Luker-only dynamic world
         // Baseline on disk: BRYN_ENTRIES (2 entries).
         const bookPath = resolve(server.dataRoot, 'default-user', 'worlds', `${bookName}.json`);
         const baseline = JSON.parse(readFileSync(bookPath, 'utf8'));
-        expect(Object.keys(baseline.entries).length).toBe(2);
+        expect(Object.keys(baseline.entries)).toHaveLength(2);
         const baselineComments = Object.values(baseline.entries).map(e => e.comment).sort();
         expect(baselineComments).toEqual(expect.arrayContaining(['reef-conditions', 'drifters']));
 
@@ -120,7 +121,7 @@ test.describe('#24 — CardApp.replaceWorldBookEntries (Luker-only dynamic world
         // ── On-disk: original entries gone, replacement entries present.
         const afterReplace = JSON.parse(readFileSync(bookPath, 'utf8'));
         const afterComments = Object.values(afterReplace.entries).map(e => e.comment).sort();
-        expect(afterComments.length).toBe(3);
+        expect(afterComments).toHaveLength(3);
         expect(afterComments).toEqual(expect.arrayContaining([
             'replaced/eastern-light',
             'replaced/skiff-alpha',

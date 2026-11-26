@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+import { dispatchLog as console } from '../../logging.js';
 // Copyright (C) 2026 FunnyCups (https://github.com/funnycups)
 //
 // Pure dispatch for Black Forest Labs (Flux). Extracted from
@@ -171,7 +172,7 @@ export async function dispatchSdBfl(ctx) {
                 const fetchResult = await ctx.fetch(sample, { signal: ctx.signal });
                 const fetchData = await fetchResult.arrayBuffer();
                 const image = Buffer.from(fetchData).toString('base64');
-                ctx.inspection.completeImage({ format: 'jpeg', sizeBytes: fetchData.byteLength });
+                ctx.inspection.completeImage({ format: 'jpeg', data: image });
 
                 const encoder = new TextEncoder();
                 ctx.emit.chunk(encoder.encode(JSON.stringify({ image })));

@@ -16,14 +16,14 @@
 //   5. Read entries from disk after the popup closes — all 5 depths
 //      should now be 9, and the change must survive a server restart.
 
-import { test, expect } from '@playwright/test';
+import { test, expect } from '../../harness/playwright.js';
+import { startServer } from '../../harness/server.js';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { startMockLLM } from '../_lib/mockLLM.js';
 import { bootstrapCustomBackend, appendConnectionProfile, markOnboarded, writeWorldBook } from '../_lib/fixtures.js';
 import { awaitMainUI } from '../_lib/page.js';
 import { openWorldInfoDrawer } from '../_lib/ui-worldinfo.js';
-import { startWorldInfoServer, tearDownWorldInfoServer } from './_helpers.js';
 
 test.describe.configure({ mode: 'serial' });
 
@@ -91,9 +91,10 @@ function readBookFromDisk(dataRoot, bookName, handle = 'default-user') {
     return JSON.parse(readFileSync(path, 'utf8'));
 }
 
-test.beforeAll(async () => {
+test.beforeAll(async ({ workerResources }, testInfo) => {
+    const scope = await workerResources.scenario(testInfo.file);
     mock = await startMockLLM();
-    server = await startWorldInfoServer({ specBaseName: '30-bulk-edit', scenarioId: 'bulk-edit' });
+    server = await startServer({ scope, batchKey: 'worldinfo', scenarioId: 'bulk-edit' });
     markOnboarded({ dataRoot: server.dataRoot });
     bootstrapCustomBackend({ dataRoot: server.dataRoot, baseURL: mock.baseURL });
     appendConnectionProfile({ dataRoot: server.dataRoot, baseURL: mock.baseURL });
@@ -101,7 +102,7 @@ test.beforeAll(async () => {
 });
 
 test.afterAll(async () => {
-    await tearDownWorldInfoServer(server);
+
     await mock?.stop();
 });
 
@@ -112,7 +113,7 @@ test.describe('#30 — WI bulk edit via the real toolbar', () => {
 
         // Pre-condition: the book has 5 entries with mixed depths.
         const original = readBookFromDisk(server.dataRoot, BOOK_NAME);
-        expect(Object.keys(original.entries).length).toBe(5);
+        expect(Object.keys(original.entries)).toHaveLength(5);
         const originalDepths = Object.values(original.entries).map(e => e.depth).sort((a, b) => a - b);
         expect(originalDepths).toEqual([0, 0, 4, 4, 4]);
 
@@ -189,7 +190,7 @@ test.describe('#30 — WI bulk edit via the real toolbar', () => {
         await awaitMainUI(page, server.baseURL);
 
         const reloaded = readBookFromDisk(server.dataRoot, BOOK_NAME);
-        expect(Object.keys(reloaded.entries).length).toBe(5);
+        expect(Object.keys(reloaded.entries)).toHaveLength(5);
         for (const entry of Object.values(reloaded.entries)) {
             expect(entry.depth).toBe(9);
         }

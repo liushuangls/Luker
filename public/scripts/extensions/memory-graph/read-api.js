@@ -53,7 +53,6 @@ import {
     expandRouteCandidates,
     selectVisibleNodesForType,
     getLatestSeqIndex,
-    isNodeInRecentExcludeWindow,
     collectSemanticRootsByDepth,
 } from './main.js';
 import { compareNodesByTimeline } from './graph-ops.js';
@@ -121,28 +120,6 @@ function normalizeStringArray(value) {
 // Internal helpers — view freezing
 // ---------------------------------------------------------------------------
 
-function deepFreezeObject(obj, seen = new WeakSet()) {
-    if (!obj || typeof obj !== 'object') return obj;
-    if (Object.isFrozen(obj)) return obj;
-    if (seen.has(obj)) return obj;
-    seen.add(obj);
-    if (Array.isArray(obj)) {
-        for (const item of obj) {
-            if (item && typeof item === 'object') deepFreezeObject(item, seen);
-        }
-        return Object.freeze(obj);
-    }
-    if (obj instanceof Set || obj instanceof Map) {
-        // Freeze the wrapper only; consumers are documented as read-only.
-        return Object.freeze(obj);
-    }
-    for (const key of Object.keys(obj)) {
-        const value = obj[key];
-        if (value && typeof value === 'object') deepFreezeObject(value, seen);
-    }
-    return Object.freeze(obj);
-}
-
 function freezeFieldsRecord(fields) {
     const out = {};
     if (fields && typeof fields === 'object') {
@@ -175,18 +152,18 @@ function freezeNodeView(node) {
         level: node.level === 'semantic' ? 'semantic' : 'episodic',
         title: String(node.title || ''),
         fields: freezeFieldsRecord(node.fields),
-        seqTo: Number.isFinite(Number(node.seqTo)) ? Number(node.seqTo) : -1,
-        parentId: String(node.parentId || ''),
-        childrenIds: Object.freeze(
+        seq_to: Number.isFinite(Number(node.seqTo)) ? Number(node.seqTo) : -1,
+        parent_id: String(node.parentId || ''),
+        children_ids: Object.freeze(
             (Array.isArray(node.childrenIds) ? node.childrenIds : [])
                 .map(id => String(id || ''))
                 .filter(Boolean),
         ),
         archived: Boolean(node.archived),
-        semanticRollup: Boolean(node.semanticRollup),
-        semanticDepth: Number.isFinite(Number(node.semanticDepth)) ? Number(node.semanticDepth) : 0,
+        semantic_rollup: Boolean(node.semanticRollup),
+        semantic_depth: Number.isFinite(Number(node.semanticDepth)) ? Number(node.semanticDepth) : 0,
     };
-    if (floorRangeView) out.floorRange = floorRangeView;
+    if (floorRangeView) out.floor_range = floorRangeView;
     return Object.freeze(out);
 }
 
@@ -233,24 +210,33 @@ function freezeEdgeSummaryView(summary) {
 
 function freezeSchemaSpecView(spec) {
     const compressionMode = String(spec?.compression?.mode || spec?.compressionMode || 'none');
+    // Effective cadence, not the raw stored value: force-update types extract
+    // every pass regardless of what is stored, and an absent cadence behaves
+    // as 1. Mirrors computeActiveExtractionTypes so readers see what the
+    // scheduler actually does.
+    const rawCadence = Number(spec?.extractEveryN);
+    const extractEveryN = spec?.forceUpdate
+        ? 1
+        : Math.max(1, Math.floor(Number.isFinite(rawCadence) ? rawCadence : 1));
     return Object.freeze({
         // Schema items use `id` as the type identifier (e.g. 'event',
         // 'character_sheet'); view-side field name is `type`.
         type: String(spec?.id || spec?.type || ''),
-        tableName: String(spec?.tableName || ''),
-        tableColumns: Object.freeze((Array.isArray(spec?.tableColumns) ? spec.tableColumns : [])
+        table_name: String(spec?.tableName || ''),
+        table_columns: Object.freeze((Array.isArray(spec?.tableColumns) ? spec.tableColumns : [])
             .map(c => String(c || ''))
             .filter(Boolean)),
-        requiredColumns: Object.freeze((Array.isArray(spec?.requiredColumns) ? spec.requiredColumns : [])
+        required_columns: Object.freeze((Array.isArray(spec?.requiredColumns) ? spec.requiredColumns : [])
             .map(c => String(c || ''))
             .filter(Boolean)),
-        primaryKeyColumns: Object.freeze((Array.isArray(spec?.primaryKeyColumns) ? spec.primaryKeyColumns : [])
+        primary_key_columns: Object.freeze((Array.isArray(spec?.primaryKeyColumns) ? spec.primaryKeyColumns : [])
             .map(c => String(c || ''))
             .filter(Boolean)),
-        forceUpdate: Boolean(spec?.forceUpdate),
-        alwaysInject: Boolean(spec?.alwaysInject),
+        force_update: Boolean(spec?.forceUpdate),
+        extract_every_n: extractEveryN,
+        always_inject: Boolean(spec?.alwaysInject),
         editable: Boolean(spec?.editable),
-        compressionMode,
+        compression_mode: compressionMode,
     });
 }
 
@@ -268,50 +254,56 @@ function freezeInjectionState({ alwaysInjectIds, recallSelectedIds, visibleIds }
     return Object.freeze({
         // Set contents are not enforced read-only by Object.freeze; consumers
         // are contractually required to treat these as immutable.
-        alwaysInjectIds: Object.freeze(a),
-        recallSelectedIds: Object.freeze(r),
-        visibleIds: Object.freeze(v),
+        always_inject_ids: Object.freeze(a),
+        recall_selected_ids: Object.freeze(r),
+        visible_ids: Object.freeze(v),
     });
 }
 
 function freezeNodeBriefView(brief) {
     if (!brief || typeof brief !== 'object') return null;
-    // formatNodeBrief returns snake_case; the view shape we return is camelCase.
-    // We map both directions so the contract is forgiving if either shape is
-    // supplied.
-    const keyValues = (brief.keyValues && typeof brief.keyValues === 'object')
-        ? brief.keyValues
-        : (brief.key_values && typeof brief.key_values === 'object' ? brief.key_values : {});
-    const rowValues = (brief.rowValues && typeof brief.rowValues === 'object')
-        ? brief.rowValues
-        : (brief.row_values && typeof brief.row_values === 'object' ? brief.row_values : {});
-    const edgeSummaryRaw = (brief.edgeSummary !== undefined ? brief.edgeSummary : brief.edge_summary);
-    // Carry floorRange through verbatim — same shape rule as freezeNodeView.
-    // The brief is built via formatNodeBrief which (after this task) spreads
-    // node.floorRange into its output so getNodeBrief reaches us here.
-    const rawFloorRange = brief.floorRange;
+    // formatNodeBrief already emits the snake_case graph-row shape; map the
+    // legacy camelCase aliases too so a caller passing an older brief shape
+    // still produces a valid view.
+    const keyValues = (brief.key_values && typeof brief.key_values === 'object')
+        ? brief.key_values
+        : (brief.keyValues && typeof brief.keyValues === 'object' ? brief.keyValues : {});
+    const rowValues = (brief.row_values && typeof brief.row_values === 'object')
+        ? brief.row_values
+        : (brief.rowValues && typeof brief.rowValues === 'object' ? brief.rowValues : {});
+    const edgeSummaryRaw = (brief.edge_summary !== undefined ? brief.edge_summary : brief.edgeSummary);
+    // Carry floor range through verbatim — same shape rule as freezeNodeView.
+    // The brief is built via formatNodeBrief which emits `floor_range`.
+    const rawFloorRange = brief.floor_range ?? brief.floorRange;
     const floorRangeView = (rawFloorRange
         && typeof rawFloorRange === 'object'
         && typeof rawFloorRange.start === 'number' && Number.isFinite(rawFloorRange.start)
         && typeof rawFloorRange.end === 'number' && Number.isFinite(rawFloorRange.end))
         ? Object.freeze({ start: rawFloorRange.start, end: rawFloorRange.end })
         : null;
+    const toSeq = brief.to_seq ?? brief.toSeq;
+    const childCount = brief.child_count ?? brief.childCount;
+    const semanticDepth = brief.semantic_depth ?? brief.semanticDepth;
+    const parentId = brief.parent_id ?? brief.parentId;
     const out = {
         id: String(brief.id || ''),
         level: brief.level === 'semantic' ? 'semantic' : 'episodic',
         type: String(brief.type || ''),
-        tableName: String(brief.tableName || brief.table_name || ''),
+        table_name: String(brief.table_name || brief.tableName || ''),
         title: String(brief.title || ''),
         summary: String(brief.summary || ''),
-        keyValues: Object.freeze({ ...keyValues }),
-        rowValues: Object.freeze({ ...rowValues }),
-        toSeq: Number.isFinite(Number(brief.toSeq ?? brief.to_seq)) ? Number(brief.toSeq ?? brief.to_seq) : -1,
-        childCount: Number.isFinite(Number(brief.childCount ?? brief.child_count)) ? Number(brief.childCount ?? brief.child_count) : 0,
+        key_values: Object.freeze({ ...keyValues }),
+        row_values: Object.freeze({ ...rowValues }),
+        to_seq: Number.isFinite(Number(toSeq)) ? Number(toSeq) : -1,
+        child_count: Number.isFinite(Number(childCount)) ? Number(childCount) : 0,
+        semantic_depth: Number.isFinite(Number(semanticDepth)) ? Number(semanticDepth) : 0,
+        parent_id: String(parentId || ''),
+        editable: Boolean(brief.editable),
         exposure: brief.exposure === 'high_only' ? 'high_only' : 'full',
-        edgeSummary: edgeSummaryRaw ? freezeEdgeSummaryView(edgeSummaryRaw) : null,
-        alwaysInject: Boolean(brief.alwaysInject ?? brief.always_inject),
+        edge_summary: edgeSummaryRaw ? freezeEdgeSummaryView(edgeSummaryRaw) : null,
+        always_inject: Boolean(brief.always_inject ?? brief.alwaysInject),
     };
-    if (floorRangeView) out.floorRange = floorRangeView;
+    if (floorRangeView) out.floor_range = floorRangeView;
     return Object.freeze(out);
 }
 
@@ -537,7 +529,7 @@ export function getMemoryGraphReadApi(store, context = null) {
 
             out.push(Object.freeze({
                 node: freezeNodeView(neighborNode),
-                edgeType,
+                edge_type: edgeType,
                 direction: neighborDirection,
             }));
         }
@@ -626,7 +618,7 @@ export function getMemoryGraphReadApi(store, context = null) {
         // projectEdges defaults `excludeInternal: true` (unlike expandFromSeeds,
         // which defaults false to mirror expandRouteCandidates) so callers don't
         // see contains/semantic_contains noise.
-        const excludeInternal = options.excludeInternal === false ? false : true;
+        const excludeInternal = options.excludeInternal !== false;
         const projected = buildProjectedEdges(store, {
             visibleNodeIds: visibleSet,
             relationTypes,
@@ -643,10 +635,6 @@ export function getMemoryGraphReadApi(store, context = null) {
         const store = resolveStore();
         if (!store) return Object.freeze([]);
         const settings = resolveSettings();
-        const latestSeqIndex = getLatestSeqIndex(store);
-        const excludeRecentMessages = Number.isFinite(Number(options.excludeRecentMessages))
-            ? Math.max(0, Math.floor(Number(options.excludeRecentMessages)))
-            : 0;
 
         let candidates = [];
         try {
@@ -656,7 +644,6 @@ export function getMemoryGraphReadApi(store, context = null) {
                 { fullText: '' },
                 [],
                 context,
-                { latestSeqIndex, excludeMessages: excludeRecentMessages },
             ) || [];
         } catch (_) {
             candidates = [];
@@ -758,9 +745,9 @@ export function getMemoryGraphReadApi(store, context = null) {
             : null;
         const alwaysInjectSet = currentAlwaysInjectSet();
 
-        // Schema-derived tableName for callers that read just `tableName`
-        // (formatNodeBrief already fills `table_name`, but read it back via
-        // spec lookup as a fallback for older fixtures).
+        // Schema-derived table name for callers that read just `table_name`
+        // (formatNodeBrief already fills it, but read it back via spec lookup
+        // as a fallback for older fixtures).
         let tableName = String(briefRaw.table_name || '').trim();
         if (!tableName) {
             try {
@@ -773,7 +760,7 @@ export function getMemoryGraphReadApi(store, context = null) {
 
         return freezeNodeBriefView({
             ...briefRaw,
-            tableName,
+            table_name: tableName,
             exposure,
             edge_summary: edgeSummary,
             always_inject: alwaysInjectSet.has(String(node.id || '')),
@@ -949,7 +936,7 @@ export function getMemoryGraphReadApi(store, context = null) {
         return Object.freeze(sliced.map(({ node, score }) => Object.freeze({
             ...freezeNodeView(node),
             score,
-            scoreMode: 'keyword',
+            score_mode: 'keyword',
         })));
     }
 
@@ -986,7 +973,7 @@ export function getMemoryGraphReadApi(store, context = null) {
         return Object.freeze(scored.map(({ node, score }) => Object.freeze({
             ...freezeNodeView(node),
             score,
-            scoreMode: 'vector',
+            score_mode: 'vector',
         })));
     }
 
@@ -1080,7 +1067,7 @@ export function getMemoryGraphReadApi(store, context = null) {
         const groups = [];
         for (let i = 0; i + fanIn <= candidates.length; i += fanIn) {
             const childIds = candidates.slice(i, i + fanIn).map(n => String(n.id));
-            groups.push(Object.freeze({ depth: requestedDepth, childIds: Object.freeze(childIds), fanIn }));
+            groups.push(Object.freeze({ depth: requestedDepth, child_ids: Object.freeze(childIds), fan_in: fanIn }));
         }
         return Object.freeze({ groups: Object.freeze(groups) });
     }
@@ -1108,8 +1095,7 @@ export function getMemoryGraphReadApi(store, context = null) {
                     visibleIds: snapshot?.visibleIds || new Set(),
                 }));
             } catch (err) {
-                try { console.warn('[memory-graph/read-api] onInjectionChanged listener threw:', err); }
-                catch (_) { /* ignore logger failure */ }
+                try { console.warn('[memory-graph/read-api] onInjectionChanged listener threw:', err); } catch (_) { /* ignore logger failure */ }
             }
         });
         return typeof unsubscribe === 'function' ? unsubscribe : () => {};
@@ -1117,7 +1103,7 @@ export function getMemoryGraphReadApi(store, context = null) {
 
     // -----------------------------------------------------------------------
     // Imports retained for surface symmetry: `selectVisibleNodesForType`,
-    // `isNodeInRecentExcludeWindow`, and `buildGraphNodeHints` are part of the
+    // `selectVisibleNodesForType` and `buildGraphNodeHints` are part of the
     // spec's "view onto recall primitives" but are reached transitively via
     // `collectRootCandidates` / `getNodeRecallExposure`. Keeping the imports
     // documents the dependency boundary even when this file does not call
@@ -1125,7 +1111,6 @@ export function getMemoryGraphReadApi(store, context = null) {
     // without forcing another import edit + commit cycle.
     // -----------------------------------------------------------------------
     void selectVisibleNodesForType;
-    void isNodeInRecentExcludeWindow;
     void buildGraphNodeHints;
 
     return Object.freeze({
@@ -1160,3 +1145,8 @@ export function getMemoryGraphReadApi(store, context = null) {
 // `external-api.js` can switch to `read-api.js` without changing import paths
 // beyond the factory.
 export { getMemoryGraphInjectionState } from './external-api.js';
+
+// InjectionState is part of this module's public view contract, so the
+// extension API surface reuses the same freeze/rename path instead of
+// exposing the internal camelCase state object.
+export { freezeInjectionState as toInjectionStateView };

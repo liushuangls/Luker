@@ -10,11 +10,10 @@
 //   4. Send a chat message whose tokens match one specific seed.
 //   5. Assert MG's lastRecallTrace records the matching node as a RAG hit.
 
-import { test, expect } from '@playwright/test';
-import { writeFileSync, mkdtempSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { test, expect } from '../../harness/playwright.js';
+import { writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { startServer, tearDownServer } from '../_lib/server.js';
+import { startServer } from '../../harness/server.js';
 import { startMockLLM } from '../_lib/mockLLM.js';
 import {
     bootstrapCustomBackend,
@@ -26,9 +25,8 @@ import {
     awaitMainUI,
     selectCharacterByName,
     sendMessageAndAwaitReply,
-    openExtensionsDrawer,
-    openInlineDrawer,
 } from '../_lib/page.js';
+import { importMgGraph, rebuildMgVectors, setMgSettings } from '../_lib/ui-mg-varops.js';
 
 let server, mock, importPath;
 
@@ -72,18 +70,19 @@ const SEED_RECORDS = [
     },
 ];
 
-test.beforeAll(async () => {
+test.beforeAll(async ({ workerResources }, testInfo) => {
+    const scope = await workerResources.scenario(testInfo.file);
     mock = await startMockLLM({
         scriptedReplies: Array.from({ length: 5 }, (_, i) =>
             `*Seraphina nods.* "Acknowledged. Note ${i + 1} recorded."`),
     });
-    server = await startServer({ batchKey: 'memorygraph', scenarioId: 'rag-vector-only' });
+    server = await startServer({ scope, batchKey: 'memorygraph', scenarioId: 'rag-vector-only' });
     markOnboarded({ dataRoot: server.dataRoot });
     bootstrapCustomBackend({ dataRoot: server.dataRoot, baseURL: mock.baseURL });
     appendConnectionProfile({ dataRoot: server.dataRoot, baseURL: mock.baseURL });
     bootstrapVectorsBackend({ dataRoot: server.dataRoot, baseURL: mock.baseURL });
 
-    const tmpDir = mkdtempSync(resolve(tmpdir(), 'mg-rag-'));
+    const tmpDir = (await scope.directory('mg-rag')).path;
     importPath = resolve(tmpDir, 'seed.json');
     const nodes = {};
     let seq = 0;
@@ -112,56 +111,9 @@ test.beforeAll(async () => {
 });
 
 test.afterAll(async () => {
-    await tearDownServer(server);
+
     await mock?.stop();
 });
-
-async function enableMgAndSelectRag(page) {
-    await openExtensionsDrawer(page);
-    await openInlineDrawer(page, 'memory_graph_settings').catch(() => {});
-    await page.evaluate(() => {
-        const enableCb = document.getElementById('luker_rpg_memory_enabled');
-        if (enableCb && !enableCb.checked) {
-            enableCb.checked = true;
-            enableCb.dispatchEvent(new Event('input', { bubbles: true }));
-            enableCb.dispatchEvent(new Event('change', { bubbles: true }));
-        }
-        // Auto-extraction OFF — this test seeds the graph via Import, no LLM
-        // extraction needed. Keeping it on causes the extract path to hit the
-        // mock with a tool-call-shaped request the mock can't satisfy.
-        const autoCb = document.getElementById('luker_rpg_memory_auto_extraction_enabled');
-        if (autoCb && autoCb.checked) {
-            autoCb.checked = false;
-            autoCb.dispatchEvent(new Event('input', { bubbles: true }));
-            autoCb.dispatchEvent(new Event('change', { bubbles: true }));
-        }
-        const method = document.getElementById('luker_rpg_memory_recall_method');
-        if (method) {
-            method.value = 'rag';
-            method.dispatchEvent(new Event('change', { bubbles: true }));
-        }
-        // Imported nodes get seqTo=1..N which lands inside the
-        // `recentRawTurns` (default 2) exclude window after a couple of
-        // user turns, suppressing them from the recall selection. Turn the
-        // window off so the assertion exercises the RAG ranker itself, not
-        // the post-filter.
-        const ctx = window.Luker.getContext();
-        const s = ctx.extensionSettings?.memory_graph;
-        if (s) s.recentRawTurns = 0;
-    });
-}
-
-async function importBindLatest(page, filePath) {
-    await openExtensionsDrawer(page);
-    await openInlineDrawer(page, 'memory_graph_settings').catch(() => {});
-    await page.locator('#luker_rpg_memory_import').click();
-    await page.locator('#luker_rpg_memory_import_file').setInputFiles(filePath);
-    const popup = page.locator('.popup:visible').last();
-    await popup.waitFor({ state: 'visible', timeout: 10_000 });
-    await popup.locator('.popup-button-custom', { hasText: /Bind Latest|绑定最新/ }).first().click();
-    await popup.waitFor({ state: 'detached', timeout: 15_000 }).catch(() => {});
-    await page.waitForTimeout(500);
-}
 
 test.describe('#61 — RAG recall mode reaches the seeded graph via real chat send', () => {
     test.setTimeout(180_000);
@@ -169,37 +121,26 @@ test.describe('#61 — RAG recall mode reaches the seeded graph via real chat se
     test('after switching to RAG and importing, a matching user turn surfaces the seeded node in the recall trace', async ({ page }) => {
         await awaitMainUI(page, server.baseURL);
         await selectCharacterByName(page, 'Seraphina');
-        await enableMgAndSelectRag(page);
+        await setMgSettings(page, {
+            enabled: true,
+            autoExtractionEnabled: false,
+            recallMethod: 'rag',
+        }, { closeAfter: true });
 
         // 2 RP turns to give MG a real chat tail.
         await sendMessageAndAwaitReply(page, 'I walked the cliff path. The wind is cold but the lantern holds.');
         await sendMessageAndAwaitReply(page, 'The drifters were silent tonight. I think they passed north.');
 
         // Seed MG with the 4 distinctive nodes.
-        await importBindLatest(page, importPath);
+        await importMgGraph(page, importPath, { mode: 'bind-latest', closeAfter: true });
+        await page.waitForTimeout(500);
 
-        // Force vector index sync so the imported nodes have embeddings, then
-        // send a message whose tokens uniquely match the "Summary 1" event
-        // (cliff lantern). The send drives the GENERATION_AFTER_WORLD_INFO_SCAN
-        // listener → safeInjectMemoryPrompts → runRagRecall.
-        await page.evaluate(async () => {
-            const ctx = window.Luker.getContext();
-            const settings = ctx.extensionSettings?.memory_graph;
-            const main = await import('/scripts/extensions/memory-graph/main.js');
-            const vi = await import('/scripts/extensions/memory-graph/vector-index.js');
-            const profile = vi.getVectorConfigFromSettings(settings);
-            if (!profile) return;
-            const chatKey = main.resolveChatKeyForSession(ctx);
-            const store = await main.ensureMemoryStoreLoaded(ctx);
-            if (!store) return;
-            const beforeSync = structuredClone(store);
-            await vi.syncVectorIndex(store, profile, chatKey, { purge: true, tolerateErrors: false });
-            await main.commitSessionMutation(ctx, chatKey, beforeSync, store);
-        });
-
-        // Confirm embed endpoint was hit (RAG path only works with embeddings).
-        const embedCalls = mock.requests.filter(r => r.url.includes('/embeddings'));
-        expect(embedCalls.length, 'mock should have served at least one /embeddings call').toBeGreaterThan(0);
+        // Index the imported nodes through the Graph tab "Rebuild Vectors"
+        // button; the click itself must reach the embeddings endpoint.
+        const embedsBeforeRebuild = mock.requests.filter(r => r.url.includes('/embeddings')).length;
+        await rebuildMgVectors(page);
+        const embedsAfterRebuild = mock.requests.filter(r => r.url.includes('/embeddings')).length;
+        expect(embedsAfterRebuild - embedsBeforeRebuild, 'mock should have received /embeddings requests during rebuild').toBeGreaterThan(0);
 
         // Send a tightly scoped query that should rank the cliff-lantern
         // event first. The mockLLM-style bag-of-tokens embedder gives strong

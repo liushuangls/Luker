@@ -1,17 +1,19 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+import { dispatchLog as console } from '../../logging.js';
 // Copyright (C) 2026 FunnyCups (https://github.com/funnycups)
 //
-// Pure dispatch for xAI (Grok) chat completions. Extracted from legacy
-// `sendXaiRequest` (src/endpoints/backends/chat-completions.js:1554-1654).
+// Pure dispatch for xAI (Grok) chat completions.
 // Consumes a DispatchContext (see src/luker-dispatch/context.js) and emits
 // head/chunk/end/error events; never touches Express request/response.
-//
-// Follows the 8-step template established by claude.js (see that file's
-// header for the full recipe).
 
 import { SECRET_KEYS } from '../../../endpoints/secrets.js';
-import { convertXAIMessages, getPromptNames } from '../../../prompt-converters.js';
-import { pipeResponseBodyToEmit } from '../../response-stream.js';
+import { convertXAIMessages, getPromptNames, stripNonChatReplayFields } from '../../../prompt-converters.js';
+import { resolveEffectiveApiKey } from '../../../request-inspector.js';
+import { applyAdditionalParameters } from './custom-params.js';
+import { normalizeReasoningToken } from './reasoning-params.js';
+import { handleProviderDispatchError, relayUpstreamResponse } from './upstream-relay.js';
+import { normalizeProviderBaseUrl } from '../../../util/base-url.js';
+import { resolveXaiModelCapabilities } from '../../../../public/scripts/lib/provider-capabilities.js';
 
 const API_XAI = 'https://api.x.ai/v1';
 
@@ -41,7 +43,8 @@ export async function dispatchXai(ctx) {
 
     let apiUrl;
     try {
-        apiUrl = new URL(body.reverse_proxy || body.base_url || API_XAI).toString();
+        apiUrl = normalizeProviderBaseUrl('xai', body.reverse_proxy || body.base_url || API_XAI);
+        new URL(apiUrl);
     } catch (parseErr) {
         const err = new Error(`xAI upstream URL invalid: ${parseErr?.message || parseErr}`);
         ctx.inspection.fail(err, 400);
@@ -53,27 +56,30 @@ export async function dispatchXai(ctx) {
         const bodyParams = {};
 
         if (body.logprobs > 0) {
-            bodyParams['top_logprobs'] = body.logprobs;
-            bodyParams['logprobs'] = true;
+            bodyParams.top_logprobs = body.logprobs;
+            bodyParams.logprobs = true;
         }
 
         if (Array.isArray(body.tools) && body.tools.length > 0) {
-            bodyParams['tools'] = body.tools;
-            bodyParams['tool_choice'] = body.tool_choice;
+            bodyParams.tools = body.tools;
+            bodyParams.tool_choice = body.tool_choice;
         }
 
         if (Array.isArray(body.stop) && body.stop.length > 0) {
-            bodyParams['stop'] = body.stop;
+            bodyParams.stop = body.stop;
         }
 
-        if (body.reasoning_effort) {
-            // xAI only accepts 'high' or 'low'; anything else collapses to 'low'
-            // (mirror legacy sendXaiRequest behavior).
-            bodyParams['reasoning_effort'] = body.reasoning_effort === 'high' ? 'high' : 'low';
+        const xaiCaps = resolveXaiModelCapabilities(body.model);
+        const xaiToken = normalizeReasoningToken(body.reasoning_effort);
+        if (xaiCaps.supportsReasoningEffort !== false && xaiToken !== 'auto' && xaiToken !== 'off') {
+            // xAI accepts low/medium/high/xhigh; grok-4.5 treats xhigh as high.
+            // Minimal has no equivalent and max is represented by the highest level.
+            const xaiEffort = { minimal: 'low', max: 'xhigh' }[xaiToken] ?? xaiToken;
+            bodyParams.reasoning_effort = xaiEffort;
         }
 
         if (body.json_schema) {
-            bodyParams['response_format'] = {
+            bodyParams.response_format = {
                 type: 'json_schema',
                 json_schema: {
                     name: body.json_schema.name,
@@ -83,7 +89,7 @@ export async function dispatchXai(ctx) {
             };
         }
 
-        const processedMessages = convertXAIMessages(body.messages, getPromptNames({ body }));
+        const processedMessages = stripNonChatReplayFields(convertXAIMessages(body.messages, getPromptNames({ body })));
 
         const requestBody = {
             'messages': processedMessages,
@@ -101,7 +107,12 @@ export async function dispatchXai(ctx) {
         };
 
         const fetchUrl = apiUrl.endsWith('/') ? apiUrl + 'chat/completions' : apiUrl + '/chat/completions';
-        ctx.inspection.attach(fetchUrl, apiKey, requestBody);
+        const headers = {
+            'Content-Type': 'application/json',
+            'Authorization': 'Bearer ' + apiKey,
+        };
+        applyAdditionalParameters(requestBody, headers, body);
+        ctx.inspection.attach(fetchUrl, resolveEffectiveApiKey(headers, apiKey, ['authorization']), requestBody);
 
         console.debug('xAI request:', requestBody);
 
@@ -109,53 +120,14 @@ export async function dispatchXai(ctx) {
             method: 'POST',
             signal: ctx.signal,
             body: JSON.stringify(requestBody),
-            headers: {
-                'Content-Type': 'application/json',
-                'Authorization': 'Bearer ' + apiKey,
-            },
+            headers,
         });
 
-        // Architectural contract: every dispatch emits a single head frame
-        // immediately after the upstream fetch resolves, regardless of
-        // status. The WebSocket delivery layer (ws-delivery) uses head to
-        // release the client-side `await headPromise`; without it the
-        // client hangs on subscribe races with setImmediate dispatch.
-        ctx.emit.head({ status: resp.status, headers: resp.headers });
-
-        if (!resp.ok) {
-            let errText = '';
-            try { errText = await resp.text(); } catch { /* body already consumed */ }
-            console.warn(`xAI API returned error: ${resp.status} ${resp.statusText} ${errText}`);
-            const msg = `xAI upstream ${resp.status}: ${errText}`;
-            ctx.inspection.fail(new Error(msg), resp?.status ?? 502);
-            // Surface upstream status + body to the client via chunk + end
-            // (head already emitted above). Client sees
-            // Response.status=<upstream> and Response.body readable so
-            // callers can do `await response.text()` or
-            // `await response.json()` for structured error inspection
-            // (matches legacy handler shape which returned
-            // `.status(4xx).send({error:{...}})`).
-            if (errText) {
-                ctx.emit.chunk(new TextEncoder().encode(errText));
-            }
-            ctx.emit.end();
-            return;
-        }
-
-        if (body.stream) {
-            await pipeResponseBodyToEmit(resp, ctx);
-        } else {
-            const buf = await resp.arrayBuffer();
-            try {
-                const json = JSON.parse(new TextDecoder().decode(buf));
-                console.debug('xAI response:', json);
-            } catch { /* non-JSON body — skip debug log */ }
-            ctx.emit.chunk(new Uint8Array(buf));
-            ctx.emit.end();
-        }
+        await relayUpstreamResponse(ctx, resp, {
+            label: 'xAI',
+            stream: Boolean(requestBody.stream),
+        });
     } catch (err) {
-        try { ctx.inspection.fail(err); } catch { /* inspection best-effort */ }
-        console.error('Error communicating with xAI API: ', err);
-        ctx.emit.error(err);
+        handleProviderDispatchError(ctx, err, 'xAI');
     }
 }

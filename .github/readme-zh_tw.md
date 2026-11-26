@@ -15,6 +15,9 @@
 [![License](https://img.shields.io/github/license/funnycups/Luker.svg?style=flat)](../LICENSE)
 [![Docs](https://img.shields.io/badge/docs-luker.cups.moe-orange?style=flat)](https://luker.cups.moe/zh-TW/)
 [![Android APK](https://img.shields.io/badge/download-Android%20APK-3ddc84?style=flat&logo=android&logoColor=white)](https://github.com/funnycups/Luker/releases)
+[![HarmonyOS HAP](https://img.shields.io/badge/build-HarmonyOS%20HAP-000000?style=flat)](https://luker.cups.moe/guide/harmonyos)
+[![iOS IPA](https://img.shields.io/badge/download-iOS%20IPA-000000?style=flat&logo=apple&logoColor=white)](https://github.com/funnycups/Luker/releases)
+[![Desktop app](https://img.shields.io/badge/download-Windows%2C%20macOS%20%26%20Linux-0078d4?style=flat)](https://luker.cups.moe/zh-TW/guide/desktop)
 
 </div>
 
@@ -29,11 +32,17 @@ Luker 是一款下一代角色扮演聊天平台。
 
 ## Luker 是什麼
 
-Luker 是一個為大型語言模型角色扮演場景專門打造的平台。開箱即用，不需要裝第三方擴充，內建了：基於知識圖譜的長期記憶、自帶可重用技能庫的多 Agent 場景編排、AI 輔助的角色卡編輯工作台、聊天補全預設助手、區域網路同步，以及可在手機上執行完整後端的原生 Android 應用。
+Luker 是一個為大型語言模型角色扮演場景專門打造的平台。開箱即用，不需要裝第三方擴充，內建了：統一工作台（`Alt+W`）、基於知識圖譜的長期記憶、自帶可重用技能庫與即時執行面板的多 Agent 場景編排、AI 輔助的角色卡編輯工作台、聊天補全預設助手、區域網路同步，以及可在手機上執行完整後端的原生 Android 應用。
 
 Luker 基於 [SillyTavern](https://github.com/SillyTavern/SillyTavern) 深度重構而來，與其保持**雙向 100% 資料相容**。角色卡、世界書、預設、聊天記錄均可以在兩者之間無損搬遷，零遷移成本。
 
 ## 核心亮點
+
+### 工作台 —— 在同一個視窗裡排查與迭代調優
+
+按 `Alt+W`、從魔杖選單開啟或點擊右下角常駐入口進入**工作台**：檢視最近一次提示詞的 token 分解與零 AI 本機小建議，向唯讀診斷助手「問問」排查報錯或回覆跑偏的原因，並在同一對話流中透過差異清單和復原記錄修改預設、角色卡、世界書、記憶結構與編排方案。
+
+→ [工作台文件](https://luker.cups.moe/zh-TW/features/workbench)
 
 ### 記憶圖 —— 讓角色真的記得住
 
@@ -55,13 +64,13 @@ Luker 基於 [SillyTavern](https://github.com/SillyTavern/SillyTavern) 深度重
 
 agent 按需讀取的可重用知識包：寫作規則、口吻約定、反八股清單。格式相容 Anthropic Claude Skills。編排器預設的 Director profile 自帶內建技能，技能也可以隨角色卡或預設一起分發。
 
-<img alt="技能管理器：已安裝與內建技能" src="https://raw.githubusercontent.com/funnycups/Luker/release/docs/public/_screenshots/skills/manager-installed-tab.png" width="720">
+<img alt="技能管理器：已安裝與內建技能" src="https://raw.githubusercontent.com/funnycups/Luker/release/docs/public/images/skills/manager-installed-tab.png" width="720">
 
 → [技能文件](https://luker.cups.moe/zh-TW/features/skills/)
 
 ### CardApp Studio 與角色卡編輯助手 —— 透過和 AI 對話來編輯角色卡
 
-一整套針對角色卡的編輯環境：CodeMirror 6 程式碼編輯器、AI 聊天面板、改動以 diff 形式讓你逐條批准。普通角色卡使用輕量彈窗版編輯助手；帶 **CardApp**（內嵌在角色卡裡的迷你應用）的卡片則進入功能完整的 Studio，內含檔案樹、即時預覽、歷史記錄。
+在**工作台**中直接透過對話修改角色卡和世界書，或開啟專為帶 **CardApp**（內嵌在角色卡裡的迷你應用）的卡片設計的 **CardApp Studio**：整合了 CodeMirror 6 程式碼編輯器、AI 聊天面板、檔案樹、即時預覽、歷史記錄，改動均以 diff 形式逐條批准。
 
 ![CardApp Studio 演示](https://raw.githubusercontent.com/funnycups/Luker/release/docs/public/images/branding/cardapp-studio-demo.gif)
 
@@ -69,7 +78,7 @@ agent 按需讀取的可重用知識包：寫作規則、口吻約定、反八�
 
 ### 聊天補全預設助手 —— 透過描述構建預設
 
-告訴助手你想讓某個聊天補全預設做什麼，它會與你迭代改進，改動以 diff 形式供你審閱，直至符合預期——讀取參數、編輯提示詞條目、並與參考預設對比。同一套工作流也覆蓋多 Agent 編排的預設。
+在**工作台 → AI 迭代 → 預設設定檔**（或點擊預設工具列的魔杖按鈕）告訴助手你想讓某個聊天補全預設做什麼，它會與你迭代改進，改動以 diff 形式供你審閱，直至符合預期——讀取參數、編輯提示詞條目、與參考預設對比，並抽取可重用的技能。
 
 <img alt="聊天補全預設助手" src="https://raw.githubusercontent.com/funnycups/Luker/release/docs/public/images/preset-assistant/cpa-overview.png" width="720">
 
@@ -82,6 +91,28 @@ Luker 的後端**內嵌於** Android 應用執行。安裝 APK 並打開，即�
 ![Android APK 演示](https://raw.githubusercontent.com/funnycups/Luker/release/docs/public/images/branding/android-apk-demo.gif)
 
 → [Android 應用指南](https://luker.cups.moe/zh-TW/guide/android)
+
+### 原生 HarmonyOS 應用 —— 把整個平台裝進裝置
+
+Luker 的後端同樣**內嵌於** HarmonyOS 應用執行。用 DevEco Studio 從原始碼建置 HAP，再用自己的華為開發者帳號簽名並安裝，即可在一部裝置上獲得完整的伺服器端與介面——無需終端工具、無需手動安裝 Node。
+
+![HarmonyOS 演示](https://raw.githubusercontent.com/funnycups/Luker/release/docs/public/images/branding/harmonyos-demo.gif)
+
+→ [HarmonyOS 應用指南](https://luker.cups.moe/zh-TW/guide/harmonyos)
+
+### 原生 iOS 應用程式 —— 把整個平台裝進 iPhone 與 iPad
+
+Luker 的後端同樣**內嵌於** iOS 應用程式執行。安裝未簽名 IPA，用 AltStore 或 SideStore 以自己的 Apple ID 簽名，即可在一部裝置上獲得完整的伺服器端與介面——無需終端、無需手動安裝 Node、無需連接埠轉送。
+
+![iOS 演示](https://raw.githubusercontent.com/funnycups/Luker/release/docs/public/images/branding/ios-demo.gif)
+
+→ [iOS 應用程式指南](https://luker.cups.moe/zh-TW/guide/ios)
+
+### 原生桌面應用 —— Windows、macOS、Linux
+
+Luker 的後端同樣**內嵌於**打包好的桌面應用執行。從 Releases 下載對應平台的安裝包或壓縮包，開啟，在 macOS 與 Windows 上放行首次啟動的安全提示，即可在原生視窗中執行完整的伺服器端與介面——無需終端、無需手動安裝 Node、無需連接埠轉送。
+
+→ [桌面版應用指南](https://luker.cups.moe/zh-TW/guide/desktop)
 
 ### 搜尋外掛 —— 角色也能聯網搜尋
 
@@ -99,7 +130,7 @@ Luker 的後端**內嵌於** Android 應用執行。安裝 APK 並打開，即�
 
 任意位置拆分長聊天，或將聊天合併；分支歷史保持一致。適用於劇情失控、希望保留精彩片段並拆分另開分支的場景。
 
-<img alt="聊天合併與拆分" src="https://raw.githubusercontent.com/funnycups/Luker/release/docs/public/screenshots/chat-merge-split/07-split-dialog-three-segments.png" width="720">
+<img alt="聊天合併與拆分" src="https://raw.githubusercontent.com/funnycups/Luker/release/docs/public/images/chat-merge-split/07-split-dialog-three-segments.png" width="720">
 
 → [聊天管理](https://luker.cups.moe/zh-TW/basics/chat-management)
 
@@ -107,7 +138,7 @@ Luker 的後端**內嵌於** Android 應用執行。安裝 APK 並打開，即�
 
 開啟 TTS 之後，回覆裡的引號台詞均可以用說話者自己的聲音唸出來。後台會有一個 AI 環節判斷台詞歸屬——它發現的 NPC 會自動出現在語音映射裡；你事先手動加進去的名字，從首次播放起就能被辨識。
 
-<img alt="訊息中台詞旁的播放按鈕" src="https://raw.githubusercontent.com/funnycups/Luker/release/docs/public/screenshots/tts-npc-attribution/03-inline-buttons-zoom.png" width="678">
+<img alt="訊息中台詞旁的播放按鈕" src="https://raw.githubusercontent.com/funnycups/Luker/release/docs/public/images/tts-npc-attribution/03-inline-buttons-zoom.png" width="678">
 
 → [TTS NPC 對白歸屬](https://luker.cups.moe/zh-TW/features/tts-npc-attribution)
 
@@ -123,7 +154,7 @@ SillyTavern 中 API 連線與聊天補全預設是聯動的，切換模型會連
 
 ---
 
-此外還有一長串小便利功能：預設與提示詞的分組、聊天人設鎖定、復原 Toast、能看到世界書條目因何啟動的追蹤、從各提供商即時拉取的模型列表。詳見[文件](https://luker.cups.moe/zh-TW/)。
+此外還有一長串小便利功能：預設與提示詞的分組、角色卡攜帶的人設、復原 Toast、能看到世界書條目因何啟動的追蹤、從各提供商即時拉取的模型列表。詳見[文件](https://luker.cups.moe/zh-TW/)。
 
 ## 介面截圖
 
@@ -141,7 +172,9 @@ SillyTavern 中 API 連線與聊天補全預設是聯動的，切換模型會連
 ## 開始使用
 
 - **桌面（Node.js）** —— `git clone https://github.com/funnycups/Luker.git && cd Luker && npm install && node server.js`。需要 Node.js 24 或更新版本。→ [快速開始](https://luker.cups.moe/zh-TW/guide/getting-started)
+- **桌面版應用** —— 從 [Releases](https://github.com/funnycups/Luker/releases) 頁面下載對應平台的安裝包或壓縮包，安裝即用。→ [桌面版應用指南](https://luker.cups.moe/zh-TW/guide/desktop)
 - **Android APK** —— 從 [Releases](https://github.com/funnycups/Luker/releases) 頁面下載最新簽名 APK，安裝即用。→ [Android 應用指南](https://luker.cups.moe/zh-TW/guide/android)
+- **HarmonyOS HAP** —— 從原始碼建置未簽名 HAP，用華為開發者帳號簽名後安裝。→ [HarmonyOS 應用指南](https://luker.cups.moe/zh-TW/guide/harmonyos)
 - **Docker** —— 用倉庫根目錄的 compose 檔案執行 `docker compose up`。→ [快速開始](https://luker.cups.moe/zh-TW/guide/getting-started)
 
 ## 從 SillyTavern 遷移過來？

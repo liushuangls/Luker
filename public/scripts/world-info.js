@@ -1,7 +1,8 @@
 import { Fuse } from '../lib.js';
 
-import { saveSettings, substituteParams, getRequestHeaders, chat_metadata, this_chid, characters, saveCharacterDebounced, menu_type, eventSource, event_types, getExtensionPromptByName, saveMetadata, getCurrentChatId, extension_prompt_roles, create_save, createOrEditCharacter, name1, buildObjectPatchOperationsAsync, requestAsyncDiffForNextSettingsSave, getOneCharacter, select_selected_character } from '../script.js';
-import { areLookupNamesEqual, download, debounce, findCanonicalIndexInList, findCanonicalNameInList, initScrollHeight, resetScrollHeight, parseJsonFile, extractDataFromPng, getFileBuffer, getCharaFilename, getSortableDelay, escapeRegex, PAGINATION_TEMPLATE, navigation_option, waitUntilCondition, isTrueBoolean, setValueByPath, flashHighlight, select2ModifyOptions, getSelect2OptionId, dynamicSelect2DataViaAjax, highlightRegex, select2ChoiceClickSubscribe, isFalseBoolean, getSanitizedFilename, checkOverwriteExistingData, getStringHash, parseStringArray, cancelDebounce, findChar, onlyUnique, equalsIgnoreCaseAndAccents, uuidv4, normalizeArray, getUniqueName, logSlashCommandWarn, addLongPressEvent, escapeHtml, setInfoBlock, clearInfoBlock } from './utils.js';
+import { saveSettingsDebounced as scheduleSettingsSaveDebounced, substituteParams, getRequestHeaders, chat_metadata, this_chid, characters, saveCharacterDebounced, menu_type, eventSource, event_types, getExtensionPromptByName, saveMetadata, getCurrentChatId, extension_prompt_roles, create_save, name1, buildObjectPatchOperationsAsync, requestAsyncDiffForNextSettingsSave, getOneCharacter, select_selected_character } from '../script.js';
+import { readWorldInfoDocument } from './named-resource-read.js';
+import { areLookupNamesEqual, download, debounce, findCanonicalIndexInList, findCanonicalNameInList, initScrollHeight, resetScrollHeight, parseJsonFile, extractDataFromPng, getFileBuffer, getCharaFilename, escapeRegex, PAGINATION_TEMPLATE, navigation_option, waitUntilCondition, isTrueBoolean, setValueByPath, flashHighlight, select2ModifyOptions, getSelect2OptionId, dynamicSelect2DataViaAjax, highlightRegex, select2ChoiceClickSubscribe, isFalseBoolean, getSanitizedFilename, checkOverwriteExistingData, getStringHash, parseStringArray, cancelDebounce, findChar, onlyUnique, equalsIgnoreCaseAndAccents, uuidv4, normalizeArray, getUniqueName, logSlashCommandWarn, addLongPressEvent, escapeHtml, setInfoBlock, clearInfoBlock } from './utils.js';
 import { extension_settings, getContext, writeExtensionField } from './extensions.js';
 import { NOTE_MODULE_NAME, metadata_keys, shouldWIAddPrompt } from './authors-note.js';
 import { isMobile } from './RossAscends-mods.js';
@@ -31,6 +32,8 @@ import {
 import { accountStorage } from './util/AccountStorage.js';
 import { getOrCreatePersonaDescriptor, setPersonaDescription, user_avatar } from './personas.js';
 import { initActionableSingleSelect, refreshOpenDropdown } from './select2-actionable-single.js';
+import { buildBulkDeleteConfirmBody } from './select2-multiselect.js';
+import { downloadTextFilesAsZip } from './zip-export.js';
 import { showUndoToast } from './undo-toast.js';
 
 function buildWorldInfoDragHelper(item) {
@@ -61,23 +64,6 @@ function buildWorldInfoDragHelper(item) {
     helper.style.boxShadow = '0 12px 28px rgba(0, 0, 0, 0.18)';
     helper.style.pointerEvents = 'none';
     return $(helper);
-}
-
-function styleWorldInfoDragPlaceholder(ui) {
-    const placeholder = ui?.placeholder;
-    const item = ui?.item;
-    if (!placeholder?.length || !item?.length) {
-        return;
-    }
-
-    placeholder.css({
-        height: `${Math.round(item.outerHeight() || 0)}px`,
-        visibility: 'visible',
-        border: '1px dashed var(--SmartThemeBorderColor)',
-        'border-radius': '10px',
-        background: 'color-mix(in srgb, var(--SmartThemeQuoteColor) 10%, transparent)',
-        opacity: '0.8',
-    });
 }
 
 const WORLD_INFO_INDICATOR_DRAG_Z_INDEX = 2147483647;
@@ -231,24 +217,60 @@ export let world_info_max_recursion_steps = 0;
 function normalizeWorldInfoSaveOptions(options = null) {
     return {
         refreshEditor: options?.refreshEditor === true,
+        onSaved: options?.onSaved,
     };
 }
 
-function mergeWorldInfoSaveOptions(baseOptions = null, overrideOptions = null) {
-    return {
-        refreshEditor: Boolean(overrideOptions?.refreshEditor) || Boolean(baseOptions?.refreshEditor),
-    };
+const pendingWorldInfoSaves = new Map();
+const worldInfoCacheWriteTokens = new Map();
+const worldInfoCacheRollbackBaselines = new Map();
+const worldInfoDeleteEpochs = new Map();
+let worldInfoSaveChain = Promise.resolve();
+
+function restoreWorldInfoCacheIfOwned(normalizedName, cacheWriteToken) {
+    if (worldInfoCacheWriteTokens.get(normalizedName) !== cacheWriteToken) {
+        return;
+    }
+    worldInfoCacheWriteTokens.delete(normalizedName);
+    const baseline = worldInfoCacheRollbackBaselines.get(normalizedName);
+    worldInfoCacheRollbackBaselines.delete(normalizedName);
+    if (!baseline) {
+        return;
+    }
+    if (baseline.hadCached) {
+        worldInfoCache.set(normalizedName, baseline.previousCached);
+    } else {
+        worldInfoCache.delete(normalizedName);
+    }
+    if (baseline.hadSnapshot) {
+        worldInfoSnapshotCache.set(normalizedName, baseline.previousSnapshot);
+    } else {
+        worldInfoSnapshotCache.delete(normalizedName);
+    }
 }
 
-const saveWorldDebounced = debounce(async (name, data, options = null) => await _save(name, data, options), debounce_timeout.relaxed);
-const saveSettingsDebounced = debounce(() => {
-    Object.assign(world_info, { globalSelect: selected_world_info });
-    saveSettings();
+const saveWorldDebounced = debounce(async () => {
+    const names = [...pendingWorldInfoSaves.keys()];
+    await Promise.allSettled(names.map(async (name) => {
+        const entry = pendingWorldInfoSaves.get(name);
+        if (!entry) {
+            return;
+        }
+        pendingWorldInfoSaves.delete(name);
+        try {
+            await _save(name, entry.data, entry.options, entry.cacheWriteToken);
+        } catch (error) {
+            restoreWorldInfoCacheIfOwned(name, entry.cacheWriteToken);
+            console.error(`[WI] Failed to save "${name}"`, error);
+        }
+    }));
 }, debounce_timeout.relaxed);
+const saveSettingsDebounced = () => {
+    Object.assign(world_info, { globalSelect: selected_world_info });
+    scheduleSettingsSaveDebounced();
+};
 const sortFn = (a, b) => b.order - a.order;
 let updateEditor = (navigation, flashOnNav = true) => { console.debug('Triggered WI navigation', navigation, flashOnNav); };
-let worldInfoSaveInFlight = null;
-let worldInfoSaveQueuedRequest = null;
 
 // Do not optimize. updateEditor is a function that is updated by the displayWorldEntries with new data.
 export const worldInfoFilter = new FilterHelper(() => updateEditor());
@@ -624,6 +646,54 @@ function getEntryActivationTrace(scopeKey, worldName, uid) {
         return null;
     }
     return bucket.get(`${String(worldName || '')}.${String(uid || '')}`) || null;
+}
+
+function safeCloneTraceValue(value) {
+    if (value === null || value === undefined) return value;
+    try {
+        return structuredClone(value);
+    } catch {
+        try {
+            return JSON.parse(JSON.stringify(value));
+        } catch {
+            return null;
+        }
+    }
+}
+
+/**
+ * 返回当前（或指定）聊天作用域下的世界书激活链路追踪只读快照，供工作台等诊断模块使用。
+ *
+ * @param {string} [scopeKey]
+ * @param {{ maxScans?: number }} [options]
+ * @returns {{ scopeKey: string, entries: Array<object> }}
+ */
+export function getActivationTraceSnapshot(scopeKey = getActivationTraceScopeKey(), options = {}) {
+    const key = String(scopeKey || 'chat:none');
+    const bucket = wiActivationTraceByScope.get(key);
+    if (!bucket || bucket.size === 0) {
+        return { scopeKey: key, entries: [] };
+    }
+    const scanLimit = Math.max(1, Math.floor(Number(options?.maxScans) || 1));
+    const entries = [];
+    for (const item of bucket.values()) {
+        if (!item || typeof item !== 'object') continue;
+        entries.push({
+            world: String(item.world || ''),
+            uid: Number(item.uid),
+            lastActivatedAt: item.lastActivatedAt || null,
+            lastActivation: item.lastActivation ? safeCloneTraceValue(item.lastActivation) : null,
+            recentScans: Array.isArray(item.recentScans)
+                ? (safeCloneTraceValue(item.recentScans.slice(0, scanLimit)) ?? [])
+                : [],
+            lastDryRunScanAt: item.lastDryRunScanAt || null,
+            lastDryRunActivation: item.lastDryRunActivation ? safeCloneTraceValue(item.lastDryRunActivation) : null,
+            recentDryRunScans: Array.isArray(item.recentDryRunScans)
+                ? (safeCloneTraceValue(item.recentDryRunScans.slice(0, scanLimit)) ?? [])
+                : [],
+        });
+    }
+    return { scopeKey: key, entries };
 }
 
 function getScanStateName(stateValue) {
@@ -1632,6 +1702,7 @@ class WorldInfoTimedEffects {
 }
 
 export function getWorldInfoSettings() {
+    Object.assign(world_info, { globalSelect: selected_world_info });
     return {
         world_info,
         world_info_depth,
@@ -1718,7 +1789,7 @@ export const wi_anchor_position = {
  *
  * @type {StructuredCloneMap<string,object>}
  * */
-export const worldInfoCache = new StructuredCloneMap({ cloneOnGet: true, cloneOnSet: false });
+export const worldInfoCache = new StructuredCloneMap({ cloneOnGet: true, cloneOnSet: true });
 const worldInfoSnapshotCache = new Map();
 const worldInfoRequestCache = new Map();
 const worldInfoRequestGeneration = new Map();
@@ -1731,30 +1802,8 @@ function isPlainObject(value) {
     return prototype === Object.prototype || prototype === null;
 }
 
-function cloneJsonValue(value) {
-    if (typeof structuredClone === 'function') {
-        try {
-            return structuredClone(value);
-        } catch {
-            // Fallback below.
-        }
-    }
-    const seen = new WeakSet();
-    const serialized = JSON.stringify(value, (_, nextValue) => {
-        if (typeof nextValue === 'function' || typeof nextValue === 'symbol') {
-            return undefined;
-        }
-        if (typeof nextValue === 'bigint') {
-            return String(nextValue);
-        }
-        if (nextValue && typeof nextValue === 'object') {
-            if (seen.has(nextValue)) {
-                return undefined;
-            }
-            seen.add(nextValue);
-        }
-        return nextValue;
-    });
+function cloneAsJsonWire(value) {
+    const serialized = JSON.stringify(value);
     return serialized === undefined ? undefined : JSON.parse(serialized);
 }
 
@@ -1767,7 +1816,7 @@ function rememberWorldInfoSnapshot(name, data) {
         worldInfoSnapshotCache.delete(key);
         return;
     }
-    const snapshot = cloneJsonValue(data);
+    const snapshot = cloneAsJsonWire(data);
     if (isPlainObject(snapshot)) {
         worldInfoSnapshotCache.set(key, snapshot);
     } else {
@@ -1781,7 +1830,7 @@ function getWorldInfoSnapshot(name) {
         return null;
     }
     const snapshot = worldInfoSnapshotCache.get(key);
-    return isPlainObject(snapshot) ? cloneJsonValue(snapshot) : null;
+    return isPlainObject(snapshot) ? cloneAsJsonWire(snapshot) : null;
 }
 
 function getWorldInfoRequestGeneration(name) {
@@ -1807,10 +1856,11 @@ function invalidateWorldInfoRequestCache(names = []) {
  * @param {WIGlobalScanData} globalScanData Chat independent context to be scanned
  * @returns {Promise<WIPromptResult>} The world info string and depth.
  */
-export async function getWorldInfoPrompt(chat, maxContext, isDryRun, globalScanData) {
+export async function getWorldInfoPrompt(chat, maxContext, isDryRun, globalScanData, options = {}) {
     let worldInfoBeforeEntries = [], worldInfoAfterEntries = [];
 
-    const activatedWorldInfo = await checkWorldInfo(chat, maxContext, isDryRun, globalScanData);
+    const isolated = Boolean(options?.isolated);
+    const activatedWorldInfo = await checkWorldInfo(chat, maxContext, isDryRun, globalScanData, options);
     worldInfoBeforeEntries = Array.isArray(activatedWorldInfo.worldInfoBeforeEntries) ? activatedWorldInfo.worldInfoBeforeEntries : [];
     worldInfoAfterEntries = Array.isArray(activatedWorldInfo.worldInfoAfterEntries) ? activatedWorldInfo.worldInfoAfterEntries : [];
     const worldInfoString = [...worldInfoBeforeEntries, ...worldInfoAfterEntries].join('\n');
@@ -1819,7 +1869,7 @@ export async function getWorldInfoPrompt(chat, maxContext, isDryRun, globalScanD
         ? Array.from(activatedWorldInfo.allActivatedEntries.values())
         : [];
 
-    if (!isDryRun && activatedEntriesList.length > 0) {
+    if (!isDryRun && !isolated && activatedEntriesList.length > 0) {
         await eventSource.emit(event_types.WORLD_INFO_ACTIVATED, activatedEntriesList);
     }
 
@@ -1890,7 +1940,7 @@ export function setWorldInfoSettings(settings, data) {
         selected_world_info = existingWorldInfo;
     }
 
-    world_info = settings.world_info ?? {};
+    world_info = structuredClone(settings.world_info ?? {});
 
     $('#world_info_depth_counter').val(world_info_depth);
     $('#world_info_depth').val(world_info_depth);
@@ -1940,8 +1990,9 @@ export function setWorldInfoSettings(settings, data) {
     }
 
     world_names.forEach((item, i) => {
-        $('#world_info').append(`<option value='${i}'${selected_world_info.includes(item) ? ' selected' : ''}>${item}</option>`);
-        $('#world_editor_select').append(`<option value='${i}'>${item}</option>`);
+        const selected = selected_world_info.includes(item);
+        $('#world_info').append(new Option(item, String(i), selected, selected));
+        $('#world_editor_select').append(new Option(item, String(i)));
     });
     _suppressLegacySelectSync = false;
 
@@ -2129,14 +2180,15 @@ function registerWorldInfoSlashCommands() {
 
         if (isTrueBoolean(String(create)) && books.length === 0) {
             const newName = await createWorldWithName(name, `Character Book ${character.name}`.replace(/[^a-z0-9 -]/gi, '_').replace(/_{2,}/g, '_').substring(0, 64));
+            if (!newName) return '';
             // Also assign the book now - additional if requested, otherwise as primary
             if (type === 'additional') {
                 await charUpdateAddAuxWorld(character.avatar, newName);
             } else {
-                await charUpdatePrimaryWorld(newName);
+                if (!await charUpdatePrimaryWorld(newName, character)) {
+                    throw new Error(t`The character world book binding could not be confirmed.`);
+                }
             }
-            // Refresh UI, if needed
-            setWorldInfoButtonClass(this_chid);
             books.push(newName);
         }
 
@@ -3036,7 +3088,9 @@ export async function loadWorldInfoBatch(names) {
     for (const name of uniqueNames) {
         if (worldInfoCache.has(name)) {
             const cached = worldInfoCache.get(name);
-            if (!worldInfoSnapshotCache.has(name)) {
+            // Never seed the persisted-baseline snapshot cache from an
+            // unpersisted optimistic write still awaiting save acknowledgement.
+            if (!worldInfoSnapshotCache.has(name) && !worldInfoCacheRollbackBaselines.has(name)) {
                 rememberWorldInfoSnapshot(name, cached);
             }
             results.set(name, cached);
@@ -3058,26 +3112,29 @@ export async function loadWorldInfoBatch(names) {
             pendingNames.map((name) => [name, getWorldInfoRequestGeneration(name)]),
         );
         const batchPromise = (async () => {
-            const response = await fetch('/api/worldinfo/get-batch', {
-                method: 'POST',
-                headers: getRequestHeaders(),
-                body: JSON.stringify({ names: pendingNames }),
-                cache: 'no-cache',
-            });
-
-            if (!response.ok) {
-                return new Map(pendingNames.map((name) => [name, null]));
-            }
-
-            const payload = await response.json();
             const batchResults = new Map();
-            for (const name of pendingNames) {
-                const data = isPlainObject(payload?.data?.[name]) ? payload.data[name] : null;
+            await Promise.all(pendingNames.map(async (name) => {
+                let data = null;
+                try {
+                    data = await readWorldInfoDocument(name);
+                } catch (error) {
+                    if (error?.code === 'http_error' && error.status === 404) {
+                        data = { entries: {} };
+                    } else {
+                        console.warn(`Failed to load World Info ${name}`, error);
+                        toastr.error(t`Failed to load World Info ${name}.`, t`Error`, { preventDuplicates: true });
+                    }
+                }
                 if (data && requestGenerationByName.get(name) === getWorldInfoRequestGeneration(name)) {
                     cacheWorldInfoData(name, data);
+                    // The cache keeps this reading. Hand callers their own copy:
+                    // the World Editor fills in template fields and displayIndex
+                    // while rendering, and those runtime-only values must not be
+                    // mistaken for unsaved edits by later readers.
+                    data = cloneAsJsonWire(data);
                 }
                 batchResults.set(name, data);
-            }
+            }));
             return batchResults;
         })();
 
@@ -3181,6 +3238,8 @@ function cacheWorldInfoData(name, data, { invalidateSearch = false } = {}) {
     if (!key) {
         return;
     }
+    worldInfoCacheWriteTokens.set(key, {});
+    worldInfoCacheRollbackBaselines.delete(key);
     worldInfoCache.set(key, data);
     rememberWorldInfoSnapshot(key, data);
     if (invalidateSearch) {
@@ -3522,9 +3581,9 @@ async function persistWorldInfoEntryOrder(worldEntriesList, name, data) {
 }
 
 function stopWorldInfoDragEvent(event) {
-    try { event.preventDefault?.(); } catch { }
-    try { event.stopImmediatePropagation?.(); } catch { }
-    try { event.stopPropagation?.(); } catch { }
+    try { event.preventDefault?.(); } catch { /* ignore */ }
+    try { event.stopImmediatePropagation?.(); } catch { /* ignore */ }
+    try { event.stopPropagation?.(); } catch { /* ignore */ }
 }
 
 function isScrollableYAxis(element) {
@@ -3825,11 +3884,11 @@ async function endWorldInfoIndicatorDrag({ commit }) {
     drag.active = false;
 
     if (drag.rafId !== null) {
-        try { cancelAnimationFrame(drag.rafId); } catch { }
+        try { cancelAnimationFrame(drag.rafId); } catch { /* ignore */ }
     }
 
-    try { drag.ghostEl.remove(); } catch { }
-    try { drag.indicatorEl.remove(); } catch { }
+    try { drag.ghostEl.remove(); } catch { /* ignore */ }
+    try { drag.indicatorEl.remove(); } catch { /* ignore */ }
 
     drag.draggedEl.style.opacity = drag.originalOpacity;
 
@@ -3887,7 +3946,7 @@ function startWorldInfoIndicatorDrag(startEvent, listEl, draggedEl, name, data) 
         }
 
         if (String(event?.type || '').startsWith('touch')) {
-            try { event.preventDefault?.(); } catch { }
+            try { event.preventDefault?.(); } catch { /* ignore */ }
         }
 
         const nextPointer = getWorldInfoPointerXY(event);
@@ -4781,7 +4840,11 @@ function openBulkSetFieldMenu(name, data, anchorEl) {
 
     const menu = document.createElement('div');
     menu.id = 'world_bulk_set_field_menu';
-    menu.classList.add('list-group', 'world_bulk_field_menu');
+    // Deliberately not reusing the shared .list-group styling: it layers a
+    // translucent backdrop-filter tint and dims every row to opacity 0.5, which
+    // reads as a flat, washed-out grey panel on browsers that drop the
+    // backdrop-filter layer. The menu carries its own styling instead.
+    menu.classList.add('world_bulk_field_menu');
     menu.tabIndex = 0;
 
     /** @type {Array<{ label: string, onClick: () => void }>} */
@@ -4835,26 +4898,36 @@ function openBulkSetFieldMenu(name, data, anchorEl) {
         void openBulkSetMatchedFieldsDialog(name, data);
     }));
 
-    // Mount on document.body so the menu escapes any ancestor stacking context
-    // (e.g. the drawer's transform/positioning would otherwise clip or under-layer
-    // the menu). z-index in CSS lifts it above the drawer chrome.
+    // Mount on document.body so the menu escapes the drawer's stacking context
+    // and its overflow clipping. The drawer content carries backdrop-filter and
+    // overflow-y, either of which would clip or under-layer a menu mounted
+    // inside it. The global drawer auto-close handler (script.js) skips its
+    // outside-tap logic for menu targets because the menu stops propagation
+    // while the event bubbles (see below).
     document.body.appendChild(menu);
     const rect = anchorEl.getBoundingClientRect();
     // The anchor lives in a position:fixed drawer, so fixed coordinates track it
     // exactly; the app page itself never scrolls, so no scroll compensation.
     menu.style.position = 'fixed';
-    menu.style.left = `${rect.left}px`;
 
-    // Clamp the menu inside the viewport. The page cannot be scrolled, so a
-    // menu that extends past the window's bottom edge would put its lower
-    // items out of reach: the menu's overflow-y only scrolls content inside
-    // the menu's own box, it can't bring the box itself back on screen.
-    // Size the menu to the space actually available below the anchor; when
-    // that's too tight to be usable, flip the menu above the anchor like a
-    // standard dropdown.
     const ANCHOR_GAP_PX = 2;   // visual gap between the anchor button and the menu
     const EDGE_MARGIN_PX = 8;  // breathing room so the menu doesn't touch the window edge
     const MIN_MENU_HEIGHT_PX = 120; // ~4 leaf rows — a shorter below-anchor menu isn't usable, prefer flipping up
+
+    // Horizontal: start at the anchor's left edge, then clamp inside the
+    // viewport. The anchor sits in a wrapping toolbar, so on a narrow screen it
+    // can be far enough right that a left-aligned menu would run past the right
+    // edge and put its content out of reach.
+    const menuWidth = menu.offsetWidth;
+    const maxLeftPx = Math.max(EDGE_MARGIN_PX, window.innerWidth - menuWidth - EDGE_MARGIN_PX);
+    menu.style.left = `${Math.min(Math.max(rect.left, EDGE_MARGIN_PX), maxLeftPx)}px`;
+
+    // Vertical: prefer below the anchor. The page cannot be scrolled, so a menu
+    // that extends past the window's bottom edge would put its lower items out
+    // of reach — overflow-y only scrolls content inside the menu's own box, it
+    // can't bring the box itself back on screen. Size the menu to the space
+    // actually available; when that's too tight to be usable, flip the menu
+    // above the anchor like a standard dropdown.
     const spaceBelow = window.innerHeight - EDGE_MARGIN_PX - (rect.bottom + ANCHOR_GAP_PX);
     let topPx = rect.bottom + ANCHOR_GAP_PX;
     if (spaceBelow < MIN_MENU_HEIGHT_PX) {
@@ -4866,12 +4939,15 @@ function openBulkSetFieldMenu(name, data, anchorEl) {
     menu.style.top = `${topPx}px`;
     menu.style.maxHeight = `${Math.max(availableHeight, MIN_MENU_HEIGHT_PX)}px`;
 
-    // Belt-and-suspenders: stop pointer events from bubbling out of the menu so that no
-    // outer listener (drawer close-on-outside-click, focus trackers, etc.) reacts to a
-    // click that is logically inside our menu. touchstart must be shielded too: the
-    // global drawer auto-close handler (script.js) listens for BOTH touchstart and
-    // mousedown on <html>, and the menu lives on document.body — outside every drawer
-    // — so an unshielded touchstart closes the drawer before the tap's click even fires.
+    // Keep pointer events from leaking out of the menu so the drawer's
+    // auto-close handler (script.js, bound to touchstart/mousedown on <html>)
+    // does not treat a tap on a menu row as an outside tap and close the World
+    // Info drawer behind the menu. This listener runs while the event bubbles,
+    // so the tapped row already received the event before propagation stops —
+    // the browser's tap-to-click synthesis is unaffected. Do not move this to a
+    // capture listener on document: stopping the event before it reaches the
+    // target breaks click synthesis on some browsers, which leaves the menu
+    // rows unresponsive.
     const stopBubble = (event) => { event.stopPropagation(); };
     menu.addEventListener('touchstart', stopBubble, { passive: true });
     menu.addEventListener('mousedown', stopBubble);
@@ -4879,22 +4955,12 @@ function openBulkSetFieldMenu(name, data, anchorEl) {
 
     const onOutside = (event) => {
         if (menu.contains(event.target)) {
-            // Click is INSIDE our menu — also stop the event in capture stage so
-            // any other capture-stage listener that runs after us doesn't react
-            // to a click that logically belongs to us. Click events still dispatch
-            // to the leaf's bubble-stage handler, so menu items remain clickable.
-            event.stopPropagation();
             return;
         }
         closeBulkSetFieldMenu();
     };
     const onOutsideTouch = (event) => {
         if (menu.contains(event.target)) {
-            // Same capture-stage shield for touch: the global drawer
-            // auto-close handler listens for touchstart on <html> in bubble
-            // stage; this document-level capture runs first and keeps the
-            // drawer open while the user taps inside the menu.
-            event.stopPropagation();
             return;
         }
         closeBulkSetFieldMenu();
@@ -4923,7 +4989,7 @@ function openBulkSetFieldMenu(name, data, anchorEl) {
 
 function buildBulkMenuLeaf(labelKey, onClick) {
     const el = document.createElement('div');
-    el.classList.add('list-group-item', 'world_bulk_field_menu_item');
+    el.classList.add('world_bulk_field_menu_item');
     el.textContent = translate(labelKey);
     el.addEventListener('click', (event) => {
         event.preventDefault();
@@ -4938,7 +5004,7 @@ function buildBulkMenuSubmenu(labelKey, items) {
     wrapper.classList.add('world_bulk_field_menu_submenu', 'collapsed');
 
     const header = document.createElement('div');
-    header.classList.add('list-group-item', 'world_bulk_field_menu_item', 'world_bulk_field_menu_submenu_header');
+    header.classList.add('world_bulk_field_menu_item', 'world_bulk_field_menu_submenu_header');
     const caret = document.createElement('i');
     caret.classList.add('fa-solid', 'fa-caret-right', 'world_bulk_field_menu_caret');
     header.appendChild(caret);
@@ -8186,16 +8252,25 @@ export function createWorldInfoEntry(_name, data) {
     return newEntry;
 }
 
-async function saveWorldInfoInternal(name, data, options = {}) {
+async function saveWorldInfoInternal(name, data, options = {}, cacheWriteToken = null) {
+    const isDeletedSinceStart = () => Boolean(cacheWriteToken)
+        && (worldInfoDeleteEpochs.get(name) || 0) !== cacheWriteToken.deleteEpoch;
+    if (isDeletedSinceStart()) {
+        return;
+    }
+
     let saved = false;
     invalidateWorldInfoRequestCache([name]);
-    const payload = cloneJsonValue(data);
+    const payload = cloneAsJsonWire(data);
     const previousSnapshot = getWorldInfoSnapshot(name);
     const canPatch = isPlainObject(previousSnapshot) && isPlainObject(payload);
     const normalizedOptions = normalizeWorldInfoSaveOptions(options);
 
-    if (canPatch) {
+    if (canPatch && !normalizedOptions.onSaved) {
         const operations = await buildObjectPatchOperationsAsync(previousSnapshot, payload, { maxOperations: 16000 });
+        if (isDeletedSinceStart()) {
+            return;
+        }
         if (operations.length === 0) {
             saved = true;
         } else {
@@ -8208,6 +8283,11 @@ async function saveWorldInfoInternal(name, data, options = {}) {
         }
     }
 
+    if (isDeletedSinceStart()) {
+        invalidateWorldInfoManagerEntrySearch();
+        return;
+    }
+
     if (!saved) {
         const fullSaveResult = await fetch('/api/worldinfo/edit', {
             method: 'POST',
@@ -8217,9 +8297,40 @@ async function saveWorldInfoInternal(name, data, options = {}) {
         if (!fullSaveResult.ok) {
             throw new Error(`Failed to save world info: ${fullSaveResult.status}`);
         }
+        normalizedOptions.onSaved?.(fullSaveResult);
     }
 
-    cacheWorldInfoData(name, payload, { invalidateSearch: true });
+    if (isDeletedSinceStart()) {
+        // A deletion completed after this save began; never re-seed snapshot
+        // cache, overwrite a post-delete save's rollback baseline, or emit
+        // WORLDINFO_UPDATED for the deleted book.
+        invalidateWorldInfoManagerEntrySearch();
+        return;
+    }
+
+    const isLatestOwner = !cacheWriteToken || worldInfoCacheWriteTokens.get(name) === cacheWriteToken;
+    if (isLatestOwner) {
+        cacheWorldInfoData(name, payload, { invalidateSearch: true });
+    } else if (worldInfoCacheWriteTokens.has(name)) {
+        // A newer optimistic write superseded this save while it was in flight.
+        // Keep the newer cache entry and ownership token, while advancing the
+        // persisted snapshot and rollback baseline to this acknowledged payload.
+        rememberWorldInfoSnapshot(name, payload);
+        if (worldInfoCacheRollbackBaselines.has(name)) {
+            const persistedCopy = cloneAsJsonWire(payload);
+            worldInfoCacheRollbackBaselines.set(name, {
+                hadCached: true,
+                previousCached: persistedCopy,
+                hadSnapshot: true,
+                previousSnapshot: cloneAsJsonWire(payload),
+            });
+        }
+        invalidateWorldInfoManagerEntrySearch();
+    } else {
+        // The book's write token was cleared while this save was in flight;
+        // do not re-seed snapshot cache.
+        invalidateWorldInfoManagerEntrySearch();
+    }
     await eventSource.emit(event_types.WORLDINFO_UPDATED, name, payload);
 
     if (normalizedOptions.refreshEditor) {
@@ -8230,35 +8341,27 @@ async function saveWorldInfoInternal(name, data, options = {}) {
     }
 }
 
-async function _save(name, data, options = {}) {
-    // Prevent double saving if both immediate and debounced save are called
-    cancelDebounce(saveWorldDebounced);
+async function _save(name, data, options = {}, cacheWriteToken = null) {
+    const normalizedName = String(name || '').trim();
+    if (!normalizedName) {
+        return;
+    }
 
     const normalizedOptions = normalizeWorldInfoSaveOptions(options);
 
-    if (worldInfoSaveInFlight) {
-        worldInfoSaveQueuedRequest = {
-            name,
-            data,
-            options: mergeWorldInfoSaveOptions(worldInfoSaveQueuedRequest?.options, normalizedOptions),
-        };
-        return worldInfoSaveInFlight;
+    // An immediate save takes over this book's pending debounced save.
+    pendingWorldInfoSaves.delete(normalizedName);
+    if (pendingWorldInfoSaves.size === 0) {
+        cancelDebounce(saveWorldDebounced);
     }
 
-    worldInfoSaveInFlight = (async () => {
-        try {
-            await saveWorldInfoInternal(name, data, normalizedOptions);
-        } finally {
-            worldInfoSaveInFlight = null;
-            if (worldInfoSaveQueuedRequest) {
-                const queuedRequest = worldInfoSaveQueuedRequest;
-                worldInfoSaveQueuedRequest = null;
-                await _save(queuedRequest.name, queuedRequest.data, queuedRequest.options);
-            }
-        }
-    })();
-
-    return worldInfoSaveInFlight;
+    // Keep saves serialized so WORLDINFO_UPDATED keeps the same one-at-a-time
+    // order, but chain every request instead of letting the last queued one
+    // overwrite the previous.
+    const run = () => saveWorldInfoInternal(normalizedName, data, normalizedOptions, cacheWriteToken);
+    const result = worldInfoSaveChain.then(run);
+    worldInfoSaveChain = result.catch(() => {});
+    return result;
 }
 
 
@@ -8273,6 +8376,7 @@ async function _save(name, data, options = {}) {
  * @param {string} name - The name of the world info
  * @param {any} data - The data to be saved
  * @param {boolean} [immediately=false] - Whether to save immediately or use debouncing
+ * @param {{refreshEditor?: boolean, onSaved?: (response: Response) => void}} [options] Refresh or observe the actual full-save acknowledgement
  * @return {Promise<void>} A promise that resolves when the world info is saved
  */
 export async function saveWorldInfo(name, data, immediately = false, options = {}) {
@@ -8286,15 +8390,43 @@ export async function saveWorldInfo(name, data, immediately = false, options = {
         return;
     }
 
+    // Invalidate any in-flight load GET immediately so it cannot overwrite this
+    // newer optimistic write while a debounced save is waiting to flush.
+    invalidateWorldInfoRequestCache([normalizedName]);
+
+    if (!worldInfoCacheRollbackBaselines.has(normalizedName)) {
+        const hadCached = worldInfoCache.has(normalizedName);
+        const previousCached = hadCached ? worldInfoCache.get(normalizedName) : undefined;
+        const hadSnapshot = worldInfoSnapshotCache.has(normalizedName);
+        const previousSnapshot = hadSnapshot ? worldInfoSnapshotCache.get(normalizedName) : undefined;
+        worldInfoCacheRollbackBaselines.set(normalizedName, {
+            hadCached,
+            previousCached,
+            hadSnapshot,
+            previousSnapshot,
+        });
+    }
+    const cacheWriteToken = { deleteEpoch: worldInfoDeleteEpochs.get(normalizedName) || 0 };
+    worldInfoCacheWriteTokens.set(normalizedName, cacheWriteToken);
+
     // Update cache immediately, so any future call can pull from this
     worldInfoCache.set(normalizedName, data);
     const normalizedOptions = normalizeWorldInfoSaveOptions(options);
 
     if (immediately) {
-        return await _save(normalizedName, data, normalizedOptions);
+        try {
+            return await _save(normalizedName, data, normalizedOptions, cacheWriteToken);
+        } catch (error) {
+            restoreWorldInfoCacheIfOwned(normalizedName, cacheWriteToken);
+            throw error;
+        }
     }
 
-    saveWorldDebounced(normalizedName, data, normalizedOptions);
+    // Keep the latest state per book and move it to the end so the flush order
+    // follows the last edit. One debounce timer then flushes every book.
+    pendingWorldInfoSaves.delete(normalizedName);
+    pendingWorldInfoSaves.set(normalizedName, { data, options: normalizedOptions, cacheWriteToken });
+    saveWorldDebounced();
 }
 
 async function renameWorldInfo(name, data) {
@@ -8457,28 +8589,56 @@ async function updateWorldInfoLinks(oldName, newName, { retargetPersonaLore } = 
  * Deletes a world info with the given name
  *
  * @param {string} worldInfoName - The name of the world info to delete
- * @returns {Promise<boolean>} A promise that resolves to true if the world info was successfully deleted, false otherwise
+ * @param {{expectedVersion?: string, onlyIfUnbound?: boolean}} [options] Conditional cleanup of an original save
+ * @returns {Promise<boolean>} Acknowledged deletion; ordinary non-OK responses return false
+ * @throws {Error} Conditional HTTP refusal with code/resourceState, or unconfirmed transport failure
  */
-export async function deleteWorldInfo(worldInfoName) {
+export async function deleteWorldInfo(worldInfoName, { expectedVersion, onlyIfUnbound } = {}) {
     const resolvedWorldInfoName = resolveWorldInfoName(worldInfoName);
     if (!resolvedWorldInfoName) {
         return false;
     }
     invalidateWorldInfoRequestCache([resolvedWorldInfoName]);
 
-    const response = await fetch('/api/worldinfo/delete', {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        body: JSON.stringify({ name: resolvedWorldInfoName }),
-    });
+    let response;
+    try {
+        response = await fetch('/api/worldinfo/delete', {
+            method: 'POST',
+            headers: getRequestHeaders(),
+            body: JSON.stringify({ name: resolvedWorldInfoName, expectedVersion, onlyIfUnbound }),
+        });
+    } catch (error) {
+        error.resourceState = 'unknown';
+        throw error;
+    }
 
+    if (!response.ok && (expectedVersion !== undefined || onlyIfUnbound === true)) {
+        let failure = {};
+        try {
+            const parsed = await response.json();
+            if (parsed && typeof parsed === 'object') failure = parsed;
+        } catch {
+            failure = {};
+        }
+        const code = failure.code || response.statusText || 'error';
+        throw Object.assign(new Error(`World book '${resolvedWorldInfoName}' deletion was not acknowledged: HTTP ${response.status} ${code}`), failure);
+    }
     if (!response.ok) {
         return false;
+    }
+
+    // Drop any debounced save for this book so it cannot recreate the file.
+    pendingWorldInfoSaves.delete(resolvedWorldInfoName);
+    if (pendingWorldInfoSaves.size === 0) {
+        cancelDebounce(saveWorldDebounced);
     }
 
     if (worldInfoCache.has(resolvedWorldInfoName)) {
         worldInfoCache.delete(resolvedWorldInfoName);
     }
+    worldInfoDeleteEpochs.set(resolvedWorldInfoName, (worldInfoDeleteEpochs.get(resolvedWorldInfoName) || 0) + 1);
+    worldInfoCacheWriteTokens.delete(resolvedWorldInfoName);
+    worldInfoCacheRollbackBaselines.delete(resolvedWorldInfoName);
     worldInfoSnapshotCache.delete(resolvedWorldInfoName);
     invalidateWorldInfoManagerEntrySearch();
 
@@ -8530,16 +8690,47 @@ export async function deleteWorldInfo(worldInfoName) {
     return true;
 }
 
+/**
+ * Deletes one or more World/Lorebooks and offers a single undo that restores
+ * all of them.
+ * @param {string|string[]} worldInfoName One name, or several
+ * @returns {Promise<boolean>} Whether anything was deleted
+ */
 export async function deleteWorldInfoWithUndo(worldInfoName) {
-    const resolvedWorldInfoName = resolveWorldInfoName(worldInfoName);
-    if (!resolvedWorldInfoName) {
+    const requestedNames = Array.isArray(worldInfoName) ? worldInfoName : [worldInfoName];
+    const resolvedNames = Array.from(new Set(requestedNames.map((name) => resolveWorldInfoName(name)).filter(Boolean)));
+    if (!resolvedNames.length) {
         return false;
     }
 
-    const worldData = structuredClone(await loadWorldInfo(resolvedWorldInfoName));
+    /** @type {Map<string, any>} */
+    const worldDataByNames = new Map();
+    /** @type {string[]} */
+    const unreadableNames = [];
+    for (const name of resolvedNames) {
+        const worldData = structuredClone(await loadWorldInfo(name));
+        if (worldData) {
+            worldDataByNames.set(name, worldData);
+        } else {
+            unreadableNames.push(name);
+        }
+    }
+
+    // A book whose contents cannot be read has nothing to restore from, so
+    // deleting it would make the undo a lie. Report it and leave it alone.
+    if (unreadableNames.length) {
+        toastr.warning(unreadableNames.join(', '), t`Some World/Lorebooks could not be read and were not deleted`);
+        resolvedNames.splice(0, resolvedNames.length, ...resolvedNames.filter((name) => worldDataByNames.has(name)));
+    }
+    if (!resolvedNames.length) {
+        return false;
+    }
+
+    const isLookupNameInBatch = (candidate) => resolvedNames.some((name) => areLookupNamesEqual(candidate, name));
+
     const worldEditorName = getSelectedWorldEditorName();
     const snapshot = {
-        worldData,
+        worldDataByNames,
         selectedWorldInfo: structuredClone(selected_world_info),
         charLore: world_info.charLore ? structuredClone(world_info.charLore) : null,
         characterWorld: String($('#character_world').val() || ''),
@@ -8550,8 +8741,8 @@ export async function deleteWorldInfoWithUndo(worldInfoName) {
     if (world_info.charLore) {
         for (let index = world_info.charLore.length - 1; index >= 0; index--) {
             const charLore = world_info.charLore[index];
-            if (charLore.extraBooks?.some((entry) => areLookupNamesEqual(entry, resolvedWorldInfoName))) {
-                const nextExtraBooks = charLore.extraBooks.filter((entry) => !areLookupNamesEqual(entry, resolvedWorldInfoName));
+            if (charLore.extraBooks?.some((entry) => isLookupNameInBatch(entry))) {
+                const nextExtraBooks = charLore.extraBooks.filter((entry) => !isLookupNameInBatch(entry));
                 if (nextExtraBooks.length === 0) {
                     world_info.charLore.splice(index, 1);
                 } else {
@@ -8563,21 +8754,27 @@ export async function deleteWorldInfoWithUndo(worldInfoName) {
         saveSettingsDebounced();
     }
 
-    const deleted = await deleteWorldInfo(resolvedWorldInfoName);
-    if (!deleted) {
+    const deletedNames = [];
+    for (const name of resolvedNames) {
+        const deleted = await deleteWorldInfo(name);
+        if (deleted) {
+            deletedNames.push(name);
+        }
+    }
+
+    if (!deletedNames.length) {
         return false;
     }
 
-    if (!snapshot.worldData) {
-        toastr.success(t`World/Lorebook deleted.`);
-        return true;
-    }
+    const toastMessage = deletedNames.length > 1 ? t`World/Lorebooks deleted.` : t`World/Lorebook deleted.`;
 
     showUndoToast({
-        message: t`World/Lorebook deleted.`,
+        message: toastMessage,
         onUndo: async () => {
             try {
-                await saveWorldInfo(resolvedWorldInfoName, structuredClone(snapshot.worldData), true);
+                for (const name of deletedNames) {
+                    await saveWorldInfo(name, structuredClone(snapshot.worldDataByNames.get(name)), true);
+                }
                 await updateWorldInfoList();
 
                 if (snapshot.charLore) {
@@ -8590,19 +8787,19 @@ export async function deleteWorldInfoWithUndo(worldInfoName) {
                 syncGlobalWorldInfoSelectionUi();
                 await eventSource.emit(event_types.WORLDINFO_SETTINGS_UPDATED);
 
-                if (areLookupNamesEqual(snapshot.characterWorld, resolvedWorldInfoName)) {
-                    $('#character_world').val(resolvedWorldInfoName).trigger('change');
+                if (isLookupNameInBatch(snapshot.characterWorld)) {
+                    $('#character_world').val(snapshot.characterWorld).trigger('change');
                     setWorldInfoButtonClass(undefined, true);
                     if (menu_type != 'create') {
                         saveCharacterDebounced();
                     }
                 }
 
-                if (areLookupNamesEqual(snapshot.personaLorebook, resolvedWorldInfoName)) {
-                    power_user.persona_description_lorebook = resolvedWorldInfoName;
+                if (isLookupNameInBatch(snapshot.personaLorebook)) {
+                    power_user.persona_description_lorebook = snapshot.personaLorebook;
                     if (power_user.personas[user_avatar]) {
                         const object = getOrCreatePersonaDescriptor();
-                        object.lorebook = resolvedWorldInfoName;
+                        object.lorebook = snapshot.personaLorebook;
                     }
                     $('#persona_lore_button').toggleClass('world_set', true);
                 }
@@ -8610,8 +8807,8 @@ export async function deleteWorldInfoWithUndo(worldInfoName) {
                 requestAsyncDiffForNextSettingsSave();
                 saveSettingsDebounced();
 
-                if (areLookupNamesEqual(snapshot.worldEditorName, resolvedWorldInfoName)) {
-                    const restoredIndex = resolveWorldInfoIndex(resolvedWorldInfoName);
+                if (isLookupNameInBatch(snapshot.worldEditorName)) {
+                    const restoredIndex = resolveWorldInfoIndex(snapshot.worldEditorName);
                     if (restoredIndex !== -1) {
                         $('#world_editor_select').val(restoredIndex).trigger('change');
                     }
@@ -8835,7 +9032,7 @@ async function getPersonaLore() {
     return entries;
 }
 
-export async function getSortedEntries() {
+export async function getSortedEntries({ isolated = false } = {}) {
     try {
         const [
             globalLore,
@@ -8849,7 +9046,9 @@ export async function getSortedEntries() {
             getPersonaLore(),
         ]);
 
-        await eventSource.emit(event_types.WORLDINFO_ENTRIES_LOADED, { globalLore, characterLore, chatLore, personaLore });
+        if (!isolated) {
+            await eventSource.emit(event_types.WORLDINFO_ENTRIES_LOADED, { globalLore, characterLore, chatLore, personaLore });
+        }
 
         let entries;
 
@@ -8954,8 +9153,17 @@ function parseDecorators(content) {
  * @returns {Promise<WIActivated>} The world info activated.
  */
 //MARK: checkWorldInfo
-export async function checkWorldInfo(chat, maxContext, isDryRun, globalScanData = defaultGlobalScanData) {
+export async function checkWorldInfo(chat, maxContext, isDryRun, globalScanData = defaultGlobalScanData, {
+    isolated = false,
+    substitute = substituteParams,
+    applyRegex = getRegexedString,
+} = {}) {
     const context = getContext();
+    const resolveMacro = (text) => {
+        if (isolated) return substitute(text, { skipSideEffects: false });
+        if (isDryRun) return substitute(text, { skipSideEffects: true });
+        return substitute(text);
+    };
     const buffer = new WorldInfoBuffer(chat, globalScanData);
     const activationTraceScopeKey = getActivationTraceScopeKey();
     const scanStartedAt = Date.now();
@@ -8969,7 +9177,9 @@ export async function checkWorldInfo(chat, maxContext, isDryRun, globalScanData 
     // Put this code here since otherwise, the chat reference is modified
     for (const key of Object.keys(context.extensionPrompts)) {
         if (context.extensionPrompts[key]?.scan) {
-            const prompt = await getExtensionPromptByName(key);
+            const prompt = isolated
+                ? resolveMacro(String(context.extensionPrompts[key]?.value ?? ''))
+                : await getExtensionPromptByName(key);
             if (prompt) {
                 buffer.addInject(prompt);
             }
@@ -8993,7 +9203,7 @@ export async function checkWorldInfo(chat, maxContext, isDryRun, globalScanData 
     }
 
     console.debug(`[WI] Context size: ${maxContext}; WI budget: ${budget} (max% = ${world_info_budget}%, cap = ${world_info_budget_cap})`);
-    const sortedEntries = await getSortedEntries();
+    const sortedEntries = await getSortedEntries({ isolated });
     const timedEffects = new WorldInfoTimedEffects(chat, sortedEntries, isDryRun);
 
     timedEffects.checkTimedEffects();
@@ -9266,7 +9476,7 @@ export async function checkWorldInfo(chat, maxContext, isDryRun, globalScanData 
 
             // PRIMARY KEYWORDS
             let primaryKeyMatch = entry.key.find(key => {
-                const substituted = substituteParams(key);
+                const substituted = resolveMacro(key);
                 return substituted && buffer.matchKeys(textToScan, substituted.trim(), entry);
             });
 
@@ -9275,7 +9485,7 @@ export async function checkWorldInfo(chat, maxContext, isDryRun, globalScanData 
                 continue;
             }
 
-            const substitutedPrimary = String(substituteParams(primaryKeyMatch) || primaryKeyMatch || '').trim();
+            const substitutedPrimary = String(resolveMacro(primaryKeyMatch) || primaryKeyMatch || '').trim();
             const matchSourceHints = substitutedPrimary
                 ? buffer.getMatchSourceHints(entry, substitutedPrimary, scanState)
                 : [];
@@ -9313,7 +9523,7 @@ export async function checkWorldInfo(chat, maxContext, isDryRun, globalScanData 
                 let hasAllMatch = true;
                 const matchedSecondaryKeys = [];
                 for (let keysecondary of entry.keysecondary) {
-                    const secondarySubstituted = substituteParams(keysecondary);
+                    const secondarySubstituted = resolveMacro(keysecondary);
                     const hasSecondaryMatch = secondarySubstituted && buffer.matchKeys(textToScan, secondarySubstituted.trim(), entry);
 
                     if (hasSecondaryMatch) hasAnyMatch = true;
@@ -9380,7 +9590,7 @@ export async function checkWorldInfo(chat, maxContext, isDryRun, globalScanData 
                             primaryKey: substitutedPrimary || String(primaryKeyMatch || ''),
                             sourceHints: matchSourceHints,
                             selectiveLogic: 'AND_ALL',
-                            matchedSecondaryKeys: entry.keysecondary.map(x => String(substituteParams(x) || x || '').trim()).filter(Boolean),
+                            matchedSecondaryKeys: entry.keysecondary.map(x => String(resolveMacro(x) || x || '').trim()).filter(Boolean),
                         }),
                     );
                     return true;
@@ -9399,7 +9609,7 @@ export async function checkWorldInfo(chat, maxContext, isDryRun, globalScanData 
                         primaryKey: substitutedPrimary || String(primaryKeyMatch || ''),
                         sourceHints: matchSourceHints,
                         selectiveLogic: Object.entries(world_info_logic).find(x => x[1] === selectiveLogic)?.[0] || String(selectiveLogic),
-                        secondaryKeys: entry.keysecondary.map(x => String(substituteParams(x) || x || '').trim()).filter(Boolean),
+                        secondaryKeys: entry.keysecondary.map(x => String(resolveMacro(x) || x || '').trim()).filter(Boolean),
                     }),
                 );
                 continue;
@@ -9502,13 +9712,13 @@ export async function checkWorldInfo(chat, maxContext, isDryRun, globalScanData 
             // mid-pipeline). The single final strip happens at the generation
             // request boundary, so the LLM sees literal `{{...}}` while
             // authoring sources keep the backslash.
-            entry.content = substituteParams(entry.content);
+            entry.content = resolveMacro(entry.content);
             newContent += `${entry.content}\n`;
 
             if (!entry.ignoreBudget && (textToScanTokens + (await getTokenCountAsync(newContent))) >= budget) {
                 if (!token_budget_overflowed) {
                     console.debug('[WI] --- BUDGET OVERFLOW CHECK ---');
-                    if (world_info_overflow_alert) {
+                    if (!isolated && world_info_overflow_alert) {
                         console.warn(`[WI] budget of ${budget} reached, stopping after ${allActivatedEntries.size} entries`);
                         toastr.warning(`World info budget reached after ${allActivatedEntries.size} entries.`, 'World Info');
                     } else {
@@ -9642,7 +9852,9 @@ export async function checkWorldInfo(chat, maxContext, isDryRun, globalScanData 
             },
             timedEffects,
         };
-        await eventSource.emit(event_types.WORLDINFO_SCAN_DONE, args);
+        if (!isolated) {
+            await eventSource.emit(event_types.WORLDINFO_SCAN_DONE, args);
+        }
 
         // Some fields are allowed to be changed by listeners, those will be handled here manually. They can be updated via changed the args from the listeners.
         // Any array provided directly can be modified by updating it's elements, adding or removing elements. This has to be done consistently.
@@ -9656,7 +9868,7 @@ export async function checkWorldInfo(chat, maxContext, isDryRun, globalScanData 
         token_budget_overflowed = args.budget.overflowed;
     }
 
-    if (scanTraceByEntry.size > 0) {
+    if (!isolated && scanTraceByEntry.size > 0) {
         const bucket = getOrCreateActivationTraceBucket(activationTraceScopeKey);
         const scanFinishedAt = Date.now();
         for (const [entryKey, traceState] of scanTraceByEntry.entries()) {
@@ -9717,7 +9929,7 @@ export async function checkWorldInfo(chat, maxContext, isDryRun, globalScanData 
     // TODO (kingbri): Change to use WI Anchor positioning instead of separate top/bottom arrays
     [...allActivatedEntries.values()].sort(sortFn).forEach((entry) => {
         const regexDepth = entry.position === world_info_position.atDepth ? (entry.depth ?? DEFAULT_DEPTH) : null;
-        const content = getRegexedString(entry.content, regex_placement.WORLD_INFO, { depth: regexDepth, isMarkdown: false, isPrompt: true });
+        const content = applyRegex(entry.content, regex_placement.WORLD_INFO, { depth: regexDepth, isMarkdown: false, isPrompt: true });
 
         if (!content) {
             console.debug(`[WI] Entry ${entry.uid}`, 'skipped adding to prompt due to empty content', entry);
@@ -10386,7 +10598,8 @@ export function checkEmbeddedWorld(chid) {
         return false;
     }
 
-    if (characters[chid]?.data?.character_book) {
+    const character = characters[chid];
+    if (character?.data?.character_book) {
         $('#import_character_info').data('chid', chid).show();
 
         // Only show the alert once per character
@@ -10401,10 +10614,15 @@ export function checkEmbeddedWorld(chid) {
                 <div class="m-b-1">If you want to import it later, select "Import Card Lore" in the "More..." dropdown menu on the character panel.</div>`;
                 const checkResult = (result) => {
                     if (result) {
-                        importEmbeddedWorldInfo(true);
+                        return importEmbeddedWorldInfo(true, character);
                     }
                 };
-                callGenericPopup(html, POPUP_TYPE.CONFIRM, '', { okButton: 'Yes' }).then(checkResult);
+                callGenericPopup(html, POPUP_TYPE.CONFIRM, '', { okButton: 'Yes' })
+                    .then(checkResult)
+                    .catch((error) => {
+                        console.error('Failed to import embedded World/Lorebook', error);
+                        toastr.error(String(error?.message || error), t`Failed to import World Info`);
+                    });
             } else {
                 toastr.info(
                     'To import and use it, select "Import Card Lore" in the "More..." dropdown menu on the character panel.',
@@ -10460,68 +10678,85 @@ export function getCharacterEmbeddedWorld(charId) {
     };
 }
 
-export async function importEmbeddedWorldInfo(skipPopup = false) {
-    const chid = $('#import_character_info').data('chid');
+/**
+ * Import a captured embedded book and acknowledge its binding separately.
+ * @param {boolean} [skipPopup=false] Skip confirmation
+ * @param {object} [character] Original live character, otherwise captured from the import marker
+ * @param {{captureOwnership?: boolean}} [options] Capture original write receipts for later conditional cleanup
+ * @returns {Promise<{imported: boolean, bound: boolean, bookName: string, ownership?: object}>} Book save and current binding outcomes
+ */
+export async function importEmbeddedWorldInfo(skipPopup = false, character = characters[$('#import_character_info').data('chid')], { captureOwnership = false } = {}) {
+    const result = { imported: false, bound: false, bookName: '' };
+    character = resolvePrimaryWorldCharacter(character);
+    const book = character?.data?.character_book;
+    if (!book || !characters.includes(character)) return result;
 
-    if (chid === undefined || chid === -1) {
-        return;
-    }
-
-    const hasEmbed = checkEmbeddedWorld(chid);
-
-    if (!hasEmbed) {
-        return;
-    }
-
-    const bookName = characters[chid]?.data?.character_book?.name || `${characters[chid]?.name}'s Lorebook`;
+    const bookSource = JSON.stringify(book);
+    const convertedBook = convertCharacterBook(structuredClone(book));
+    const worldSource = JSON.stringify(character.data?.extensions?.world);
+    const previousOperation = primaryWorldOperations.get(character);
+    const ownsBook = () => character.data?.character_book === book && JSON.stringify(book) === bookSource;
+    const bookName = String(book.name || '').trim() || `${character.name}'s Lorebook`;
+    result.bookName = bookName;
     const existingBookName = resolveWorldInfoName(bookName);
+    let worldVersion;
+    let characterVersion;
+    let operation;
 
     if (!skipPopup) {
         const confirmation = await Popup.show.confirm(t`Are you sure you want to import '${bookName}'?`, existingBookName ? t`It will overwrite the World/Lorebook with the same name.` : '');
         if (!confirmation) {
-            return;
+            return result;
         }
     }
+    if (!ownsBook() || !characters.includes(character)
+        || primaryWorldOperations.get(character) !== previousOperation
+        || JSON.stringify(character.data?.extensions?.world) !== worldSource) return result;
 
-    const convertedBook = convertCharacterBook(characters[chid].data.character_book);
-
-    await saveWorldInfo(bookName, convertedBook, true);
-    await updateWorldInfoList();
-    // Persist the binding into the in-memory character data BEFORE the
-    // visible select fires its change handler. The legacy code only set
-    // `$('#character_world').val(bookName)` — that updates the dropdown
-    // text but does NOT touch `characters[chid].data.extensions.world`.
-    // Any subsequent `saveCharacterDebounced()` -> `/edit` would then
-    // POST the OLD value of `extensions.world` (e.g. empty for a freshly
-    // replaced card) and silently wipe the binding on disk. That's the
-    // bug behind "I imported the embedded book, button briefly lit up,
-    // then went gray again and reload showed nothing bound". Persist
-    // the new binding via writeExtensionField so the on-disk state
-    // matches the visible select.
-    if (characters[chid] && typeof characters[chid].data === 'object') {
-        if (!characters[chid].data.extensions || typeof characters[chid].data.extensions !== 'object') {
-            characters[chid].data.extensions = {};
-        }
-        characters[chid].data.extensions.world = bookName;
-    }
-    $('#character_world').val(bookName).trigger('change');
     try {
-        await writeExtensionField(chid, 'world', bookName);
+        result.bound = await updatePrimaryWorldBinding(bookName, character, async () => {
+            if (!ownsBook()) return false;
+            // Prepare inside the existing namespace queue. The writer retains
+            // the original target/source across this async file operation.
+            await saveWorldInfo(bookName, convertedBook, true, {
+                onSaved: response => {
+                    worldVersion = response.headers.get('X-World-Version');
+                    result.imported = true;
+                },
+            });
+            await updateWorldInfoList();
+            return result.imported && ownsBook();
+        }, ownsBook, { onAcknowledged: (response, initiatingOperation) => { characterVersion = response.headers.get('X-Character-Version'); operation = initiatingOperation; } });
     } catch (error) {
-        console.warn('importEmbeddedWorldInfo: failed to persist character world binding via writeExtensionField', error);
+        if (!result.imported) throw error;
+        console.error(`Character '${character.avatar}' world binding to '${bookName}' could not be confirmed:`, error);
     }
 
+    if (!result.imported) return result;
+    if (!result.bound) {
+        toastr.warning(t`The world '${bookName}' was imported, but its character binding could not be confirmed.`, t`World/Lorebook imported`);
+        return result;
+    }
+    if (captureOwnership) {
+        result.ownership = {
+            world: { name: bookName, version: worldVersion },
+            characterVersion,
+            ownsSource: ownsBook,
+            isCurrent: (target = character) => target === character && primaryWorldOperations.get(character) === operation && characters.includes(character)
+                && ownsBook() && character.data?.extensions?.world === bookName,
+        };
+    }
     toastr.success(t`The world '${bookName}' has been imported and linked to the character successfully.`, t`World/Lorebook imported`);
 
     const newIndex = resolveWorldInfoIndex(bookName);
-    if (newIndex >= 0) {
+    if (newIndex >= 0 && menu_type !== 'create' && characters[this_chid] === character) {
         //show&draw the WI panel before..
         $('#WIDrawerIcon').trigger('click');
         //..auto-opening the new imported WI
         $('#world_editor_select').val(newIndex).trigger('change');
     }
 
-    setWorldInfoButtonClass(chid, true);
+    return result;
 }
 
 export function onWorldInfoChange(args, text) {
@@ -10925,26 +11160,69 @@ export async function moveWorldInfoEntry(sourceName, targetName, uid, { deleteOr
 
 /**
  * Updates the primary world info linked to a character.
- * Can also unset it to null.
+ * Pass an empty name to unset the binding.
  * @param {string} name - The name of the world info to link to the character.
+ * @param {object} [character] Original live character, otherwise the selected character or creation buffer
+ * @param {{ownership?: object}} [options] Original import ownership for conditional cleanup
+ * @returns {Promise<boolean>} Current acknowledged binding, or a buffered creation value
  */
-export async function charUpdatePrimaryWorld(name) {
+export async function charUpdatePrimaryWorld(name, character = menu_type === 'create' ? create_save : characters[this_chid], { ownership } = {}) {
     console.debug('Character world selected:', name);
+    character = character === create_save ? character : resolvePrimaryWorldCharacter(character);
+    if (ownership && !ownership.isCurrent(character)) return false;
+    return updatePrimaryWorldBinding(String(name || ''), character, null,
+        ownership ? ownership.ownsSource : () => true,
+        ownership ? { ifMatch: { characterVersion: ownership.characterVersion, world: ownership.world } } : {});
+}
 
-    if (menu_type == 'create') {
+const primaryWorldOperations = new WeakMap();
+
+function resolvePrimaryWorldCharacter(character) {
+    // Core holds raw cards; extensions receive the existing compatibility
+    // proxies. Resolve either identity once, without matching by avatar.
+    const rawIndex = characters.indexOf(character);
+    const index = rawIndex >= 0 ? rawIndex : getContext().characters.indexOf(character);
+    return index >= 0 ? characters[index] : undefined;
+}
+
+async function updatePrimaryWorldBinding(name, character, prepare = null, ownsSource = () => true, writeOptions = {}) {
+    if (!character || typeof character !== 'object') return false;
+    if (character === create_save) {
+        if (menu_type !== 'create') return false;
         // Creation flow buffers the value until the card is actually written.
         create_save.world = name;
         $('#character_world').val(name);
-        return;
+        return true;
     }
 
-    if (this_chid === undefined || this_chid === null) {
-        return;
+    const chid = characters.indexOf(character);
+    if (chid < 0) return false;
+    const operation = {};
+    primaryWorldOperations.set(character, operation);
+    const isCurrent = () => primaryWorldOperations.get(character) === operation && characters.includes(character);
+    let saved;
+    try {
+        saved = await writeExtensionField(chid, 'world', async () => {
+            if (!isCurrent()) throw operation;
+            if (prepare && await prepare() === false) throw operation;
+            if (!isCurrent()) throw operation;
+            return name;
+        }, { ...writeOptions, isCurrent: ownsSource, onAcknowledged: response => writeOptions.onAcknowledged?.(response, operation) });
+    } catch (error) {
+        if (error === operation) return false;
+        throw error;
     }
-
-    await writeExtensionField(this_chid, 'world', String(name || ''));
-
-    setWorldInfoButtonClass(undefined, !!name);
+    if (!saved || !ownsSource() || !characters.includes(character) || character.data?.extensions?.world !== name) return false;
+    // The form mirrors acknowledged card data, while the popup retains any
+    // newer pending selection. If that newer write fails, a later form save
+    // must still serialize this acknowledged binding rather than an old value.
+    if (menu_type !== 'create' && characters[this_chid] === character) {
+        $('#character_world').val(name).trigger('change');
+        if (ownsSource() && menu_type !== 'create' && characters[this_chid] === character && character.data?.extensions?.world === name) {
+            setWorldInfoButtonClass(characters.indexOf(character));
+        }
+    }
+    return ownsSource() && isCurrent() && character.data?.extensions?.world === name;
 }
 
 /**
@@ -10976,12 +11254,13 @@ export function charSetAuxWorlds(fileName, books) {
  * getter reads from there to stay consistent with the setters.
  *
  * @param {string} fileName - From {@link getCharaFilename}; pass empty/missing to get `[]`.
+ * @param {{storedOnly?: boolean}} [options] - Read the saved binding instead of the active creation draft.
  * @returns {string[]} A deduplicated copy of the bound book names; empty array if none.
  */
-export function getCharaAuxWorlds(fileName) {
+export function getCharaAuxWorlds(fileName, { storedOnly = false } = {}) {
     if (!fileName) return [];
 
-    if (menu_type === 'create') {
+    if (menu_type === 'create' && !storedOnly) {
         const current = create_save.extra_books ?? [];
         return Array.isArray(current) ? current.filter(Boolean).filter(onlyUnique) : [];
     }
@@ -10993,13 +11272,12 @@ export function getCharaAuxWorlds(fileName) {
 }
 
 function updateAuxBooks(fileName, computeNext) {
-    if (!fileName) return;
-
     if (menu_type === 'create') {
         const current = create_save.extra_books ?? [];
         create_save.extra_books = normalizeArray(computeNext(current));
         return; // no debounced save in create flow
     }
+    if (!fileName) return;
 
     const charLore = world_info.charLore ?? [];
     const idx = charLore.findIndex(e => e.name === fileName);
@@ -11030,7 +11308,7 @@ export function initWorldInfo() {
     });
 
     // Monitor the hidden legacy <select#world_info> for external DOM mutations.
-    // Third-party scripts (e.g. JS-Slash-Runner) may directly manipulate the select's
+    // Third-party scripts may directly manipulate the select's
     // options and selected_world_info array without triggering 'change' or calling
     // syncGlobalWorldInfoSelectionUi(). This observer detects such changes and
     // syncs the World Info Manager UI accordingly.
@@ -11377,7 +11655,6 @@ export function initWorldInfo() {
             openWorldInfoEditor(worldName);
         } else if (hasEmbed && !event.shiftKey && !event.altKey) {
             await importEmbeddedWorldInfo();
-            saveCharacterDebounced();
         } else {
             openSetWorldMenu();
         }
@@ -11466,6 +11743,61 @@ export function initWorldInfo() {
 
             await deleteWorldInfoWithUndo(worldName);
         },
+        onBulkDelete: async (items) => {
+            const worldNames = Array.from(new Set(items.map((item) => resolveWorldInfoName(item.text)).filter(Boolean)));
+            if (!worldNames.length) {
+                return;
+            }
+
+            const confirmation = await Popup.show.confirm(
+                t`Delete the selected World/Lorebooks?`,
+                `${buildBulkDeleteConfirmBody(worldNames)}<br><br>${t`This action is irreversible!`}`,
+            );
+
+            if (!confirmation) {
+                return;
+            }
+
+            await deleteWorldInfoWithUndo(worldNames);
+        },
+        bulkDeleteButtonTitle: t`Delete`,
+        onBulkExport: async (items) => {
+            const worldNames = Array.from(new Set(items.map((item) => resolveWorldInfoName(item.text)).filter(Boolean)));
+            if (!worldNames.length) {
+                return;
+            }
+
+            try {
+                const dataByName = await loadWorldInfoBatch(worldNames);
+                const files = [];
+                const missing = [];
+
+                for (const worldName of worldNames) {
+                    const worldData = dataByName.get(worldName);
+                    if (!worldData) {
+                        missing.push(worldName);
+                        continue;
+                    }
+
+                    files.push({
+                        name: `${worldName}.json`,
+                        content: JSON.stringify(worldData),
+                    });
+                }
+
+                if (missing.length) {
+                    throw new Error(`World/Lorebook data not found: ${missing.join(', ')}`);
+                }
+
+                await downloadTextFilesAsZip(files, 'worldbooks.zip');
+            } catch (error) {
+                console.error('Failed to export World/Lorebooks', error);
+                toastr.error(String(error?.message || error), t`Failed to export World/Lorebooks`);
+            }
+        },
+        bulkExportButtonTitle: t`Export`,
+        selectAllTitle: t`Select all`,
+        selectedLabel: t`Selected`,
     });
 
     let worldInfoAutocompleteCloseFrame = 0;

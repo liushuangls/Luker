@@ -1,39 +1,7 @@
-.userAccount {
-    border: 1px solid var(--SmartThemeBorderColor);
-    padding: 5px 10px;
-    border-radius: 5px;
-}
-
-.userBackupManager .backupSelectionToolbar,
+/* Logs viewer (user.js openLogsViewer) */
 .userBackupManager .backupActionRow {
     flex-wrap: wrap;
     align-items: center;
-}
-
-.userBackupManager .backupCategoryGrid {
-    width: 100%;
-}
-
-.userBackupManager .backupCategoryItem {
-    padding: 4px 0;
-    display: flex;
-    align-items: center;
-    gap: 8px;
-}
-
-.userBackupManager .backupCategorySummary {
-    font-size: 0.9rem;
-    opacity: 0.9;
-}
-
-.userBackupManager .backupSelectedFileName {
-    min-height: 20px;
-    word-break: break-word;
-}
-
-.userBackupManager .backupLanGeneratedLink,
-.userBackupManager .backupLanImportLink {
-    width: 100%;
 }
 
 .userBackupManager .backupRestoreModeLabel {
@@ -70,28 +38,6 @@
     width: 7em;
 }
 
-.userBackupManager .backupSelectionToolbar .menu_button,
 .userBackupManager .backupActionRow .menu_button {
     width: auto;
-}
-
-.configEditorTab .runtimeConfigEditor {
-    width: 100%;
-    min-height: 360px;
-    resize: vertical;
-    font-family: var(--monoFontFamily);
-    white-space: pre;
-    overflow-wrap: normal;
-    writing-mode: horizontal-tb;
-    text-orientation: mixed;
-}
-
-.configEditorTab .menu_button {
-    width: auto;
-    writing-mode: horizontal-tb;
-    text-orientation: mixed;
-}
-
-.configEditorTab .runtimeConfigPath {
-    word-break: break-all;
 }

@@ -2,6 +2,7 @@ package com.luker.app
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.Dialog
 import android.app.DownloadManager
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -13,16 +14,25 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.graphics.drawable.ColorDrawable
+import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.os.Message
+import android.os.Process
 import android.os.SystemClock
 import android.text.InputType
+import android.text.TextUtils
 import android.util.Base64
 import android.util.Log
+import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.Window
 import android.view.WindowManager
 import android.webkit.JavascriptInterface
 import android.webkit.CookieManager
@@ -34,9 +44,12 @@ import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
 import android.webkit.URLUtil
 import android.webkit.ValueCallback
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
@@ -56,14 +69,19 @@ import androidx.core.view.ViewCompat
 import java.io.File
 import java.io.BufferedInputStream
 import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
 import java.io.PrintWriter
 import java.io.StringWriter
 import java.net.HttpURLConnection
 import java.net.URL
+import java.text.SimpleDateFormat
 import java.util.ArrayDeque
+import java.util.Date
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
+import org.json.JSONArray
 import org.json.JSONObject
 
 class MainActivity : AppCompatActivity() {
@@ -92,7 +110,15 @@ class MainActivity : AppCompatActivity() {
     private lateinit var loadingText: TextView
     private lateinit var fullscreenContainer: FrameLayout
     private var endpointDialog: AlertDialog? = null
+    private var endpointFailureDialog: AlertDialog? = null
+    private var endpointFailureDialogUrl: String? = null
+    private var endpointFailureDialogShown = false
+    private var pendingEndpointFailureUrl: String? = null
     private var httpAuthDialog: AlertDialog? = null
+    private var popupDialog: Dialog? = null
+    private var popupWebView: WebView? = null
+    private var popupUrlText: TextView? = null
+    private var pendingPopupWebView: WebView? = null
     @Volatile
     private var runtimeFailureDialogShown: Boolean = false
     private var pendingFilePathCallback: ValueCallback<Array<Uri>>? = null
@@ -288,6 +314,7 @@ class MainActivity : AppCompatActivity() {
             allowFileAccess = true
             allowContentAccess = true
             mediaPlaybackRequiresUserGesture = false
+            setSupportMultipleWindows(true)
         }
         cachedUserAgent = runCatching { webView.settings.userAgentString }.getOrNull()
         contentRootBasePaddingLeft = contentRoot.paddingLeft
@@ -298,17 +325,41 @@ class MainActivity : AppCompatActivity() {
         webView.addJavascriptInterface(LukerAndroidBridge(), "LukerAndroid")
         webView.webChromeClient = object : WebChromeClient() {
             override fun onConsoleMessage(message: ConsoleMessage?): Boolean {
-                if (message != null) {
-                    val level = message.messageLevel()?.name ?: "LOG"
-                    val source = message.sourceId().orEmpty()
-                    val lineNo = message.lineNumber()
-                    val text = message.message().orEmpty()
-                    LukerDebugTrail.append(
-                        "webconsole",
-                        "$level $source:$lineNo $text",
-                    )
-                }
+                logConsoleMessage(message)
                 return super.onConsoleMessage(message)
+            }
+
+            override fun onCreateWindow(
+                view: WebView?,
+                isDialog: Boolean,
+                isUserGesture: Boolean,
+                resultMsg: Message?,
+            ): Boolean {
+                if (resultMsg == null || !isUserGesture) {
+                    return false
+                }
+                val transport = resultMsg.obj as WebView.WebViewTransport
+                if (isDialog) {
+                    showPopupWindow { popup ->
+                        transport.webView = popup
+                        resultMsg.sendToTarget()
+                    }
+                    return true
+                }
+
+                // A new window request without window features does not carry
+                // its URL into onCreateWindow. Hand the request to a webview
+                // that is not shown yet and decide on its first navigation.
+                pendingPopupWebView?.let { discardPopupWebView(it) }
+                val pending = createPopupWebView(decideFirstNavigation = true)
+                pendingPopupWebView = pending
+                transport.webView = pending
+                resultMsg.sendToTarget()
+                return true
+            }
+
+            override fun onCloseWindow(window: WebView?) {
+                dismissPopupWindow(window)
             }
 
             override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
@@ -394,7 +445,23 @@ class MainActivity : AppCompatActivity() {
             }
         }
         webView.webViewClient = object : WebViewClient() {
-            override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean = false
+            override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                if (request == null || !request.isForMainFrame || request.isRedirect) {
+                    return false
+                }
+                val url = request.url?.toString()
+                if (LukerExternalLinkPolicy.routeTopLevelNavigation(
+                        url,
+                        view?.url,
+                        resolveAppOrigin(),
+                        LukerExternalLinkSettings.openExternally,
+                    ) == LinkRoute.SYSTEM_BROWSER
+                ) {
+                    openInSystemBrowser(url)
+                    return true
+                }
+                return false
+            }
 
             override fun onReceivedHttpAuthRequest(
                 view: WebView?,
@@ -435,10 +502,64 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
+            override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                // A failure dialog belongs to the navigation that produced it.
+                // A new URL dismisses it; the same URL is the failing navigation
+                // itself, whose error callback arrives before this one.
+                val failureUrl = endpointFailureDialogUrl
+                if (failureUrl != null && url != failureUrl) {
+                    endpointFailureDialog?.dismiss()
+                }
+                endpointFailureDialogShown = false
+                // A navigation replaces the document being traced. Finalize off the
+                // UI thread so the trace is flushed and sealed on disk without
+                // blocking WebView callbacks.
+                if (LukerCdpCapture.isTraceRecording()) {
+                    startCaptureThread("luker-trace-finalize") {
+                        val saved = LukerCdpCapture.finalizeTrace()
+                        LukerDebugTrail.append(
+                            "native",
+                            "cdp-capture state=trace-nav-finalize file=${saved?.name ?: "<none>"}",
+                        )
+                        if (saved != null) {
+                            notifyDebugCapture("onCaptureReady", "trace")
+                        }
+                    }
+                }
+            }
+
+            override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: WebResourceError?) {
+                if (request == null || error == null) return
+                if (LukerEndpointFailureClassifier.shouldShowForNetworkError(
+                        error.errorCode,
+                        error.description?.toString(),
+                        request.isForMainFrame,
+                    )
+                ) {
+                    maybeShowEndpointFailure(request.url?.toString())
+                }
+            }
+
+            override fun onReceivedHttpError(
+                view: WebView?,
+                request: WebResourceRequest?,
+                errorResponse: WebResourceResponse?,
+            ) {
+                if (request == null || errorResponse == null) return
+                if (LukerEndpointFailureClassifier.shouldShowForHttpStatus(
+                        errorResponse.statusCode,
+                        request.isForMainFrame,
+                    )
+                ) {
+                    maybeShowEndpointFailure(request.url?.toString())
+                }
+            }
+
             override fun onPageFinished(view: WebView?, url: String?) {
                 recentHttpAuthAttempts.clear()
                 installBlobDownloadBridge()
                 loadingOverlay.visibility = View.GONE
+                window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             }
 
             override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
@@ -455,26 +576,32 @@ class MainActivity : AppCompatActivity() {
                     view?.destroy()
                 }
                 LukerDebugTrail.append("native", "renderProcessGone didCrash=$crashed url=$url")
-                val crash = LukerCrashCapture.captureWebViewCrash(
-                    context = applicationContext,
-                    webViewUrl = url,
-                    didCrash = crashed,
-                    rendererPriorityAtExit = rendererPriority,
-                )
-                val cdpSnapshot = LukerCdpCollector.harvestForCrash(applicationContext)
-                // Go through the shared enrichment helper instead of
-                // duplicating debug-trail + logcat + cdp-snapshot append
-                // logic here — the two paths were drifting.
-                val enriched = LukerCrashCapture.enrichCrashReport(
-                    applicationContext,
-                    crash,
-                    cdpSnapshot?.absolutePath,
-                )
-                window.decorView.post {
-                    if (isFinishing || isDestroyed) {
-                        return@post
+                startCaptureThread("luker-webview-crash") {
+                    val savedTrace = LukerCdpCapture.finalizeTrace()
+                    if (savedTrace != null) {
+                        LukerDebugTrail.append("native", "cdp-capture state=trace-crash-finalize file=${savedTrace.name}")
                     }
-                    showWebViewCrashDialog(enriched.report, enriched.reportFile)
+                    val crash = LukerCrashCapture.captureWebViewCrash(
+                        context = applicationContext,
+                        webViewUrl = url,
+                        didCrash = crashed,
+                        rendererPriorityAtExit = rendererPriority,
+                    )
+                    val cdpSnapshot = LukerCdpCollector.harvestForCrash(applicationContext)
+                    // Go through the shared enrichment helper instead of
+                    // duplicating debug-trail + logcat + cdp-snapshot append
+                    // logic here — the two paths were drifting.
+                    val enriched = LukerCrashCapture.enrichCrashReport(
+                        applicationContext,
+                        crash,
+                        cdpSnapshot?.absolutePath,
+                    )
+                    window.decorView.post {
+                        if (isFinishing || isDestroyed) {
+                            return@post
+                        }
+                        showWebViewCrashDialog(enriched.report, enriched.reportFile)
+                    }
                 }
                 return true
             }
@@ -856,6 +983,11 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
+        fun getSupportedAbis(): String {
+            return JSONArray(Build.SUPPORTED_ABIS.toList()).toString()
+        }
+
+        @JavascriptInterface
         fun installApkFromUrl(downloadUrl: String?, suggestedName: String?) {
             val url = downloadUrl?.trim().orEmpty()
             if (url.isEmpty()) {
@@ -985,6 +1117,115 @@ class MainActivity : AppCompatActivity() {
                 exportAndShareDiagnosticsBundle(R.string.debug_export_share_subject)
             }
         }
+
+        /**
+         * Takes a renderer JS heap snapshot and hands the file to the download
+         * bridge. Returns immediately: the capture runs on its own thread, and
+         * the page is told the outcome through `window.LukerDebugCapture`.
+         * Returns false when a capture is already running.
+         */
+        @JavascriptInterface
+        fun captureHeapSnapshot(): Boolean {
+            if (!LukerCdpCapture.tryBeginHeapCapture()) return false
+            val target = File(captureDir(), "luker-heap-${captureStamp()}.heapsnapshot")
+            startCaptureThread("luker-heap-capture") {
+                try {
+                    LukerCdpCapture.captureHeapSnapshot(Process.myPid(), target)
+                    LukerCdpCapture.endHeapCapture()
+                    enqueueLocalFileRequest(target, target.name, "application/octet-stream")
+                    notifyDebugCapture("onCaptureReady", "heap")
+                } catch (t: Throwable) {
+                    LukerCdpCapture.endHeapCapture()
+                    LukerDebugTrail.append("native", "cdp-capture state=heap-fail err=${t.message ?: t.javaClass.simpleName}")
+                    notifyDebugCapture("onCaptureFailed", "heap", t.message ?: t.javaClass.simpleName)
+                }
+            }
+            return true
+        }
+
+        /** Starts a performance recording. Returns false when one is running. */
+        @JavascriptInterface
+        fun startPerformanceTrace(): Boolean {
+            if (LukerCdpCapture.isTraceRecording()) return false
+            val target = File(captureDir(), "luker-trace-${captureStamp()}.json")
+            startCaptureThread("luker-trace-start") {
+                try {
+                    LukerCdpCapture.startTrace(Process.myPid(), target)
+                    notifyDebugCapture("onCaptureReady", "trace")
+                } catch (t: Throwable) {
+                    LukerDebugTrail.append("native", "cdp-capture state=trace-start-fail err=${t.message ?: t.javaClass.simpleName}")
+                    notifyDebugCapture("onCaptureFailed", "trace", t.message ?: t.javaClass.simpleName)
+                }
+            }
+            return true
+        }
+
+        /**
+         * Ends the recording and hands the trace to the download bridge.
+         * Returns false when nothing is recording.
+         */
+        @JavascriptInterface
+        fun stopPerformanceTrace(): Boolean {
+            if (!LukerCdpCapture.isTraceRecording()) return false
+            startCaptureThread("luker-trace-stop") {
+                try {
+                    val file = LukerCdpCapture.stopTrace()
+                    enqueueLocalFileRequest(file, file.name, "application/json")
+                    notifyDebugCapture("onCaptureReady", "trace")
+                } catch (t: Throwable) {
+                    LukerDebugTrail.append("native", "cdp-capture state=trace-stop-fail err=${t.message ?: t.javaClass.simpleName}")
+                    notifyDebugCapture("onCaptureFailed", "trace", t.message ?: t.javaClass.simpleName)
+                }
+            }
+            return true
+        }
+
+        @JavascriptInterface
+        fun isPerformanceTraceRecording(): Boolean = LukerCdpCapture.isTraceRecording()
+
+        @JavascriptInterface
+        fun setOpenExternalLinksInBrowser(enabled: Boolean) {
+            LukerExternalLinkSettings.setOpenExternally(enabled)
+        }
+
+        @JavascriptInterface
+        fun openEndpointSettings() {
+            runOnUiThread { showEndpointDialog() }
+        }
+
+        @JavascriptInterface
+        fun reloadWebView() {
+            runOnUiThread {
+                if (this@MainActivity::webView.isInitialized) {
+                    webView.reload()
+                }
+            }
+        }
+    }
+
+    private fun captureDir(): File = File(filesDir, LukerCdpCollector.CDP_DIR_NAME)
+
+    private fun captureStamp(): String =
+        SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
+
+    private fun startCaptureThread(name: String, body: () -> Unit) {
+        Thread(body, name).apply { isDaemon = true }.start()
+    }
+
+    /**
+     * Reports a capture outcome to the page. `evaluateJavascript` runs on the
+     * UI thread, so the call is posted there; the page may have navigated away
+     * in the meantime, hence the `window.LukerDebugCapture &&` guard.
+     */
+    private fun notifyDebugCapture(fn: String, kind: String, message: String? = null) {
+        if (!this::webView.isInitialized) return
+        val args = if (message == null) {
+            JSONObject.quote(kind)
+        } else {
+            "${JSONObject.quote(kind)}, ${JSONObject.quote(message)}"
+        }
+        val script = "window.LukerDebugCapture && window.LukerDebugCapture.$fn($args);"
+        webView.post { if (this::webView.isInitialized) webView.evaluateJavascript(script, null) }
     }
 
     private var lastAppliedStatusBarColor: Int? = null
@@ -1659,7 +1900,17 @@ class MainActivity : AppCompatActivity() {
     private fun performStreamDownload(req: StreamRequest, targetUri: Uri) {
         var connection: HttpURLConnection? = null
         try {
+            val localFile = req.localFile
+            if (localFile != null) {
+                performLocalFileDownload(req, localFile, targetUri)
+                return
+            }
+
             val resolvedUrl = req.url
+            if (resolvedUrl == null) {
+                showStreamDownloadFailure(req.fileName, "no url and no local file")
+                return
+            }
 
             connection = (URL(resolvedUrl).openConnection() as HttpURLConnection).apply {
                 connectTimeout = 15000
@@ -1727,25 +1978,10 @@ class MainActivity : AppCompatActivity() {
                 return
             }
             outStream.use { out ->
-                BufferedInputStream(connection.inputStream, 16384).use { input ->
-                    val buffer = ByteArray(16384)
-                    var bytesWritten = 0L
-                    var lastNotifyAtBytes = 0L
-                    var lastNotifyAtMs = System.currentTimeMillis()
-                    while (true) {
-                        val read = input.read(buffer)
-                        if (read <= 0) break
-                        out.write(buffer, 0, read)
-                        bytesWritten += read
-                        val now = System.currentTimeMillis()
-                        if (bytesWritten - lastNotifyAtBytes >= 200 * 1024 || now - lastNotifyAtMs >= 250) {
-                            postStreamProgressNotification(req.fileName, bytesWritten, totalLength)
-                            lastNotifyAtBytes = bytesWritten
-                            lastNotifyAtMs = now
-                        }
+                BufferedInputStream(connection.inputStream, COPY_BUFFER_BYTES).use { input ->
+                    copyWithProgress(input, out, totalLength) { done, total ->
+                        postStreamProgressNotification(req.fileName, done, total)
                     }
-                    out.flush()
-                    postStreamProgressNotification(req.fileName, bytesWritten, totalLength)
                 }
             }
             postStreamSuccessNotification(req.fileName, targetUri, req.mimeType)
@@ -1760,6 +1996,67 @@ class MainActivity : AppCompatActivity() {
             runCatching { connection?.disconnect() }
             synchronized(streamQueueLock) { activeDownloadRequest = null }
             runOnUiThread { pumpStreamQueue() }
+        }
+    }
+
+    /**
+     * Queues a capture artifact for delivery through the same SAF picker and
+     * progress notifications as a stream download. There is no URL to check
+     * for same-origin: the bytes are already local. Callable from any thread —
+     * the picker must be launched on the UI thread.
+     */
+    private fun enqueueLocalFileRequest(file: File, fileName: String, mimeType: String) {
+        val req = StreamRequest(
+            id = UUID.randomUUID().toString(),
+            url = null,
+            method = "GET",
+            headers = emptyMap(),
+            body = null,
+            fileName = sanitizeFileName(fileName),
+            mimeType = mimeType.ifBlank { "application/octet-stream" },
+            localFile = file,
+        )
+        runOnUiThread {
+            synchronized(streamQueueLock) { streamRequestQueue.add(req) }
+            pumpStreamQueue()
+        }
+    }
+
+    /**
+     * Copies an on-device artifact to the user's chosen location. The source
+     * file is deleted only after the success notification, so a failed save
+     * leaves it on disk rather than half-delivered.
+     */
+    private fun performLocalFileDownload(req: StreamRequest, file: File, targetUri: Uri) {
+        if (!file.isFile) {
+            showStreamDownloadFailure(req.fileName, "missing local file ${file.name}")
+            return
+        }
+        val totalLength = file.length()
+        postStreamProgressNotification(req.fileName, 0L, totalLength)
+        val outStream = contentResolver.openOutputStream(targetUri, "w")
+        if (outStream == null) {
+            Log.w(tag, "openOutputStream returned null for $targetUri")
+            showStreamDownloadFailure(req.fileName, "saf open null")
+            return
+        }
+        try {
+            outStream.use { out ->
+                file.inputStream().use { input ->
+                    copyWithProgress(input, out, totalLength) { done, total ->
+                        postStreamProgressNotification(req.fileName, done, total)
+                    }
+                }
+            }
+            postStreamSuccessNotification(req.fileName, targetUri, req.mimeType)
+            runOnUiThread {
+                Toast.makeText(this, getString(R.string.download_saved, req.fileName), Toast.LENGTH_SHORT).show()
+            }
+            file.delete()
+        } catch (t: Throwable) {
+            Log.e(tag, "Local file download failed for ${req.fileName}", t)
+            val reason = "${t.javaClass.simpleName}: ${t.message ?: "no message"}"
+            showStreamDownloadFailure(req.fileName, reason)
         }
     }
 
@@ -2159,11 +2456,255 @@ class MainActivity : AppCompatActivity() {
         dialog.show()
     }
 
+    private fun logConsoleMessage(message: ConsoleMessage?) {
+        if (message == null) {
+            return
+        }
+        val level = message.messageLevel()?.name ?: "LOG"
+        val source = message.sourceId().orEmpty()
+        val lineNo = message.lineNumber()
+        val text = message.message().orEmpty()
+        LukerDebugTrail.append(
+            "webconsole",
+            "$level $source:$lineNo $text",
+        )
+    }
+
+    private fun resolveAppOrigin(): String =
+        LukerExternalLinkPolicy.originOf(LukerEndpointConfig.load(applicationContext).resolveBaseUrl())
+
+    private fun openInSystemBrowser(url: String?) {
+        if (url.isNullOrBlank()) {
+            return
+        }
+        try {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+        } catch (error: ActivityNotFoundException) {
+            Log.e(tag, "No activity can open $url", error)
+            Toast.makeText(this, getString(R.string.no_app_can_open_link), Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    /**
+     * Builds the webview used by the floating window. [decideFirstNavigation]
+     * is set only for the hidden webview that receives a new window request
+     * without window features: that webview's first main frame navigation is
+     * the only place where the request's URL is visible, so it is also the
+     * only navigation the popup routes.
+     */
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun createPopupWebView(decideFirstNavigation: Boolean): WebView {
+        val popup = WebView(this)
+        popup.settings.apply {
+            javaScriptEnabled = true
+            domStorageEnabled = true
+            allowFileAccess = true
+            allowContentAccess = true
+            mediaPlaybackRequiresUserGesture = false
+            setSupportMultipleWindows(true)
+        }
+        popup.webViewClient = object : WebViewClient() {
+            private var awaitingFirstNavigation = decideFirstNavigation
+
+            override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                if (!awaitingFirstNavigation || request == null || !request.isForMainFrame) {
+                    return false
+                }
+                awaitingFirstNavigation = false
+                val url = request.url?.toString()
+                // WebResourceRequest exposes no HTTP method, so a form post that opens a new window is not visible here.
+                if (!request.isRedirect &&
+                    LukerExternalLinkPolicy.routeNewWindow(
+                        url,
+                        hasWindowFeatures = false,
+                        appOrigin = resolveAppOrigin(),
+                        openExternally = LukerExternalLinkSettings.openExternally,
+                    ) == LinkRoute.SYSTEM_BROWSER
+                ) {
+                    openInSystemBrowser(url)
+                    discardPopupWebView(view)
+                    return true
+                }
+                if (view != null) {
+                    showPopupWindow(view)
+                }
+                return false
+            }
+
+            override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                updatePopupUrl(url)
+            }
+
+            override fun onPageFinished(view: WebView?, url: String?) {
+                updatePopupUrl(url)
+            }
+
+            override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
+                val crashed = detail?.didCrash() ?: false
+                val url = runCatching { view?.url }.getOrNull()
+                Log.w(tag, "Popup WebView render process gone (didCrash=$crashed, url=$url)")
+                LukerDebugTrail.append("native", "popup renderProcessGone didCrash=$crashed url=$url")
+                if (view != null && view === popupWebView && popupDialog != null) {
+                    // The dialog's dismiss listener removes and destroys the
+                    // webview, so this path must not destroy it a second time.
+                    (view.parent as? ViewGroup)?.removeView(view)
+                    popupDialog?.dismiss()
+                } else {
+                    discardPopupWebView(view)
+                }
+                return true
+            }
+        }
+        popup.webChromeClient = object : WebChromeClient() {
+            override fun onConsoleMessage(message: ConsoleMessage?): Boolean {
+                logConsoleMessage(message)
+                return super.onConsoleMessage(message)
+            }
+
+            override fun onCloseWindow(window: WebView?) {
+                dismissPopupWindow(window)
+            }
+        }
+        return popup
+    }
+
+    /**
+     * Shows the floating window. [existingWebView] is the hidden webview of a
+     * new window request without window features; without one the window
+     * creates its own. The dialog is shown before [onReady] so a
+     * `WebView.WebViewTransport` is only populated once the popup is part of
+     * the view system.
+     */
+    private fun showPopupWindow(
+        existingWebView: WebView? = null,
+        onReady: (WebView) -> Unit = {},
+    ) {
+        closePopupWindow()
+
+        val popup = existingWebView ?: createPopupWebView(decideFirstNavigation = false)
+        if (pendingPopupWebView === popup) {
+            pendingPopupWebView = null
+        }
+
+        val density = resources.displayMetrics.density
+        val padding = (12 * density).toInt()
+
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(padding, 0, padding, 0)
+        }
+        val urlView = TextView(this).apply {
+            setSingleLine(true)
+            ellipsize = TextUtils.TruncateAt.END
+            textSize = 12f
+            setTextColor(Color.parseColor("#C7CBD6"))
+            text = popup.url.orEmpty()
+        }
+        val closeButton = Button(this).apply {
+            text = "×"
+            textSize = 18f
+            minWidth = 0
+            minimumWidth = 0
+            setPadding(padding, 0, padding, 0)
+            setTextColor(Color.parseColor("#F2F3F7"))
+            setBackgroundColor(Color.TRANSPARENT)
+            setOnClickListener { popupDialog?.dismiss() }
+        }
+        header.addView(
+            urlView,
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f),
+        )
+        header.addView(
+            closeButton,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT),
+        )
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = GradientDrawable().apply {
+                cornerRadius = 12 * density
+                setColor(Color.parseColor("#1E1F24"))
+            }
+        }
+        root.addView(
+            header,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, (44 * density).toInt()),
+        )
+        root.addView(
+            popup,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f),
+        )
+
+        val dialog = Dialog(this)
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
+        dialog.setContentView(root)
+        dialog.window?.apply {
+            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            setDimAmount(0.58f)
+            setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+            setGravity(Gravity.CENTER)
+            val metrics = resources.displayMetrics
+            setLayout(
+                (metrics.widthPixels * 0.85f).toInt(),
+                (metrics.heightPixels * 0.75f).toInt(),
+            )
+        }
+        dialog.setOnDismissListener {
+            if (popupDialog === dialog) {
+                popupDialog = null
+                popupWebView = null
+                popupUrlText = null
+            }
+            (popup.parent as? ViewGroup)?.removeView(popup)
+            popup.destroy()
+        }
+
+        popupDialog = dialog
+        popupWebView = popup
+        popupUrlText = urlView
+        dialog.show()
+        onReady(popup)
+    }
+
+    private fun closePopupWindow() {
+        popupDialog?.dismiss()
+    }
+
+    private fun dismissPopupWindow(window: WebView?) {
+        val popup = popupWebView
+        if (popup == null || window == null || window !== popup) {
+            return
+        }
+        popupDialog?.dismiss()
+    }
+
+    private fun discardPopupWebView(window: WebView?) {
+        if (window == null) {
+            return
+        }
+        if (pendingPopupWebView === window) {
+            pendingPopupWebView = null
+        }
+        (window.parent as? ViewGroup)?.removeView(window)
+        window.destroy()
+    }
+
+    private fun updatePopupUrl(url: String?) {
+        popupUrlText?.text = url.orEmpty()
+    }
+
     private fun bootstrapConfiguredEndpoint() {
+        endpointFailureDialog?.dismiss()
+        endpointFailureDialog = null
+        endpointFailureDialogUrl = null
+        endpointFailureDialogShown = false
+        pendingEndpointFailureUrl = null
         val selection = LukerEndpointConfig.load(applicationContext)
         val bootstrapToken = bootstrapSequence.incrementAndGet()
         runtimeFailureDialogShown = false
         loadingOverlay.visibility = View.VISIBLE
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         LukerEndpointStatusNotification.sync(applicationContext, selection)
 
         if (!selection.usesDefaultLocalRuntime) {
@@ -2203,7 +2744,18 @@ class MainActivity : AppCompatActivity() {
                 if (!isBootstrapCurrent(bootstrapToken)) {
                     return@Thread
                 }
-                val result = LukerRuntimeManager.startIfNeeded(applicationContext)
+                var lastDisplayedPercent = -1
+                val result = LukerRuntimeManager.startIfNeeded(applicationContext) { processed, total ->
+                    if (total <= 0L) return@startIfNeeded
+                    val percent = ((processed * 100L) / total).toInt().coerceIn(0, 100)
+                    if (percent == lastDisplayedPercent) return@startIfNeeded
+                    lastDisplayedPercent = percent
+                    runOnUiThread {
+                        if (isBootstrapCurrent(bootstrapToken) && !isFinishing && !isDestroyed) {
+                            loadingText.text = getString(R.string.loading_runtime_progress, percent)
+                        }
+                    }
+                }
                 if (!result.ok) {
                     if (!isBootstrapCurrent(bootstrapToken)) {
                         return@Thread
@@ -2363,6 +2915,7 @@ class MainActivity : AppCompatActivity() {
                     getString(R.string.endpoint_saved, normalizedEndpoint),
                     Toast.LENGTH_SHORT,
                 ).show()
+                pendingEndpointFailureUrl = null
                 dialog.dismiss()
                 bootstrapConfiguredEndpoint()
             }
@@ -2373,6 +2926,7 @@ class MainActivity : AppCompatActivity() {
                     getString(R.string.endpoint_reset_default_done),
                     Toast.LENGTH_SHORT,
                 ).show()
+                pendingEndpointFailureUrl = null
                 dialog.dismiss()
                 bootstrapConfiguredEndpoint()
             }
@@ -2381,9 +2935,63 @@ class MainActivity : AppCompatActivity() {
             if (endpointDialog === dialog) {
                 endpointDialog = null
             }
+            val pendingFailureUrl = pendingEndpointFailureUrl
+            pendingEndpointFailureUrl = null
+            if (pendingFailureUrl != null && !isFinishing && !isDestroyed) {
+                window.decorView.post { maybeShowEndpointFailure(pendingFailureUrl) }
+            }
         }
 
         endpointDialog = dialog
+        dialog.show()
+    }
+
+    private fun maybeShowEndpointFailure(url: String?) {
+        val failedUrl = url?.trim().orEmpty()
+        if (failedUrl.isEmpty()) {
+            return
+        }
+        if (isFinishing || isDestroyed) {
+            return
+        }
+        if (LukerEndpointConfig.load(applicationContext).usesDefaultLocalRuntime) {
+            return
+        }
+        if (endpointDialog?.isShowing == true) {
+            pendingEndpointFailureUrl = failedUrl
+            return
+        }
+        if (endpointFailureDialog?.isShowing == true || endpointFailureDialogShown) {
+            return
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(R.string.endpoint_failure_title)
+            .setMessage(getString(R.string.endpoint_failure_message, failedUrl))
+            .setPositiveButton(R.string.endpoint_failure_switch) { _, _ ->
+                endpointFailureDialogShown = false
+                showEndpointDialog()
+            }
+            .setNeutralButton(R.string.endpoint_failure_retry) { _, _ ->
+                if (this::webView.isInitialized) {
+                    webView.reload()
+                }
+            }
+            .setNegativeButton(R.string.endpoint_failure_cancel, null)
+            .create()
+        // WebView reports a main-frame HTTP error before onPageStarted for the
+        // same navigation, so the onPageStarted reset cannot re-arm the dialog
+        // for a retry. Dismissing the dialog ends the navigation's failure
+        // report, which is what lets the next attempt show a dialog again.
+        dialog.setOnShowListener { endpointFailureDialogShown = true }
+        dialog.setOnDismissListener {
+            endpointFailureDialogShown = false
+            if (endpointFailureDialog === dialog) {
+                endpointFailureDialog = null
+                endpointFailureDialogUrl = null
+            }
+        }
+        endpointFailureDialog = dialog
+        endpointFailureDialogUrl = failedUrl
         dialog.show()
     }
 
@@ -2402,6 +3010,7 @@ class MainActivity : AppCompatActivity() {
         val reportFile = runCatching { persistRuntimeReport(report) }.getOrNull()
 
         runOnUiThread {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             loadingText.text = getString(R.string.loading_failed_with_reason, safeReason)
             if (runtimeFailureDialogShown) {
                 return@runOnUiThread
@@ -2546,6 +3155,10 @@ class MainActivity : AppCompatActivity() {
         backgroundKeepAliveEnabled = false
         endpointDialog?.dismiss()
         endpointDialog = null
+        popupDialog?.dismiss()
+        popupDialog = null
+        pendingPopupWebView?.destroy()
+        pendingPopupWebView = null
         httpAuthDialog?.cancel()
         httpAuthDialog = null
         pendingFilePathCallback?.onReceiveValue(null)
@@ -2574,11 +3187,58 @@ class MainActivity : AppCompatActivity() {
 
     private data class StreamRequest(
         val id: String,
-        val url: String,
+        val url: String?,
         val method: String,
         val headers: Map<String, String>,
         val body: ByteArray?,
         val fileName: String,
         val mimeType: String,
+        /**
+         * When set, the request copies this local file instead of fetching
+         * [url]. Capture artifacts are already on disk; streaming them back
+         * through a local HTTP endpoint would only add a hop.
+         */
+        val localFile: File? = null,
     )
 }
+
+/**
+ * Streams [input] into [out], reporting progress every 200 KB or 250 ms and
+ * once more when the copy ends. [totalLength] is the expected size, or any
+ * value <= 0 when it is unknown. Returns the number of bytes copied.
+ *
+ * Shared by the HTTP stream download and the local-file download so both
+ * produce the same progress notifications.
+ */
+internal fun copyWithProgress(
+    input: InputStream,
+    out: OutputStream,
+    totalLength: Long,
+    onProgress: (Long, Long) -> Unit,
+): Long {
+    val buffer = ByteArray(COPY_BUFFER_BYTES)
+    var written = 0L
+    var lastNotifyAtBytes = 0L
+    var lastNotifyAtMs = System.currentTimeMillis()
+    while (true) {
+        val read = input.read(buffer)
+        if (read <= 0) break
+        out.write(buffer, 0, read)
+        written += read
+        val now = System.currentTimeMillis()
+        if (written - lastNotifyAtBytes >= PROGRESS_NOTIFY_BYTES ||
+            now - lastNotifyAtMs >= PROGRESS_NOTIFY_INTERVAL_MS
+        ) {
+            onProgress(written, totalLength)
+            lastNotifyAtBytes = written
+            lastNotifyAtMs = now
+        }
+    }
+    out.flush()
+    onProgress(written, totalLength)
+    return written
+}
+
+private const val COPY_BUFFER_BYTES = 16384
+private const val PROGRESS_NOTIFY_BYTES = 200L * 1024
+private const val PROGRESS_NOTIFY_INTERVAL_MS = 250L

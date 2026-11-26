@@ -11,6 +11,7 @@ function fakeCtx({ body = {}, onFetch, secretMap = {}, signal } = {}) {
     const emitted = [];
     const ac = new AbortController();
     const attachedInspections = [];
+    const attachCalls = [];
     return {
         body: {
             model: 'gpt-4o',
@@ -39,7 +40,10 @@ function fakeCtx({ body = {}, onFetch, secretMap = {}, signal } = {}) {
         },
         inspection: {
             start: jest.fn(),
-            attach: jest.fn((url) => attachedInspections.push(url)),
+            attach: jest.fn((...args) => {
+                attachedInspections.push(args[0]);
+                attachCalls.push(args);
+            }),
             fail: jest.fn(),
         },
         emit: {
@@ -51,6 +55,7 @@ function fakeCtx({ body = {}, onFetch, secretMap = {}, signal } = {}) {
         _emitted: emitted,
         _abortController: ac,
         _attachedInspections: attachedInspections,
+        _attachCalls: attachCalls,
     };
 }
 
@@ -229,12 +234,57 @@ describe('dispatchOpenAICompatible', () => {
             const errs = ctx._emitted.filter(e => e.kind === 'error');
             expect(errs).toHaveLength(0);
         });
+
+        test('inspector fingerprint reflects Authorization overridden by custom_include_headers', async () => {
+            const ctx = fakeCtx({
+                body: {
+                    chat_completion_source: CHAT_COMPLETION_SOURCES.CUSTOM,
+                    custom_url: 'http://localhost:5001/v1',
+                    custom_include_headers: 'Authorization: Bearer plugin-proxy-key\n',
+                },
+                secretMap: { api_key_custom: 'c-key' },
+            });
+            await dispatchOpenAICompatible(ctx);
+
+            const [, init] = ctx.fetch.mock.calls[0];
+            expect(init.headers['Authorization']).toBe('Bearer plugin-proxy-key');
+
+            expect(ctx._attachCalls).toHaveLength(1);
+            const [, attachedKey] = ctx._attachCalls[0];
+            expect(attachedKey).toBe('plugin-proxy-key');
+        });
     });
 
     describe('reasoning effort forwarding', () => {
         function wireBody(ctx) {
             return JSON.parse(ctx.fetch.mock.calls[0][1].body);
         }
+
+        test('CUSTOM maps off to none and forwards canonical levels', async () => {
+            const off = fakeCtx({
+                body: { chat_completion_source: CHAT_COMPLETION_SOURCES.CUSTOM, custom_url: 'http://127.0.0.1:8317/v1', model: 'x', reasoning_effort: 'off' },
+                secretMap: { api_key_custom: 'c-key' },
+            });
+            await dispatchOpenAICompatible(off);
+            expect(wireBody(off).reasoning_effort).toBe('none');
+
+            const high = fakeCtx({
+                body: { chat_completion_source: CHAT_COMPLETION_SOURCES.CUSTOM, custom_url: 'http://127.0.0.1:8317/v1', model: 'x', reasoning_effort: 'xhigh' },
+                secretMap: { api_key_custom: 'c-key' },
+            });
+            await dispatchOpenAICompatible(high);
+            expect(wireBody(high).reasoning_effort).toBe('xhigh');
+        });
+
+        test('OPENAI maps off to none and xhigh per model', async () => {
+            const off = fakeCtx({ body: { model: 'gpt-5.4', reasoning_effort: 'off' }, secretMap: { api_key_openai: 'oa-key' } });
+            await dispatchOpenAICompatible(off);
+            expect(wireBody(off).reasoning_effort).toBe('none');
+
+            const xhigh = fakeCtx({ body: { model: 'gpt-5.4', reasoning_effort: 'xhigh' }, secretMap: { api_key_openai: 'oa-key' } });
+            await dispatchOpenAICompatible(xhigh);
+            expect(wireBody(xhigh).reasoning_effort).toBe('xhigh');
+        });
 
         test('CUSTOM forwards resolved effort for non-OpenAI model names', async () => {
             for (const effort of ['minimal', 'low', 'medium', 'high']) {
@@ -324,6 +374,118 @@ describe('dispatchOpenAICompatible', () => {
             });
             await dispatchOpenAICompatible(ctx);
             expect(wireBody(ctx).reasoning_effort).toBeUndefined();
+        });
+    });
+
+    describe('passthrough aggregator reasoning mapping', () => {
+        function wireBody(ctx) {
+            return JSON.parse(ctx.fetch.mock.calls[0][1].body);
+        }
+        function providerCtx(source, secretMap, extra = {}) {
+            return fakeCtx({ body: { chat_completion_source: source, ...extra }, secretMap });
+        }
+
+        test('PERPLEXITY off→none, high→high, auto omitted', async () => {
+            const off = providerCtx(CHAT_COMPLETION_SOURCES.PERPLEXITY, { api_key_perplexity: 'pk' }, { reasoning_effort: 'off' });
+            await dispatchOpenAICompatible(off);
+            expect(wireBody(off).reasoning_effort).toBe('none');
+
+            const high = providerCtx(CHAT_COMPLETION_SOURCES.PERPLEXITY, { api_key_perplexity: 'pk' }, { reasoning_effort: 'high' });
+            await dispatchOpenAICompatible(high);
+            expect(wireBody(high).reasoning_effort).toBe('high');
+
+            const auto = providerCtx(CHAT_COMPLETION_SOURCES.PERPLEXITY, { api_key_perplexity: 'pk' }, { reasoning_effort: 'auto' });
+            await dispatchOpenAICompatible(auto);
+            expect(wireBody(auto).reasoning_effort).toBeUndefined();
+        });
+
+        test('FIREWORKS off→none, high→high, auto omitted', async () => {
+            const off = providerCtx(CHAT_COMPLETION_SOURCES.FIREWORKS, { api_key_fireworks: 'fk' }, { reasoning_effort: 'off' });
+            await dispatchOpenAICompatible(off);
+            expect(wireBody(off).reasoning_effort).toBe('none');
+
+            const high = providerCtx(CHAT_COMPLETION_SOURCES.FIREWORKS, { api_key_fireworks: 'fk' }, { reasoning_effort: 'high' });
+            await dispatchOpenAICompatible(high);
+            expect(wireBody(high).reasoning_effort).toBe('high');
+
+            const auto = providerCtx(CHAT_COMPLETION_SOURCES.FIREWORKS, { api_key_fireworks: 'fk' }, { reasoning_effort: 'auto' });
+            await dispatchOpenAICompatible(auto);
+            expect(wireBody(auto).reasoning_effort).toBeUndefined();
+        });
+
+        test('NANOGPT maps effort and include_reasoning to the reasoning object', async () => {
+            const off = providerCtx(CHAT_COMPLETION_SOURCES.NANOGPT, { api_key_nanogpt: 'nk' }, { reasoning_effort: 'off', include_reasoning: true });
+            await dispatchOpenAICompatible(off);
+            expect(wireBody(off).reasoning).toEqual({ effort: 'none' });
+
+            const high = providerCtx(CHAT_COMPLETION_SOURCES.NANOGPT, { api_key_nanogpt: 'nk' }, { reasoning_effort: 'high', include_reasoning: true });
+            await dispatchOpenAICompatible(high);
+            expect(wireBody(high).reasoning).toEqual({ effort: 'high' });
+
+            const auto = providerCtx(CHAT_COMPLETION_SOURCES.NANOGPT, { api_key_nanogpt: 'nk' }, { reasoning_effort: 'auto', include_reasoning: true });
+            await dispatchOpenAICompatible(auto);
+            expect(wireBody(auto).reasoning).toBeUndefined();
+
+            const excluded = providerCtx(CHAT_COMPLETION_SOURCES.NANOGPT, { api_key_nanogpt: 'nk' }, { reasoning_effort: 'high', include_reasoning: false });
+            await dispatchOpenAICompatible(excluded);
+            expect(wireBody(excluded).reasoning.exclude).toBe(true);
+        });
+
+        test('POLLINATIONS off→none, high→high, auto omitted (authenticated branch)', async () => {
+            const off = providerCtx(CHAT_COMPLETION_SOURCES.POLLINATIONS, { api_key_pollinations: 'pk' }, { reasoning_effort: 'off' });
+            await dispatchOpenAICompatible(off);
+            expect(wireBody(off).reasoning_effort).toBe('none');
+
+            const high = providerCtx(CHAT_COMPLETION_SOURCES.POLLINATIONS, { api_key_pollinations: 'pk' }, { reasoning_effort: 'high' });
+            await dispatchOpenAICompatible(high);
+            expect(wireBody(high).reasoning_effort).toBe('high');
+
+            const auto = providerCtx(CHAT_COMPLETION_SOURCES.POLLINATIONS, { api_key_pollinations: 'pk' }, { reasoning_effort: 'auto' });
+            await dispatchOpenAICompatible(auto);
+            expect(wireBody(auto).reasoning_effort).toBeUndefined();
+        });
+
+        test('WORKERS_AI off→none, high→high, auto omitted', async () => {
+            const base = { workers_ai_account_id: 'acct-1' };
+            const off = providerCtx(CHAT_COMPLETION_SOURCES.WORKERS_AI, { api_key_workers_ai: 'wk' }, { ...base, reasoning_effort: 'off' });
+            await dispatchOpenAICompatible(off);
+            expect(wireBody(off).reasoning_effort).toBe('none');
+
+            const high = providerCtx(CHAT_COMPLETION_SOURCES.WORKERS_AI, { api_key_workers_ai: 'wk' }, { ...base, reasoning_effort: 'high' });
+            await dispatchOpenAICompatible(high);
+            expect(wireBody(high).reasoning_effort).toBe('high');
+
+            const auto = providerCtx(CHAT_COMPLETION_SOURCES.WORKERS_AI, { api_key_workers_ai: 'wk' }, { ...base, reasoning_effort: 'auto' });
+            await dispatchOpenAICompatible(auto);
+            expect(wireBody(auto).reasoning_effort).toBeUndefined();
+        });
+
+        test('GROQ off→reasoning_format hidden, high→reasoning_effort, auto omitted', async () => {
+            const off = providerCtx(CHAT_COMPLETION_SOURCES.GROQ, { api_key_groq: 'gk' }, { reasoning_effort: 'off' });
+            await dispatchOpenAICompatible(off);
+            expect(wireBody(off).reasoning_format).toBe('hidden');
+            expect(wireBody(off).reasoning_effort).toBeUndefined();
+
+            const high = providerCtx(CHAT_COMPLETION_SOURCES.GROQ, { api_key_groq: 'gk' }, { model: 'qwen/qwen3-32b', reasoning_effort: 'high' });
+            await dispatchOpenAICompatible(high);
+            expect(wireBody(high).reasoning_effort).toBe('high');
+            expect(wireBody(high).reasoning_format).toBeUndefined();
+
+            const auto = providerCtx(CHAT_COMPLETION_SOURCES.GROQ, { api_key_groq: 'gk' }, { reasoning_effort: 'auto' });
+            await dispatchOpenAICompatible(auto);
+            expect(wireBody(auto).reasoning_effort).toBeUndefined();
+            expect(wireBody(auto).reasoning_format).toBeUndefined();
+        });
+
+        test('GROQ drops reasoning params on models outside the Qwen3 / GPT-OSS families', async () => {
+            const llama = providerCtx(CHAT_COMPLETION_SOURCES.GROQ, { api_key_groq: 'gk' }, { model: 'llama-3.3-70b-versatile', reasoning_effort: 'high' });
+            await dispatchOpenAICompatible(llama);
+            expect(wireBody(llama).reasoning_effort).toBeUndefined();
+
+            const gptOss = providerCtx(CHAT_COMPLETION_SOURCES.GROQ, { api_key_groq: 'gk' }, { model: 'openai/gpt-oss-120b', reasoning_effort: 'off' });
+            await dispatchOpenAICompatible(gptOss);
+            expect(wireBody(gptOss).reasoning_format).toBeUndefined();
+            expect(wireBody(gptOss).reasoning_effort).toBeUndefined();
         });
     });
 
@@ -842,29 +1004,33 @@ describe('dispatchOpenAICompatible', () => {
                 expect(wireBody(k27Ctx).thinking).toEqual({ type: 'enabled' });
             });
 
-            test('kimi-k3 maps ST efforts: min/low→low, medium/high→high, max→max, auto omitted', async () => {
+            test('kimi-k3 maps canonical efforts: minimal/low→low, medium/high/xhigh→high, max→max, off/auto omitted', async () => {
                 for (const [effort, expected] of [
-                    ['min', 'low'], ['low', 'low'],
+                    ['minimal', 'low'], ['low', 'low'],
                     ['medium', 'high'], ['high', 'high'],
-                    ['max', 'max'],
+                    ['xhigh', 'high'], ['max', 'max'],
                 ]) {
                     const ctx = moonshotCtx({ model: 'kimi-k3', reasoning_effort: effort });
                     await dispatchOpenAICompatible(ctx);
                     expect(wireBody(ctx).reasoning_effort).toBe(expected);
                 }
-                const autoCtx = moonshotCtx({ model: 'kimi-k3', reasoning_effort: 'auto' });
-                await dispatchOpenAICompatible(autoCtx);
-                expect(wireBody(autoCtx).reasoning_effort).toBeUndefined();
+                for (const effort of ['auto', 'off']) {
+                    const ctx = moonshotCtx({ model: 'kimi-k3', reasoning_effort: effort });
+                    await dispatchOpenAICompatible(ctx);
+                    expect(wireBody(ctx).reasoning_effort).toBeUndefined();
+                }
             });
 
-            test('kimi-k2.6 maps min→disabled, other efforts→enabled, absent/auto→server default', async () => {
-                const disabledCtx = moonshotCtx({ model: 'kimi-k2.6', reasoning_effort: 'min' });
+            test('kimi-k2.6 maps off→disabled, other efforts→enabled, absent/auto→enabled', async () => {
+                const disabledCtx = moonshotCtx({ model: 'kimi-k2.6', reasoning_effort: 'off' });
                 await dispatchOpenAICompatible(disabledCtx);
                 expect(wireBody(disabledCtx).thinking).toEqual({ type: 'disabled', keep: 'all' });
 
-                const enabledCtx = moonshotCtx({ model: 'kimi-k2.6', reasoning_effort: 'high' });
-                await dispatchOpenAICompatible(enabledCtx);
-                expect(wireBody(enabledCtx).thinking).toEqual({ type: 'enabled', keep: 'all' });
+                for (const effort of ['minimal', 'low', 'medium', 'high', 'xhigh', 'max']) {
+                    const enabledCtx = moonshotCtx({ model: 'kimi-k2.6', reasoning_effort: effort });
+                    await dispatchOpenAICompatible(enabledCtx);
+                    expect(wireBody(enabledCtx).thinking).toEqual({ type: 'enabled', keep: 'all' });
+                }
 
                 const autoCtx = moonshotCtx({ model: 'kimi-k2.6', reasoning_effort: 'auto' });
                 await dispatchOpenAICompatible(autoCtx);
@@ -875,14 +1041,20 @@ describe('dispatchOpenAICompatible', () => {
                 expect(wireBody(absentCtx).thinking).toEqual({ type: 'enabled', keep: 'all' });
             });
 
-            test('kimi-k2.7-code always sends thinking enabled regardless of effort', async () => {
-                const withEffort = moonshotCtx({ model: 'kimi-k2.7-code', reasoning_effort: 'auto' });
-                await dispatchOpenAICompatible(withEffort);
-                expect(wireBody(withEffort).thinking).toEqual({ type: 'enabled' });
+            test('kimi-k2.7-code sends thinking enabled for auto/levels, nothing for off', async () => {
+                for (const effort of ['auto', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']) {
+                    const withEffort = moonshotCtx({ model: 'kimi-k2.7-code', reasoning_effort: effort });
+                    await dispatchOpenAICompatible(withEffort);
+                    expect(wireBody(withEffort).thinking).toEqual({ type: 'enabled' });
+                }
 
                 const withoutEffort = moonshotCtx({ model: 'kimi-k2.7-code' });
                 await dispatchOpenAICompatible(withoutEffort);
                 expect(wireBody(withoutEffort).thinking).toEqual({ type: 'enabled' });
+
+                const offCtx = moonshotCtx({ model: 'kimi-k2.7-code', reasoning_effort: 'off' });
+                await dispatchOpenAICompatible(offCtx);
+                expect(wireBody(offCtx).thinking).toBeUndefined();
             });
 
             test('unknown/non-kimi-thinking model gets no reasoning params', async () => {
@@ -939,6 +1111,72 @@ describe('dispatchOpenAICompatible', () => {
             expect(String(url2)).toBe('https://api.siliconflow.cn/v1/chat/completions');
         });
 
+        test('ZAI reasoning_effort toggles thinking and forwards the level, auto omitted', async () => {
+            const offCtx = fakeCtx({
+                body: { chat_completion_source: CHAT_COMPLETION_SOURCES.ZAI, reasoning_effort: 'off' },
+                secretMap: { api_key_zai: 'zk' },
+            });
+            await dispatchOpenAICompatible(offCtx);
+            const offBody = JSON.parse(offCtx.fetch.mock.calls[0][1].body);
+            expect(offBody.thinking).toEqual({ type: 'disabled' });
+            expect(offBody.reasoning_effort).toBeUndefined();
+
+            const highCtx = fakeCtx({
+                body: { chat_completion_source: CHAT_COMPLETION_SOURCES.ZAI, reasoning_effort: 'high' },
+                secretMap: { api_key_zai: 'zk' },
+            });
+            await dispatchOpenAICompatible(highCtx);
+            const highBody = JSON.parse(highCtx.fetch.mock.calls[0][1].body);
+            expect(highBody.thinking).toEqual({ type: 'enabled' });
+            expect(highBody.reasoning_effort).toBe('high');
+
+            const lowCtx = fakeCtx({
+                body: { chat_completion_source: CHAT_COMPLETION_SOURCES.ZAI, reasoning_effort: 'low' },
+                secretMap: { api_key_zai: 'zk' },
+            });
+            await dispatchOpenAICompatible(lowCtx);
+            expect(JSON.parse(lowCtx.fetch.mock.calls[0][1].body).reasoning_effort).toBe('low');
+
+            const maxCtx = fakeCtx({
+                body: { chat_completion_source: CHAT_COMPLETION_SOURCES.ZAI, reasoning_effort: 'max' },
+                secretMap: { api_key_zai: 'zk' },
+            });
+            await dispatchOpenAICompatible(maxCtx);
+            expect(JSON.parse(maxCtx.fetch.mock.calls[0][1].body).reasoning_effort).toBe('max');
+
+            const autoCtx = fakeCtx({
+                body: { chat_completion_source: CHAT_COMPLETION_SOURCES.ZAI, reasoning_effort: 'auto' },
+                secretMap: { api_key_zai: 'zk' },
+            });
+            await dispatchOpenAICompatible(autoCtx);
+            const autoBody = JSON.parse(autoCtx.fetch.mock.calls[0][1].body);
+            expect(autoBody.thinking).toBeUndefined();
+            expect(autoBody.reasoning_effort).toBeUndefined();
+        });
+
+        test('SILICONFLOW reasoning_effort toggles enable_thinking, auto omitted', async () => {
+            const offCtx = fakeCtx({
+                body: { chat_completion_source: CHAT_COMPLETION_SOURCES.SILICONFLOW, reasoning_effort: 'off' },
+                secretMap: { api_key_siliconflow: 'sk' },
+            });
+            await dispatchOpenAICompatible(offCtx);
+            expect(JSON.parse(offCtx.fetch.mock.calls[0][1].body).enable_thinking).toBe(false);
+
+            const highCtx = fakeCtx({
+                body: { chat_completion_source: CHAT_COMPLETION_SOURCES.SILICONFLOW, reasoning_effort: 'high' },
+                secretMap: { api_key_siliconflow: 'sk' },
+            });
+            await dispatchOpenAICompatible(highCtx);
+            expect(JSON.parse(highCtx.fetch.mock.calls[0][1].body).enable_thinking).toBe(true);
+
+            const autoCtx = fakeCtx({
+                body: { chat_completion_source: CHAT_COMPLETION_SOURCES.SILICONFLOW, reasoning_effort: 'auto' },
+                secretMap: { api_key_siliconflow: 'sk' },
+            });
+            await dispatchOpenAICompatible(autoCtx);
+            expect(JSON.parse(autoCtx.fetch.mock.calls[0][1].body).enable_thinking).toBeUndefined();
+        });
+
         test('OPENROUTER (URL, OPENROUTER_HEADERS present, transforms honored)', async () => {
             const ctx = fakeCtx({
                 body: {
@@ -956,6 +1194,104 @@ describe('dispatchOpenAICompatible', () => {
             expect(init.headers['HTTP-Referer'] || init.headers['X-Title']).toBeDefined();
             const parsed = JSON.parse(init.body);
             expect(parsed.transforms).toEqual([]);
+        });
+
+        test('OPENAI streaming chat sets stream_options.include_usage=true; gpt-6.1-sol maps off->low and rejects Chat tools', async () => {
+            const streamCtx = fakeCtx({
+                body: { model: 'gpt-5.4', stream: true },
+                secretMap: { api_key_openai: 'oa-key' },
+                onFetch: jest.fn(async () => new Response('data: [DONE]\n\n', {
+                    status: 200,
+                    headers: { 'content-type': 'text/event-stream' },
+                })),
+            });
+            await dispatchOpenAICompatible(streamCtx);
+            const streamSent = JSON.parse(streamCtx.fetch.mock.calls[0][1].body);
+            expect(streamSent.stream_options).toEqual({ include_usage: true });
+
+            const solEffortCtx = fakeCtx({
+                body: { model: 'gpt-6.1-sol', reasoning_effort: 'off' },
+                secretMap: { api_key_openai: 'oa-key' },
+            });
+            await dispatchOpenAICompatible(solEffortCtx);
+            const solSent = JSON.parse(solEffortCtx.fetch.mock.calls[0][1].body);
+            expect(solSent.reasoning_effort).toBe('low');
+
+            for (const model of ['gpt-6-astra', 'gpt-6.1-sol']) {
+                const conflictCtx = fakeCtx({
+                    body: {
+                        model,
+                        tools: [{ type: 'function', function: { name: 'lookup', parameters: { type: 'object' } } }],
+                    },
+                    secretMap: { api_key_openai: 'oa-key' },
+                });
+                await dispatchOpenAICompatible(conflictCtx);
+                expect(conflictCtx.fetch).not.toHaveBeenCalled();
+                expect(conflictCtx._emitted.find(e => e.kind === 'head')?.data.status).toBe(400);
+                const payload = JSON.parse(new TextDecoder().decode(conflictCtx._emitted.find(e => e.kind === 'chunk').data));
+                expect(payload.error.code).toBe('openai_chat_tools_require_responses');
+                expect(payload.error.non_retryable).toBe(true);
+            }
+        });
+
+        test('strips internal cross-protocol replay metadata fields from outgoing Chat Completions messages', async () => {
+            const ctx = fakeCtx({
+                body: {
+                    model: 'gpt-4o',
+                    messages: [
+                        { role: 'user', content: 'hi' },
+                        {
+                            role: 'assistant',
+                            content: 'hello',
+                            native_parts: [{ text: 'hello' }],
+                            native_content_blocks: [{ type: 'text', text: 'hello' }],
+                            responses_output_items: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'hello' }] }],
+                            reasoning_blocks: [{ type: 'thinking', thinking: 't', signature: 's' }],
+                        },
+                    ],
+                },
+                secretMap: { api_key_openai: 'oa-key' },
+            });
+            await dispatchOpenAICompatible(ctx);
+            const sent = JSON.parse(ctx.fetch.mock.calls[0][1].body);
+            const assistant = sent.messages[1];
+            expect(assistant.native_parts).toBeUndefined();
+            expect(assistant.native_content_blocks).toBeUndefined();
+            expect(assistant.responses_output_items).toBeUndefined();
+            expect(assistant.reasoning_blocks).toBeUndefined();
+        });
+
+        test('PERPLEXITY strips foreign replay fields before strict role-alternation merging', async () => {
+            const ctx = fakeCtx({
+                body: {
+                    chat_completion_source: CHAT_COMPLETION_SOURCES.PERPLEXITY,
+                    model: 'sonar',
+                    messages: [
+                        { role: 'user', content: 'start' },
+                        {
+                            role: 'assistant',
+                            content: 'first part',
+                            native_content_blocks: [{ type: 'text', text: 'first part' }],
+                            reasoning_blocks: [{ type: 'thinking', thinking: 't1', signature: 's1' }],
+                        },
+                        {
+                            role: 'assistant',
+                            content: 'second part',
+                            native_parts: [{ text: 'second part' }],
+                            responses_output_items: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'second part' }] }],
+                        },
+                        { role: 'user', content: 'follow up' },
+                    ],
+                },
+                secretMap: { api_key_perplexity: 'pk' },
+            });
+            await dispatchOpenAICompatible(ctx);
+            const sent = JSON.parse(ctx.fetch.mock.calls[0][1].body);
+            expect(sent.messages).toEqual([
+                { role: 'user', content: 'start' },
+                { role: 'assistant', content: 'first part\n\nsecond part' },
+                { role: 'user', content: 'follow up' },
+            ]);
         });
     });
 });

@@ -15,6 +15,9 @@
 [![License](https://img.shields.io/github/license/funnycups/Luker.svg?style=flat)](../LICENSE)
 [![Docs](https://img.shields.io/badge/docs-luker.cups.moe-orange?style=flat)](https://luker.cups.moe)
 [![Android APK](https://img.shields.io/badge/download-Android%20APK-3ddc84?style=flat&logo=android&logoColor=white)](https://github.com/funnycups/Luker/releases)
+[![HarmonyOS HAP](https://img.shields.io/badge/build-HarmonyOS%20HAP-000000?style=flat)](https://luker.cups.moe/guide/harmonyos)
+[![iOS IPA](https://img.shields.io/badge/download-iOS%20IPA-000000?style=flat&logo=apple&logoColor=white)](https://github.com/funnycups/Luker/releases)
+[![Desktop app](https://img.shields.io/badge/download-Windows%2C%20macOS%20%26%20Linux-0078d4?style=flat)](https://luker.cups.moe/guide/desktop)
 
 </div>
 
@@ -29,11 +32,17 @@ Luker は次世代のロールプレイチャットプラットフォームで�
 
 ## Luker とは
 
-Luker は大規模言語モデルとのロールプレイのために専用設計された環境です。グラフベースの長期記憶、再利用できるスキルライブラリを備えたマルチエージェント場面プランナー、AI 支援のキャラクターカードスタジオ、Preset Assistant、ネイティブな LAN Sync、そしてバックエンド全体をスマートフォン上で動かせる本物の Android アプリを搭載。すべてが 1 回のインストールに収まっており、サードパーティの拡張機能は必要ありません。
+Luker は大規模言語モデルとのロールプレイのために専用設計された環境です。統合ワークベンチ（`Alt+W`）、グラフベースの長期記憶、再利用できるスキルライブラリとライブ実行パネルを備えたマルチエージェント場面プランナー、AI 支援のキャラクターカードスタジオ、Preset Assistant、ネイティブな LAN Sync、そしてバックエンド全体をスマートフォン上で動かせる本物の Android アプリを搭載。すべてが 1 回のインストールに収まっており、サードパーティの拡張機能は必要ありません。
 
 Luker は [SillyTavern](https://github.com/SillyTavern/SillyTavern) をベースに構築されており、SillyTavern との **100% のデータ互換性**を保っています。キャラクターカード、ワールド情報、プリセット、チャットは双方向にそのまま移行でき、移行コストはゼロです。
 
 ## ハイライト
+
+### Workbench — 1 つのウィンドウで診断と対話型チューニング
+
+`Alt+W`、ワンドメニュー、または右下のエントリーピルから **Workbench** を開くと、プロンプトのトークン内訳やローカルの健全性チェック、読み取り専用の診断 Q&A を確認できるほか、プリセット・キャラクターカード・ワールド情報・記憶構造・オーケストレーター構成を diff レビューとロールバック付きで対話的に調整できます。
+
+→ [Workbench のドキュメント](https://luker.cups.moe/features/workbench)
 
 ### Memory Graph — キャラクターが本当に覚えている
 
@@ -55,13 +64,13 @@ Luker は [SillyTavern](https://github.com/SillyTavern/SillyTavern) をベース
 
 エージェントが必要なときに読み込む、再利用可能な知識パックです。執筆ルール、口調の取り決め、決まり文句を避けるためのチェックリストなど。フォーマットは Anthropic の Claude Skills と互換性があります。オーケストレーターのデフォルト Director プロファイルにはスキルが同梱されており、スキルはキャラクターカードやプリセットに添えて配布することもできます。
 
-<img alt="インストール済みスキルと同梱スキルを表示したスキルマネージャー" src="https://raw.githubusercontent.com/funnycups/Luker/release/docs/public/_screenshots/skills/manager-installed-tab.png" width="720">
+<img alt="インストール済みスキルと同梱スキルを表示したスキルマネージャー" src="https://raw.githubusercontent.com/funnycups/Luker/release/docs/public/images/skills/manager-installed-tab.png" width="720">
 
 → [Skills のドキュメント](https://luker.cups.moe/features/skills/)
 
 ### CardApp Studio と AI Card Editor — AI と話しながらカードを編集する
 
-CodeMirror-6 エディター、AI チャットパネル、そして変更を diff で一つずつ承認できる仕組みを備えた、キャラクターカード用のフル IDE です。通常のカードはポップアップエディターで開きますが、**CardApp**（カード内に埋め込まれたミニアプリ）を持つカードは、ファイルツリー、ライブプレビュー、履歴を備えたフル機能の Studio で開きます。
+**Workbench** 内でキャラクターカードやワールド情報を AI と対話しながら直接編集できるほか、**CardApp**（カード内に埋め込まれたミニアプリ）を含むカード向けには CodeMirror-6 エディター、AI チャットパネル、ファイルツリー、ライブプレビュー、履歴を備えたフル IDE の **CardApp Studio** を利用できます。変更はすべて diff で一つずつ承認できます。
 
 ![CardApp Studio のデモ](https://raw.githubusercontent.com/funnycups/Luker/release/docs/public/images/branding/cardapp-studio-demo.gif)
 
@@ -69,7 +78,7 @@ CodeMirror-6 エディター、AI チャットパネル、そして変更を dif
 
 ### Preset Assistant — 説明からプリセットを構築する
 
-チャット補完プリセットに何をさせたいかをアシスタントに伝えてください。あとは diff を重ねながら、納得のいくまであなたと一緒にプリセットを練り上げます — パラメータを読み、プロンプト項目を編集し、参照プリセットと比較しながら進みます。同じワークフローはオーケストレーターのプリセットにも使えます。
+**Workbench → AI iteration → Preset**（またはプリセットツールバーのワンドアイコン）から、チャット補完プリセットに何をさせたいかをアシスタントに伝えてください。パラメータの読み取り、プロンプト項目の編集、参照プリセットとの比較、再利用可能なスキルの抽出まで、diff を確認しながらあなたと一緒にプリセットを練り上げます。
 
 <img alt="Preset Assistant" src="https://raw.githubusercontent.com/funnycups/Luker/release/docs/public/images/preset-assistant/cpa-overview.png" width="720">
 
@@ -82,6 +91,28 @@ Luker のバックエンドは Android アプリの*中*で動きます。APK �
 ![Android APK のデモ](https://raw.githubusercontent.com/funnycups/Luker/release/docs/public/images/branding/android-apk-demo.gif)
 
 → [Android アプリガイド](https://luker.cups.moe/guide/android)
+
+### ネイティブ HarmonyOS アプリ — プラットフォーム全体を端末に
+
+Luker のバックエンドは HarmonyOS アプリの*中*でも動きます。DevEco Studio でソースから HAP をビルドし、ご自身の Huawei 開発者アカウントで署名してインストールすれば、1 台の端末で完全なサーバーと UI が動作します。ターミナルツールも、手動での Node インストールも不要です。
+
+![HarmonyOS のデモ](https://raw.githubusercontent.com/funnycups/Luker/release/docs/public/images/branding/harmonyos-demo.gif)
+
+→ [HarmonyOS アプリガイド](https://luker.cups.moe/guide/harmonyos)
+
+### ネイティブ iOS アプリ — プラットフォーム全体を iPhone と iPad に
+
+Luker のバックエンドは iOS アプリの*中*でも動きます。署名されていない IPA をインストールし、AltStore または SideStore でご自身の Apple ID を使って署名すれば、1 台の端末で完全なサーバーと UI が動作します。ターミナルも、手動での Node インストールも、ポート転送も不要です。
+
+![iOS のデモ](https://raw.githubusercontent.com/funnycups/Luker/release/docs/public/images/branding/ios-demo.gif)
+
+→ [iOS アプリガイド](https://luker.cups.moe/guide/ios)
+
+### ネイティブデスクトップアプリ — Windows、macOS、Linux
+
+Luker のバックエンドはパッケージ化されたデスクトップアプリの*中*でも動きます。Releases からお使いのプラットフォーム向けのインストーラーまたはアーカイブを入手して開き、macOS と Windows では初回起動時のセキュリティ警告を許可すれば、完全なサーバーと UI がネイティブウィンドウで動作します。ターミナルも、手動での Node インストールも、ポートフォワーディングも不要です。
+
+→ [デスクトップアプリガイド](https://luker.cups.moe/guide/desktop)
 
 ### Search Tools — キャラクターが Web を検索できる
 
@@ -99,7 +130,7 @@ Luker のバックエンドは Android アプリの*中*で動きます。APK �
 
 長いチャットを任意のターンで分割したり、チャットを結合したりできます。分岐履歴は一貫したまま保たれます。場面が収拾つかなくなって、残りを失わずに面白い部分だけを分岐させたいときに便利です。
 
-<img alt="チャットの結合と分割" src="https://raw.githubusercontent.com/funnycups/Luker/release/docs/public/screenshots/chat-merge-split/07-split-dialog-three-segments.png" width="720">
+<img alt="チャットの結合と分割" src="https://raw.githubusercontent.com/funnycups/Luker/release/docs/public/images/chat-merge-split/07-split-dialog-three-segments.png" width="720">
 
 → [チャット管理](https://luker.cups.moe/basics/chat-management)
 
@@ -107,7 +138,7 @@ Luker のバックエンドは Android アプリの*中*で動きます。APK �
 
 TTS を有効にすると、返信内の引用されたセリフをそれぞれの話者の声で再生できます。バックグラウンド処理がセリフの話者を割り出します — 検出された NPC はボイスマップに自動で追加され、あらかじめ登録しておいた名前は最初の再生から認識されます。
 
-<img alt="チャットメッセージ内のセリフの再生ボタン" src="https://raw.githubusercontent.com/funnycups/Luker/release/docs/public/screenshots/tts-npc-attribution/03-inline-buttons-zoom.png" width="678">
+<img alt="チャットメッセージ内のセリフの再生ボタン" src="https://raw.githubusercontent.com/funnycups/Luker/release/docs/public/images/tts-npc-attribution/03-inline-buttons-zoom.png" width="678">
 
 → [TTS による NPC セリフの話者割り当て](https://luker.cups.moe/features/tts-npc-attribution)
 
@@ -123,7 +154,7 @@ SillyTavern では API 接続とチャット補完プリセットが一体で動
 
 ---
 
-その仕上げとして、プリセットやプロンプトのグループ化、チャットごとのペルソナロック、元に戻すトースト、どのワールド情報エントリがなぜ発火したかのトレース、各プロバイダーからライブで取得するモデルリストなど、小さな便利機能が数多く揃っています。これらについては[ドキュメント](https://luker.cups.moe)を参照してください。
+その仕上げとして、プリセットやプロンプトのグループ化、キャラクターカードに同梱されるペルソナ、元に戻すトースト、どのワールド情報エントリがなぜ発火したかのトレース、各プロバイダーからライブで取得するモデルリストなど、小さな便利機能が数多く揃っています。これらについては[ドキュメント](https://luker.cups.moe)を参照してください。
 
 ## スクリーンショット
 
@@ -141,7 +172,9 @@ SillyTavern では API 接続とチャット補完プリセットが一体で動
 ## はじめに
 
 - **デスクトップ（Node.js）** — `git clone https://github.com/funnycups/Luker.git && cd Luker && npm install && node server.js`。Node.js 24 以降が必要です。→ [はじめに](https://luker.cups.moe/guide/getting-started)
+- **デスクトップアプリ** — Releases ページからお使いのプラットフォーム向けのインストーラーまたはアーカイブを入手してインストールしてください。→ [デスクトップアプリガイド](https://luker.cups.moe/guide/desktop)
 - **Android APK** — [Releases](https://github.com/funnycups/Luker/releases) ページから最新の署名済み APK を入手してインストールしてください。→ [Android アプリガイド](https://luker.cups.moe/guide/android)
+- **HarmonyOS HAP** — ソースから未署名 HAP をビルドし、ご自身の Huawei 開発者アカウントで署名してインストールしてください。→ [HarmonyOS アプリガイド](https://luker.cups.moe/guide/harmonyos)
 - **Docker** — リポジトリルートにある compose ファイルを使って `docker compose up`。→ [はじめに](https://luker.cups.moe/guide/getting-started)
 
 ## SillyTavern からの移行

@@ -17,25 +17,23 @@
 //      collide with the imported ones. We assert this via the Layer-1
 //      read API on the post-import store.
 
-import { test, expect } from '@playwright/test';
-import { writeFileSync, mkdtempSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { test, expect } from '../../harness/playwright.js';
+import { writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { startServer, tearDownServer } from '../_lib/server.js';
+import { startServer } from '../../harness/server.js';
 import { startMockLLM } from '../_lib/mockLLM.js';
 import { bootstrapCustomBackend, appendConnectionProfile, markOnboarded } from '../_lib/fixtures.js';
 import {
     awaitMainUI,
     selectCharacterByName,
     sendMessageAndAwaitReply,
-    openExtensionsDrawer,
-    openInlineDrawer,
 } from '../_lib/page.js';
-import { importMgGraph } from '../_lib/ui-mg-varops.js';
+import { importMgGraph, setMgSettings } from '../_lib/ui-mg-varops.js';
 
 let server, mock, origPath, importedPath;
 
-test.beforeAll(async () => {
+test.beforeAll(async ({ workerResources }, testInfo) => {
+    const scope = await workerResources.scenario(testInfo.file);
     mock = await startMockLLM({
         scriptedReplies: [
             '*Seraphina folds the chart and meets your eyes.* "The lantern will hold another hour."',
@@ -45,12 +43,12 @@ test.beforeAll(async () => {
             '*Seraphina nods.* "Then it is decided. We wait."',
         ],
     });
-    server = await startServer({ batchKey: 'memorygraph', scenarioId: 'import-no-collision' });
+    server = await startServer({ scope, batchKey: 'memorygraph', scenarioId: 'import-no-collision' });
     markOnboarded({ dataRoot: server.dataRoot });
     bootstrapCustomBackend({ dataRoot: server.dataRoot, baseURL: mock.baseURL });
     appendConnectionProfile({ dataRoot: server.dataRoot, baseURL: mock.baseURL });
 
-    const tmpDir = mkdtempSync(resolve(tmpdir(), 'mg-collision-'));
+    const tmpDir = (await scope.directory('mg-collision')).path;
     origPath = resolve(tmpDir, 'orig.json');
     importedPath = resolve(tmpDir, 'imported.json');
 
@@ -119,39 +117,9 @@ test.beforeAll(async () => {
 });
 
 test.afterAll(async () => {
-    await tearDownServer(server);
+
     await mock?.stop();
 });
-
-async function enableMgViaCheckbox(page) {
-    await openExtensionsDrawer(page);
-    await openInlineDrawer(page, 'memory_graph_settings').catch(() => {});
-    await page.evaluate(() => {
-        const el = document.getElementById('luker_rpg_memory_enabled');
-        if (el && !el.checked) {
-            el.checked = true;
-            el.dispatchEvent(new Event('input', { bubbles: true }));
-            el.dispatchEvent(new Event('change', { bubbles: true }));
-        }
-    });
-}
-
-/**
- * Wrap the shared importMgGraph helper with the "Bind Latest Floor"
- * custom button click — the helper's OK click never works because the
- * import-mode popup uses custom buttons only.
- */
-async function importBindLatest(page, filePath) {
-    await openExtensionsDrawer(page);
-    await openInlineDrawer(page, 'memory_graph_settings').catch(() => {});
-    await page.locator('#luker_rpg_memory_import').click();
-    await page.locator('#luker_rpg_memory_import_file').setInputFiles(filePath);
-    const popup = page.locator('.popup:visible').last();
-    await popup.waitFor({ state: 'visible', timeout: 10_000 });
-    await popup.locator('.popup-button-custom', { hasText: /Bind Latest|绑定最新/ }).first().click();
-    await popup.waitFor({ state: 'detached', timeout: 15_000 }).catch(() => {});
-    await page.waitForTimeout(500);
-}
 
 test.describe('#57 — MG import never produces ID collisions', () => {
     test.setTimeout(180_000);
@@ -159,7 +127,7 @@ test.describe('#57 — MG import never produces ID collisions', () => {
     test('import wipes originals; subsequent createNode (via re-import) gets fresh ids past imported max', async ({ page }) => {
         await awaitMainUI(page, server.baseURL);
         await selectCharacterByName(page, 'Seraphina');
-        await enableMgViaCheckbox(page);
+        await setMgSettings(page, { enabled: true }, { closeAfter: true });
 
         // 5 RP turns so MG has a real chat tail.
         for (const t of [
@@ -173,7 +141,8 @@ test.describe('#57 — MG import never produces ID collisions', () => {
         }
 
         // Step 1 — import the ORIG store (5 nodes at n_1..n_5).
-        await importBindLatest(page, origPath);
+        await importMgGraph(page, origPath, { mode: 'bind-latest', closeAfter: true });
+        await page.waitForTimeout(500);
         const afterOrig = await page.evaluate(async () => {
             const ctx = window.Luker.getContext();
             const mg = ctx.getExtensionApi?.('memory-graph');
@@ -184,7 +153,8 @@ test.describe('#57 — MG import never produces ID collisions', () => {
 
         // Step 2 — import the IMPORTED store (3 nodes at n_1..n_3,
         // overlapping ids). Replace-mode wipes the originals.
-        await importBindLatest(page, importedPath);
+        await importMgGraph(page, importedPath, { mode: 'bind-latest', closeAfter: true });
+        await page.waitForTimeout(500);
         const afterImport = await page.evaluate(async () => {
             const ctx = window.Luker.getContext();
             const mg = ctx.getExtensionApi?.('memory-graph');
@@ -224,7 +194,7 @@ test.describe('#57 — MG import never produces ID collisions', () => {
         });
         expect(
             runtimeNodeSeq,
-            `runtime nodeSeq must be >= 3 after importing nodes at n_1..n_3 (would otherwise collide)`,
+            'runtime nodeSeq must be >= 3 after importing nodes at n_1..n_3 (would otherwise collide)',
         ).toBeGreaterThanOrEqual(3);
     });
 });

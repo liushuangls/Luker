@@ -12,10 +12,10 @@ import { mkdirSync } from 'node:fs';
 import { openOptionsAndClick } from './page.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-export const SCREENSHOTS_DIR = path.resolve(__dirname, '../../../docs/public/screenshots/chat-merge-split');
+export const SCREENSHOTS_DIR = path.resolve(__dirname, '../../../docs/public/images/chat-merge-split');
 
 /**
- * Take a step screenshot under docs/public/screenshots/chat-merge-split/.
+ * Take a step screenshot under docs/public/images/chat-merge-split/.
  *
  * DEFAULT: no-op. The chat merge/split e2e specs are regression tests,
  * not a docs screenshot generator. Writing into docs/ on every
@@ -28,7 +28,7 @@ export const SCREENSHOTS_DIR = path.resolve(__dirname, '../../../docs/public/scr
  * To rebuild the doc screenshots deliberately, opt-in:
  *   LUKER_UPDATE_DOC_SCREENSHOTS=1 npx playwright test e2e/chat/{15,16,18,19,20}*.e2e.js
  *
- * The current in-tree images under docs/public/screenshots/chat-merge-split/
+ * The current in-tree images under docs/public/images/chat-merge-split/
  * remain the canonical set and are committed to git.
  */
 export async function takeStepScreenshot(page, slug) {
@@ -113,7 +113,7 @@ export async function submitMergeDialog(page, dialog, targetName, { awaitNavigat
             const timer = setTimeout(() => reject(new Error('chat_changed timeout')), to);
             const off = ctx.eventSource.on(ctx.eventTypes.CHAT_CHANGED, (id) => {
                 clearTimeout(timer);
-                try { ctx.eventSource.removeListener(ctx.eventTypes.CHAT_CHANGED, off); } catch {}
+                try { ctx.eventSource.removeListener(ctx.eventTypes.CHAT_CHANGED, off); } catch { /* ignore */ }
                 resolve(id);
             });
         }), timeoutMs);
@@ -125,14 +125,16 @@ export async function submitMergeDialog(page, dialog, targetName, { awaitNavigat
 }
 
 /**
- * Open the split dialog for a specific message by clicking the message's
- * extras hint to reveal the action row, then clicking .mes_split_chat.
+ * Open the split dialog for a specific message: hover it so its action
+ * buttons show, click the extras hint to reveal the action row, then
+ * click .mes_split_chat.
  * Returns the split dialog locator.
  */
 export async function openSplitDialogViaUI(page, mesid) {
     const mes = page.locator(`.mes[mesid="${mesid}"]`);
     await mes.waitFor({ state: 'visible', timeout: 10_000 });
-    await mes.locator('.extraMesButtonsHint').first().click({ force: true });
+    await mes.hover();
+    await mes.locator('.extraMesButtonsHint').first().click();
     await mes.locator('.mes_split_chat').first().click();
     const dialog = page.locator('.cms-dialog-split').first();
     await dialog.waitFor({ state: 'visible', timeout: 10_000 });

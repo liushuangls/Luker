@@ -15,23 +15,23 @@
 // public/scripts/announcements.js only activates in multi-user mode
 // (when `enableUserAccounts` is on), so we override the scenario config.
 
-import { test, expect, request as pwRequest } from '@playwright/test';
-import { startServer, tearDownServer } from '../_lib/server.js';
+import { test, expect } from '../../harness/playwright.js';
+import { request as pwRequest } from '@playwright/test';
+import { startServer } from '../../harness/server.js';
 import { markOnboarded } from '../_lib/fixtures.js';
 
 let server;
 
-test.beforeAll(async () => {
-    server = await startServer({
+test.beforeAll(async ({ workerResources }, testInfo) => {
+    const scope = await workerResources.scenario(testInfo.file);
+    server = await startServer({ scope,
         batchKey: 'personas',
         scenarioId: 'announcements',
         extraConfig: { enableUserAccounts: true },
     });
 });
 
-test.afterAll(async () => {
-    await tearDownServer(server);
-});
+
 
 async function newSession(baseURL) {
     const ctx = await pwRequest.newContext({ baseURL });
@@ -133,8 +133,8 @@ test.describe('#106 — announcements broadcast and dismiss flow', () => {
 
         // Give announcements init a chance to run (it's fire-and-forget).
         await page.waitForTimeout(2_000);
-        const stillGone = await page.locator('#announcement-banner').count();
-        expect(stillGone, 'dismissed announcement banner should NOT reappear after reload').toBe(0);
+        const stillGone = page.locator('#announcement-banner');
+        await expect(stillGone, 'dismissed announcement banner should NOT reappear after reload').toHaveCount(0);
 
         // Also confirm via the data layer: the announcement is in alice's
         // readIds and the bell badge (if rendered) is empty.

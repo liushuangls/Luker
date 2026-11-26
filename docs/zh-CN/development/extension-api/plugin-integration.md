@@ -1,50 +1,126 @@
 # 插件集成
 
-把插件接入 Luker 流水线、以及插件之间互通的 API：正则处理、搜索工具、跨插件 API 注册表、事件系统。
+把插件接入 Luker 流水线、以及插件之间互通的 API：正则处理、搜索工具、跨插件 API 注册表、事件系统与后台活动保护。
 
 ## 正则运行时 API
 
-插件可以通过 `registerManagedRegexProvider()` 注册托管的正则处理器，参与 Luker 的正则处理流程。该函数从正则引擎模块导出：
+插件统一通过 `Luker.getContext().regex` 注册内存态正则规则、执行正则改写以及读写各作用域脚本，无需直接导入正则扩展内部文件。运行时规则与用户规则一同参与每次正则处理，不会写入用户的持久化正则列表。
+
+### `context.regex` 接口与枚举
+
+| 属性 | 类型 | 说明 |
+|------|------|------|
+| `applyRegex(rawString, placement, params?)` | 函数 | 按指定作用范围与通道参数执行全部匹配的正则规则 |
+| `runRegexScript(regexScript, rawString, options?)` | 函数 | 对输入字符串单独执行一条正则脚本对象 |
+| `placement` | 枚举 | 作用范围常量：`USER_INPUT`、`AI_OUTPUT`、`SLASH_COMMAND`、`WORLD_INFO`、`REASONING` |
+| `substituteFindRegex` | 枚举 | `findRegex` 宏替换模式：`NONE`、`RAW`、`ESCAPED` |
+| `SCRIPT_TYPES` | 枚举 | 持久化脚本作用域：`GLOBAL`、`PRESET`、`SCOPED` |
+| `registerRegexProvider(owner, provider, options?)` | 函数 | 注册按需计算的运行时规则回调，返回 `{ refresh, unregister }` |
+| `registerManagedRegexProvider(owner, options?)` | 函数 | 注册由引擎托管存储的运行时脚本集，返回 `{ upsertScript, setScripts, removeScript, clearScripts, unregister }` |
+| `unregisterRegexProvider(owner)` | 函数 | 按 owner 标识注销运行时或托管正则提供者 |
+| `getScripts(options?)` | 函数 | 列出当前生效的持久化与运行时正则脚本 |
+| `getScriptsByType(scriptType, options?)` | 函数 | 按 `SCRIPT_TYPES` 作用域读取持久化脚本列表，不触发运行时回调 |
+| `saveScriptsByType(scripts, scriptType)` | 函数 | 将更新后的脚本数组保存至指定 `SCRIPT_TYPES` 作用域 |
+| `getPluginLanes(script)` | 函数 | 提取脚本归一化后的 `'request'` 与 `'reply'` 插件通道列表 |
+| `omitLegacyPluginScope(script)` | 函数 | 返回剥离旧版 `pluginOnly` 字段后的浅拷贝对象 |
+| `normalizePluginScriptRecord(script)` | 函数 | 归一化脚本记录并补齐 `pluginLanes` 字段 |
+
+### registerRegexProvider
+
+规则集合由当前状态推导、需要随时重新计算时使用。回调在每次正则处理时执行，始终读取当前的聊天、角色和设置。
 
 ```js
-import { registerManagedRegexProvider } from '../../extensions/regex/engine.js';
+const { regex } = Luker.getContext();
 
-const handle = registerManagedRegexProvider('my-plugin', {
+const registration = regex.registerRegexProvider('my-plugin', () => [
+  {
+    id: 'my-rule-1',
+    scriptName: 'My Regex Rule',
+    findRegex: '/foo/g',
+    replaceString: 'bar',
+    trimStrings: [],
+    placement: [regex.placement.USER_INPUT, regex.placement.AI_OUTPUT],
+  },
+]);
+
+// 重新计算自动执行，refresh() 同时刷新已渲染的聊天消息
+registration.refresh({ requestReload: true });
+
+// 卸载
+registration.unregister();
+```
+
+### registerManagedRegexProvider
+
+由引擎保管脚本存储时使用，返回的句柄管理该插件的脚本集合。
+
+```js
+const { regex } = Luker.getContext();
+
+const handle = regex.registerManagedRegexProvider('my-plugin', {
   reloadOnChange: true,
 });
 
-// 添加正则脚本
 handle.upsertScript({
   id: 'my-rule-1',
   scriptName: 'My Regex Rule',
-  findRegex: 'foo',
+  findRegex: '/foo/g',
   replaceString: 'bar',
-  // ...其他正则脚本字段
+  trimStrings: [],
+  placement: [regex.placement.USER_INPUT, regex.placement.AI_OUTPUT],
 });
+handle.setScripts([ /* 整组替换 */ ]);
+handle.removeScript('my-rule-1');
+handle.clearScripts();
 
-// 卸载时取消注册
+// 卸载
 handle.unregister();
 ```
 
-`registerManagedRegexProvider` 返回的句柄提供 `upsertScript`、`removeScript`、`setScripts`、`clearScripts` 和 `unregister` 方法。
+### 脚本字段
+
+| 字段 | 类型 | 必填 | 说明 |
+|------|------|------|------|
+| `id` | string | 仅托管入口 | 稳定标识符，`registerManagedRegexProvider` 以它作为存储键 |
+| `scriptName` | string | 是 | 显示名称，出现在正则编辑器的「插件正则脚本」分组 |
+| `findRegex` | string | 是 | `/pattern/flags` 形式的匹配式 |
+| `replaceString` | string | 是 | 替换文本，`$1` 与 `$<name>` 引用捕获组 |
+| `trimStrings` | string[] | 否 | 替换前从每个捕获组中移除的字符串，默认是空列表 |
+| `placement` | number[] | 否 | 「作用范围」，`1` 是用户输入，`2` 是 AI 输出。规则至少需要一个 placement，除非只使用插件回复 |
+| `pluginLanes` | string[] | 否 | 插件应用点。`request` 处理进入插件请求的文本，至少需要一个 `placement`；`reply` 处理插件请求返回的助手正文，不使用 `placement` |
+| `disabled` | boolean | 否 | 为 true 时跳过该规则 |
+| `markdownOnly` | boolean | 否 | 「仅格式显示」，规则改写聊天界面显示的内容 |
+| `promptOnly` | boolean | 否 | 「仅格式提示词」，规则改写主聊天发送给模型的提示词 |
+| `runOnEdit` | boolean | 否 | 编辑消息时也执行 |
+| `substituteRegex` | number | 否 | `findRegex` 的宏替换模式，`0` 表示不替换 |
+| `minDepth` | number \| null | 否 | 「最小深度」，只处理深度不小于该值的消息，深度 0 是最新一条 |
+| `maxDepth` | number \| null | 否 | 「最大深度」，只处理深度不大于该值的消息 |
+
+`placement` 与 `pluginLanes` 选择消息目标，`markdownOnly` 与 `promptOnly` 选择短暂视图。两组互相独立，规则可以组合使用，每个已选择的选项仅增加自己对应的处理。运行时脚本在全部持久化规则之后执行。
 
 ## 搜索工具 API
 
-搜索插件通过 `Luker.searchTools` 全局对象暴露 API，供其他插件调用搜索能力：
+搜索插件通过 `context.registerExtensionApi('search-tools', ...)` 发布跨插件服务，并通过 `Luker.searchTools` 暴露函数调用工具定义与执行入口：
 
 ```js
-// 检查搜索插件是否可用
+const searchApi = Luker.getContext().getExtensionApi('search-tools');
+if (searchApi) {
+  const caps = searchApi.getActiveProviderCapabilities();
+  const webResults = await searchApi.search({ query: '角色设定' });
+  if (caps.supportsImageSearch) {
+    const images = await searchApi.searchImages({ query: '角色设定图' });
+  }
+  const pageImages = await searchApi.extractPageImages({ url: 'https://example.com/wiki/Character' });
+}
+
 if (globalThis?.Luker?.searchTools) {
-  // 获取可用的搜索工具名称列表
   const toolNames = Luker.searchTools.toolNames;
-  // 获取工具定义（用于函数调用）
   const toolDefs = Luker.searchTools.getToolDefs();
-  // 检查某个工具名是否属于搜索工具
-  const isSearchTool = Luker.searchTools.isToolName('web_search');
+  const isSearchTool = Luker.searchTools.isToolName('luker_web_image_search');
 }
 ```
 
-`Luker.searchTools` 暴露的是工具定义元数据，实际的搜索执行通过内部的工具调用循环完成。详见[搜索插件](/zh-CN/features/search-tools)。
+完整签名参见[搜索插件](/zh-CN/features/search-tools)与[图像生成 API](/zh-CN/development/extension-api/image-generation)。
 
 ## 扩展间通信
 
@@ -122,6 +198,85 @@ context.eventSource.on(eventName, handler, {
 
 完整的事件 payload 结构参见 [前端插件开发 → 事件系统](/zh-CN/development/frontend-plugin#事件系统)。
 
+## 后台活动保护
+
+`context.activityGuard` 与 `lukerContext.activityGuard` 提供基于租约的统一登记机制，将浏览器离开页面提醒、移动端后台保活与应用内切换聊天确认收敛到同一处状态。插件应通过租约登记长时间运行的任务，而不要自行绑定 `beforeunload` 监听器或直接操作保活内部状态。
+
+### `context.activityGuard`
+
+```ts
+interface ActivityLeaseOptions {
+    source: string;                      // 必填的非空标识，例如 'my-plugin:sync'
+    label?: string;                      // 在切换聊天确认弹窗中展示的任务名称
+    scope?: 'global' | 'chat';           // 默认: 'global'
+    guardUnload?: boolean;               // 默认: true
+    guardChatSwitch?: boolean;           // 默认: scope === 'chat'
+    keepAlive?: boolean;                 // 默认: true
+    ambient?: boolean;                   // 默认: false
+    onCancel?: (() => void) | null;      // 仅在确认应用内切换聊天时调用
+}
+
+interface ActivitySnapshot {
+    readonly source: string;
+    readonly label: string;
+    readonly scope: 'global' | 'chat';
+    readonly guardUnload: boolean;
+    readonly guardChatSwitch: boolean;
+    readonly keepAlive: boolean;
+    readonly ambient: boolean;
+    readonly startedAt: number;
+}
+
+context.activityGuard: {
+    acquire(options: ActivityLeaseOptions): () => void;
+    run<T>(options: ActivityLeaseOptions, fn: () => T | Promise<T>): Promise<T>;
+    hasUnloadGuard(): boolean;
+    hasChatSwitchGuard(): boolean;
+    hasKeepAliveHold(options?: {
+        excludeAmbient?: boolean;
+        excludeSources?: Iterable<string>;
+    }): boolean;
+    list(): Array<Readonly<ActivitySnapshot>>;
+    subscribe(listener: () => void): () => void;
+}
+```
+
+### 租约选项与方法
+
+| 字段 / 方法 | 默认值 / 返回值 | 行为说明 |
+|---|---|---|
+| `source` | 必填字符串 | 去除首尾空白后非空的标识符；缺失或为空时抛出 `TypeError`。 |
+| `label` | `''` | 经过本地化的任务描述；当 `guardChatSwitch` 为 `true` 且内容非空时显示在切换聊天确认弹窗中。 |
+| `scope` | `'global'` | 绑定当前会话的任务传 `'chat'`；跨聊天保留的工作区、文件或账户级任务传 `'global'`。 |
+| `guardUnload` | `true` | 计入 `hasUnloadGuard()`，并在活跃期间触发浏览器 `beforeunload` 离开提醒。 |
+| `guardChatSwitch` | `scope === 'chat'` | 计入 `hasChatSwitchGuard()`，并在打开、新建、关闭、创建分支或删除聊天时触发应用内切换确认。 |
+| `keepAlive` | `true` | 计入 `hasKeepAliveHold()`，在活跃期间维持移动端后台保活。 |
+| `ambient` | `false` | 标记隐式请求级租约。`hasKeepAliveHold({ excludeAmbient: true })` 会跳过该类租约；当存在任意非 `ambient` 的聊天切换保护租约时，确认弹窗也会抑制 `ambient` 标签。 |
+| `onCancel` | `null` | 仅在用户确认应用内切换聊天时调用，绝不在 `beforeunload` 时触发，可用于中止 `AbortController` 或取消当前聊天任务。 |
+| `acquire(options)` | `() => void` | 注册租约并返回幂等的 `release()` 释放回调。 |
+| `run(options, fn)` | `Promise<T>` | 申请租约、等待 `fn()` 执行完成，并在 `finally` 中释放租约。 |
+| `list()` | `Readonly<ActivitySnapshot>[]` | 返回当前活跃租约的浅冻结快照数组，不包含内部 token 与 `onCancel` 钩子。 |
+| `subscribe(listener)` | `() => void` | 在租约申请或释放时调用 `listener()`，并返回幂等的 `unsubscribe()` 取消订阅回调。 |
+
+```js
+const ctx = Luker.getContext();
+const controller = new AbortController();
+
+const summary = await ctx.activityGuard.run({
+    source: 'my-plugin:summarize',
+    label: ctx.translate('Chat summary'),
+    scope: 'chat',
+    onCancel: () => controller.abort(),
+}, async () => {
+    return await ctx.generateTask({
+        taskMessages: [{ role: 'user', content: '总结最近一段剧情。' }],
+        abortSignal: controller.signal,
+    });
+});
+```
+
+核心 LLM 请求接口 `generateTask`、`generateTaskStream`、`generateRaw`、`generateRawData`、`ChatCompletionService` 与 `TextCompletionService` 默认自动附带全局隐式租约，可通过传入 `activity: false` 退出或传入对象覆盖配置。详见[生成请求 → 后台活动保护](/zh-CN/development/extension-api/generation#后台活动保护)。
+
 ## 国际化（i18n）
 
 插件应通过 i18n 辅助函数本地化用户可见字符串。语言数据在 `zh-CN ↔ zh-TW` 之间互为回退。
@@ -156,7 +311,7 @@ getCurrentLocale(): string
 addLocaleData(localeId: string, data: Record<string, string>): void
 ```
 
-把插件提供的翻译合并到已加载的语言数据中。请在 i18n 系统启动后调用（例如在 `APP_READY` 时）。当 `localeId` 是主 locale 时条目始终覆盖；当它是回退 locale 时条目只填充缺失的 key。
+把插件提供的翻译合并到已加载的语言数据中。请在 i18n 系统启动后调用（例如在 `APP_READY` 时）。当 `localeId` 是主 locale 时条目始终覆盖；当它是回退 locale 时条目只填充缺失的 key。合并的条目属于全局语言数据，会替换核心界面与其他插件中同一 key 的译文；只翻译插件自身文本时使用 [`createScopedI18n`](#createscopedi18n)。
 
 ```js
 const ctx = Luker.getContext();
@@ -171,6 +326,38 @@ ctx.eventSource.on(ctx.eventTypes.APP_READY, () => {
         'Settings saved': 'Settings saved',
     });
 });
+```
+
+### createScopedI18n
+
+```ts
+createScopedI18n(tables: Record<string, Record<string, string>>): {
+    t(strings: TemplateStringsArray, ...values: unknown[]): string;
+    translate(text: string, key?: string | null): string;
+    format(template: string, ...values: unknown[]): string;
+    has(key: string): boolean;
+}
+```
+
+创建绑定插件自身翻译表的翻译器。`tables` 的键为 locale 标识，例如 `'zh-cn'`、`'zh-tw'`，值为 key 到译文的对象。查找时先读取插件翻译表，按核心语言数据的顺序合并：先合并回退 locale 的条目，再由当前 locale 的条目覆盖。合并后该 key 的条目缺失或为空时，回退到 `translate`。当前 locale 翻译表中的空条目同样覆盖回退 locale 的条目，查找直接回退到 `translate`，不使用插件回退 locale 的译文。插件翻译表不写入全局语言数据，核心界面与其他插件的文字保持不变。新插件优先使用它，而非 `addLocaleData`。
+
+- `t`：模板字符串标签，key 格式与 `t` 相同。
+- `translate(text, key?)`：签名与 `translate` 相同。
+- `format(template, ...values)`：翻译 `template` 后，依次用 `values` 填充 `${0}`、`${1}` 等占位符。
+- `has(key)`：插件翻译表在当前 locale 顺序下是否为 `key` 提供非空译文。
+
+翻译器在创建时复制 `tables`，之后对这些对象的修改不生效。带 `data-i18n` 属性的元素由核心按全局语言数据翻译，插件文本应改用翻译器渲染。
+
+```js
+const ctx = Luker.getContext();
+const i18n = ctx.createScopedI18n({
+    'zh-cn': { 'My Plugin': '我的插件', 'Saved ${0} items': '已保存 ${0} 项' },
+    'zh-tw': { 'My Plugin': '我的外掛', 'Saved ${0} items': '已儲存 ${0} 項' },
+});
+
+const title = i18n.translate('My Plugin');
+const status = i18n.t`Saved ${count} items`;
+const sameStatus = i18n.format('Saved ${0} items', count);
 ```
 
 ## 设置与存储
@@ -204,11 +391,31 @@ debounce 形式的持久化触发。修改 `extensionSettings` 或任何设置�
 
 ### saveSettings
 
+条件修改会比较捕获的旧值、缺失键与排队时的当前来源，并将数组作为完整值比较。外部修改与目标重叠时拒绝角色卡修改，互不重叠的修改保留。嵌套扩展写入仅保留指定路径的所有权，同时同步已确认的其他扩展修改。替换扩展根对象时拥有整个扩展根的所有权。仅同一捕获来源中已确认的写入可以将相同目标值视为前序操作。来源标识不包含预设内容或历史内容链。
+
+`SETTINGS_UPDATED` 接收 `{ cardPresetSave }`，其中记录调用保存时选中的角色、预设条目、运行时缓存条目及预期预设内容。该记录只读。普通保存通过条件排队修改同步捕获的内容。预设管理器扩展写入保留其字段操作的所有权，并在依赖保存成功后，通过同一次角色卡写入同步已确认的非扩展修改。角色卡确认后，仅刷新捕获的缓存条目。等待保存时切换选择或修改调用方的选项不会改变同步目标。`cardPresetOwner` 由预设管理器保留使用，不是扩展停用角色卡同步的选项。
+
+`getPresetManager(...).writePresetExtensionField(...)` 在持久化期间发现捕获的全局名称、集合或来源被替换时拒绝 Promise。此时 HTTP 写入能够已经成功；此前确认的设置或预设文件仍然保留，但过时操作不会发布旧缓存或继续写入角色卡。排队字段修改仅与同一字段写入队列中已确认的前序操作组合。
+
+预设扩展写入使用设置的 JSON 传输表示，确认保存内容、继续角色卡写入并发布读取缓存。对象中的 `undefined` 字段省略，数组中的空缺或 `undefined` 元素转换为 `null`，非有限数字转换为 `null`。条件写入保留捕获来源的所有权与其他字段。
+
 ```ts
-context.saveSettings(loopCounter?: number, options?: object): Promise<void>
+context.saveSettings(loopCounter?: number, options?: object): Promise<SettingsSaveOutcome>
 ```
 
-`saveSettingsDebounced` 的可 await 版本。绕过 debounce 队列，网络往返完成后才解决。仅当后续逻辑依赖「设置已落盘」时才用（罕见——绝大多数调用点均应优先选 debounce 版）。
+捕获调用时的设置，并按顺序执行持久化。提示成功前须检查返回结果：
+
+- `{ ok: true, status: 'saved', payload }` 确认捕获的 JSON 内容已保存。仅在完整存储基线已知且内容未变时省略请求。初始化默认值与调用方提供的未保存设置不代表存储确认。`directSave: true` 始终提交捕获的完整内容。更新已确认快照后触发 `SETTINGS_UPDATED`，等待监听器结束后返回。
+- `{ ok: false, status: 'failed', error }` 表示捕获、传输或 HTTP 失败。后续排队请求继续执行，并返回各自的结果。
+
+持久化尝试失败后，清除存储基线与设置读取缓存。重新读取完整存储内容之前，后续尝试通过完整替换确认保存内容，即使目标设置等于上次确认的设置。
+
+服务端返回 `world_deleted` 表示条件清理先于辅助引用写入完成，`world_deletion_unknown` 表示无法确认重叠删除的事务结果。引用拒绝均终止该次保存，不再提交完整内容，保留有效的已确认设置快照与读取缓存，不触发保存成功事件。即使存储设置未变，较早开始的完整读取也不能覆盖实时草稿。请重新加载世界书列表后重试引用修改。
+- `{ ok: false, status: 'deferred', reason }` 表示设置尚未就绪，或生成过程临时覆盖了响应长度，已安排防抖重试。这不表示持久化成功。重试执行时捕获实时设置。
+
+排队调用保留各自捕获的内容与选项。返回结果不确认后续编辑或后续请求。修改返回内容或导出的设置不会改变存储基线。事件分发不占用持久化锁，监听器可以等待另一次保存。忽略结果的调用无需处理新增的拒绝异常。`saveSettingsDebounced` 仅安排保存，不提供持久化确认。
+
+服务器设置读取开始或结束时存在尚未结束的保存，或读取期间发生保存完成或失败时，不应用该读取结果。此时 `getSettings()` 解析为 `undefined`，不改变快照依据与实时设置，也不触发 `SETTINGS_LOADED`。保存队列结束后可以再次读取最新内容。
 
 ### saveMetadataDebounced
 

@@ -21,10 +21,10 @@
 //        `## global_profile_baseline` blocks (legacy up-front dumps).
 //      - The applied director preset carries the patched sub-agent on disk.
 
-import { test, expect } from '@playwright/test';
+import { test, expect } from '../../harness/playwright.js';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { startServer, tearDownServer } from '../_lib/server.js';
+import { startServer } from '../../harness/server.js';
 import { startMockLLM } from '../_lib/mockLLM.js';
 import { bootstrapCustomBackend, appendConnectionProfile, markOnboarded } from '../_lib/fixtures.js';
 import { awaitMainUI } from '../_lib/page.js';
@@ -63,12 +63,13 @@ function readActiveDirectorPreset(dataRoot) {
     return activeId ? (lib[activeId] || null) : null;
 }
 
-test.beforeAll(async () => {
+test.beforeAll(async ({ workerResources }, testInfo) => {
+    const scope = await workerResources.scenario(testInfo.file);
     mock = await startMockLLM({});
-    server = await startServer({
+    server = await startServer({ scope,
         batchKey: 'iterstudio',
         scenarioId: '89-orch-director-read-first-flow',
-        extraConfig: { 'storage.mode': 'fs' },
+        extraConfig: { storage: { mode: 'fs' } },
     });
     markOnboarded({ dataRoot: server.dataRoot });
     bootstrapCustomBackend({ dataRoot: server.dataRoot, baseURL: mock.baseURL });
@@ -77,7 +78,7 @@ test.beforeAll(async () => {
 });
 
 test.afterAll(async () => {
-    await tearDownServer(server);
+
     await mock?.stop();
 });
 
@@ -155,20 +156,7 @@ test.describe('#89 — Orchestrator iter-studio: read-first flow with per-mode r
         // Turn 3 (done). applyIterBatch loops through every Approve so
         // it drives all of them.
         await sendIterPrompt(page, 'orch', 'Add analyst_a, read its prompt, then update to also cite the chart legend.');
-
-        // Approve loop covers ALL pending proposals across the multi-round
-        // drain: Turn 0 (create-subagent) approve → drain fires Turn 1
-        // (read, inline) → Turn 2 (patch → proposal) approve → drain →
-        // Turn 3 (text) exits. Each drain re-invokes the LLM, so we
-        // give ample poll time by re-calling applyIterBatch several times
-        // if new Approves surface between passes.
-        for (let pass = 0; pass < 3; pass++) {
-            await applyIterBatch(page, 'orch');
-            // If a new Approve surfaces within 5s (post-drain), catch it.
-            const popup = page.locator('.popup:visible').last();
-            const next = popup.locator('[data-proposal-action="approve"]').first();
-            if (!(await next.isVisible({ timeout: 5000 }).catch(() => false))) break;
-        }
+        await applyIterBatch(page, 'orch');
 
         // Assertion 1 — after the full loop, the read tool was actually
         // offered in the tool catalog for at least one chat request.

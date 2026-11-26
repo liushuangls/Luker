@@ -4,6 +4,18 @@
 import express from 'express';
 import { randomUUID } from 'node:crypto';
 import { getConfigValue } from './util.js';
+import { ByteBudgetLedger } from './util/byte-budget.js';
+import { getGlobalProxyInfo } from './request-proxy.js';
+import {
+    ProtocolParseError,
+    createProtocolStreamParser,
+    extractProviderErrorMessage,
+    isParsedTurnEmpty,
+    parseProtocolResponse,
+    resolveWireProtocol,
+    toInspectorUsage,
+} from '../public/scripts/lib/protocol-parser/index.js';
+import { getRequestTransientSession } from './transient-sessions.js';
 
 const RING_BUFFER_SIZE = 200;
 // Completed records are diagnostic snapshots, not durable data — 2h covers
@@ -46,9 +58,34 @@ const REQUEST_INSPECTOR_CLEANUP_INTERVAL_MS = readTuningNumber(
     DEFAULT_CLEANUP_INTERVAL_MS,
     MIN_CLEANUP_INTERVAL_MS,
 );
+// Byte budget across every user's ring buffers. Entry count and TTL bound
+// records, not memory: entries carry full request/response bodies, and
+// image-bearing chats clone those bytes twice (fullMessages + wireRequest),
+// so 200 records can retain gigabytes. 256 MB ≈ 6% of Node's ~4 GB default
+// old-space keeps a full debugging session intact while capping retention.
+const DEFAULT_BYTE_BUDGET_BYTES = 256 * 1024 * 1024;
+const MIN_BYTE_BUDGET_BYTES = 16 * 1024 * 1024;
+const REQUEST_INSPECTOR_BYTE_BUDGET_BYTES = readTuningNumber(
+    'requestInspector.byteBudgetBytes',
+    DEFAULT_BYTE_BUDGET_BYTES,
+    MIN_BYTE_BUDGET_BYTES,
+);
+const inspectorLedger = new ByteBudgetLedger(REQUEST_INSPECTOR_BYTE_BUDGET_BYTES);
 
 /** @type {Map<string, InspectorEntry[]>} handle -> entries */
 const buffers = new Map();
+
+/**
+ * AbortControllers for request types that do not run through the generation
+ * job runner (embedding / rerank). Chat, text and image requests carry a
+ * `generationJobId` and are aborted through the job's own controller.
+ *
+ * Keyed by inspector entry id. Entries are removed on completion, failure,
+ * eviction, or abort so a long-lived server never accumulates controllers.
+ *
+ * @type {Map<string, AbortController>}
+ */
+const inspectionAbortControllers = new Map();
 
 function getBuffer(handle) {
     if (!buffers.has(handle)) {
@@ -76,9 +113,11 @@ export function getBufferForHandle(handle) {
 function pushEntry(handle, entry) {
     const buf = getBuffer(handle);
     buf.push(entry);
+    inspectorLedger.track(entry);
     if (buf.length > RING_BUFFER_SIZE) {
-        buf.shift();
+        removeEntry(handle, buf[0]);
     }
+    enforceByteBudget();
 }
 
 function removeEntry(handle, entry) {
@@ -89,8 +128,53 @@ function removeEntry(handle, entry) {
     if (index === -1) return false;
 
     buffer.splice(index, 1);
+    inspectorLedger.untrack(entry);
+    releaseInspectionAbortController(entry);
     if (buffer.length === 0) buffers.delete(handle);
     return true;
+}
+
+/**
+ * Drop the per-entry AbortController. If the entry is still running when it
+ * is evicted (TTL / byte budget), abort the controller first so the upstream
+ * request does not keep running with no record left to stop it.
+ *
+ * @param {object} entry
+ */
+function releaseInspectionAbortController(entry) {
+    const id = String(entry?.id || '');
+    if (!id) return;
+    const controller = inspectionAbortControllers.get(id);
+    if (!controller) return;
+    inspectionAbortControllers.delete(id);
+    if (entry.status === 'running' && !controller.signal.aborted) {
+        try { controller.abort('inspection entry evicted'); } catch { /* ignore */ }
+    }
+}
+
+/**
+ * Drop the oldest evictable records until the ledger is back under the byte
+ * budget. Running records are exempt — an in-flight request must survive
+ * until its completion callback runs, same principle as ACTIVE_ENTRY_MAX_AGE
+ * — and the single newest record always survives so a record larger than the
+ * whole budget is still captured instead of silently dropped.
+ */
+function enforceByteBudget() {
+    if (!inspectorLedger.isOver()) return;
+
+    const candidates = [];
+    for (const [handle, buffer] of buffers) {
+        for (const entry of buffer) {
+            if (entry.status === 'running') continue;
+            candidates.push({ handle, entry });
+        }
+    }
+    candidates.sort((a, b) => a.entry.timestamp - b.entry.timestamp);
+
+    // `length - 1` keeps the newest evictable record.
+    for (let i = 0; i < candidates.length - 1 && inspectorLedger.isOver(); i++) {
+        removeEntry(candidates[i].handle, candidates[i].entry);
+    }
 }
 
 /**
@@ -142,6 +226,34 @@ export function fingerprintApiKey(apiKey) {
     return `${key.slice(0, 4)}...${key.slice(-4)} (${len} chars)`;
 }
 
+/**
+ * Resolve the credential that actually goes on the wire when provider headers
+ * merge user-supplied overrides (e.g. `custom_include_headers`) on top of the
+ * resolved API key. Scans `headers` case-insensitively for the first of
+ * `preferredHeaderNames` that is present; a present header wins over the
+ * fallback even when its value is empty, because that is what the wire
+ * carries. Strips a leading `Bearer ` (case-insensitive) from the value.
+ *
+ * @param {object} [headers] final outgoing request headers
+ * @param {string} fallbackKey credential resolved from secrets or proxy password
+ * @param {string[]} [preferredHeaderNames] candidate header names in priority order
+ * @returns {string}
+ */
+export function resolveEffectiveApiKey(headers, fallbackKey, preferredHeaderNames = ['authorization', 'x-api-key', 'api-key']) {
+    if (headers && typeof headers === 'object') {
+        const entries = Object.entries(headers);
+        for (const preferred of preferredHeaderNames) {
+            const match = entries.find(([name]) => String(name).toLowerCase() === preferred);
+            if (match) {
+                const value = match[1];
+                if (value == null) continue;
+                return String(value).replace(/^Bearer\s+/i, '');
+            }
+        }
+    }
+    return String(fallbackKey ?? '');
+}
+
 const REDACT_QUERY_KEYS = new Set(['key', 'api_key', 'apikey', 'access_token', 'token']);
 
 function sanitizeEndpointUrl(endpoint) {
@@ -191,6 +303,47 @@ export function attachInspectionEndpoint(request, endpoint, apiKey, wirePayload)
             try { entry.wireRequest = JSON.parse(JSON.stringify(wirePayload)); } catch { /* skip */ }
         }
     }
+    // wireRequest can dwarf the rest of the record (full bodies, inlined
+    // images) — re-estimate and evict before returning.
+    inspectorLedger.retouch(entry);
+    enforceByteBudget();
+}
+
+/**
+ * Remove credentials from a proxy URL. Inspector entries are user-exportable
+ * (JSON export, diagnostics bundles), so a proxy password must never reach the
+ * stored payload.
+ * @param {string} raw Proxy URL
+ * @returns {string} URL without userinfo, or '' when it cannot be parsed
+ */
+function maskProxyUrl(raw) {
+    try {
+        const parsed = new URL(raw);
+        parsed.username = '';
+        parsed.password = '';
+        return parsed.toString().replace(/\/$/, '');
+    } catch {
+        return '';
+    }
+}
+
+/**
+ * Describe the proxy a generation request is routed through.
+ * @param {import('express').Request} request
+ * @returns {{ scope: 'profile' | 'global' | 'direct', url: string }}
+ */
+export function describeNetworkProxy(request) {
+    const profileProxyUrl = String(request?.body?.network_proxy || '').trim();
+    if (profileProxyUrl) {
+        return { scope: 'profile', url: maskProxyUrl(profileProxyUrl) };
+    }
+
+    const globalProxy = getGlobalProxyInfo();
+    if (globalProxy.enabled && globalProxy.url) {
+        return { scope: 'global', url: maskProxyUrl(globalProxy.url) };
+    }
+
+    return { scope: 'direct', url: '' };
 }
 
 /**
@@ -201,6 +354,7 @@ export function attachInspectionEndpoint(request, endpoint, apiKey, wirePayload)
 export function startInspection(request) {
     const handle = String(request?.user?.profile?.handle || '');
     if (!handle) return;
+    if (getRequestTransientSession(request)) return;
 
     const body = request.body || {};
     const messages = Array.isArray(body.messages) ? body.messages : [];
@@ -210,11 +364,18 @@ export function startInspection(request) {
         type: 'chat',
         handle,
         timestamp: Date.now(),
+        // Set by the runner before dispatch starts. The inspector abort
+        // endpoint uses it to cancel the generation job (and its upstream
+        // fetch) without accepting an arbitrary job id from the client.
+        generationJobId: String(request?.lukerGenerationJob?.id || ''),
         source: String(body.chat_completion_source || body.api_type || 'unknown'),
         model: String(body.model || ''),
         stream: Boolean(body.stream),
         endpoint: '',
         apiKeyFingerprint: '',
+        // Which proxy carries this request. Credentials are stripped at
+        // capture time because the entry is exported and bundled verbatim.
+        networkProxy: describeNetworkProxy(request),
         messageCount: messages.length,
         messageRoles: messages.map(m => String(m?.role || '?')),
         promptCharLength: messages.reduce((sum, m) => {
@@ -257,6 +418,34 @@ export function startInspection(request) {
         status: 'running',
         httpStatus: null,
         error: '',
+        parseError: null,
+        rawDiagnostic: null,
+        plainTextFunctionCall: request?.__lukerPlainTextMeta
+            ? {
+                enabled: true,
+                mode: String(request.__lukerPlainTextMeta.mode || 'prompt_xml'),
+                triggerSignal: String(request.__lukerPlainTextMeta.triggerSignal || ''),
+                tools: Array.isArray(request.__lukerPlainTextMeta.tools) ? request.__lukerPlainTextMeta.tools : [],
+                toolChoice: request.__lukerPlainTextMeta.toolChoice ?? 'auto',
+                status: 'pending',
+                failureReason: null,
+                error: '',
+                calls: [],
+                displayText: '',
+                rawResponseText: '',
+                callRegionRaw: '',
+                callSpan: null,
+                attempt: Number.isInteger(request.__lukerPlainTextMeta.attempt) ? request.__lukerPlainTextMeta.attempt : 1,
+                maxAttempts: Number.isInteger(request.__lukerPlainTextMeta.maxAttempts) ? request.__lukerPlainTextMeta.maxAttempts : 1,
+                retryOf: request.__lukerPlainTextMeta.retryOf || null,
+                originalError: String(request.__lukerPlainTextMeta.originalError || ''),
+                finalStatus: null,
+            }
+            : null,
+        retryOf: request?.__inspectorRetryOf || null,
+        attempt: Number.isInteger(request?.__inspectorAttempt) ? request.__inspectorAttempt : 1,
+        retryEntryIds: [],
+        originalError: String(request?.__inspectorOriginalError || ''),
         // Normalized OpenAI-shape stop reason (stop/length/tool_calls/content_filter/…).
         // For native providers we translate their vocabulary into OAI's on capture so
         // list-scan filters and cross-provider stats stay comparable. `null` = never
@@ -294,13 +483,115 @@ export function findEntry(request) {
     return null;
 }
 
-// ---- Usage extraction helpers ----
+/**
+ * Abort signal for the current inspector entry, if the request type uses a
+ * per-entry controller (embedding / rerank). Chat, text and image requests
+ * return null — they are aborted through their generation job instead.
+ *
+ * @param {import('express').Request} request
+ * @returns {AbortSignal|null}
+ */
+export function getInspectionAbortSignal(request) {
+    const signal = request?.__inspectorAbortController?.signal;
+    return signal || null;
+}
+
+/**
+ * Mark a running entry as aborted. Keeps the original start timestamp so the
+ * duration reflects the time the request actually ran before the abort.
+ *
+ * @param {object} entry
+ * @param {string} reason
+ * @returns {boolean}
+ */
+function markEntryAborted(entry, reason) {
+    if (!entry || entry.status !== 'running') return false;
+    entry.status = 'aborted';
+    entry.durationMs = Date.now() - entry.timestamp;
+    entry.error = String(reason || '');
+    if (entry.plainTextFunctionCall?.enabled
+        && (entry.plainTextFunctionCall.status === 'pending' || entry.plainTextFunctionCall.status === 'parsing')) {
+        entry.plainTextFunctionCall.status = 'aborted';
+        entry.plainTextFunctionCall.failureReason = 'aborted';
+        entry.plainTextFunctionCall.error = entry.error;
+        entry.plainTextFunctionCall.finalStatus = 'aborted';
+    }
+    return true;
+}
+
+/**
+ * Abort the inspector entry that belongs to a generation job. Called by the
+ * generation-control abort endpoint after it has verified job ownership.
+ *
+ * @param {string} handle
+ * @param {string} jobId
+ * @param {string} [reason]
+ * @returns {object|null} the aborted entry, or null when no running entry matches
+ */
+export function abortInspectionByJobId(handle, jobId, reason = 'Aborted from request inspector') {
+    const h = String(handle || '');
+    const id = String(jobId || '');
+    if (!h || !id) return null;
+    const buf = buffers.get(h);
+    if (!buf) return null;
+    for (let i = buf.length - 1; i >= 0; i--) {
+        const entry = buf[i];
+        if (entry.generationJobId === id && markEntryAborted(entry, reason)) {
+            return entry;
+        }
+    }
+    return null;
+}
+
+/**
+ * Abort a non-job inspector entry (embedding / rerank) through its own
+ * AbortController. The pending HTTP request then fails with an AbortError,
+ * which the route translates into a 499 response.
+ *
+ * @param {string} handle
+ * @param {string} entryId
+ * @param {string} [reason]
+ * @returns {object|null} the aborted entry, or null when not abortable
+ */
+export function abortInspectionEntry(handle, entryId, reason = 'Aborted from request inspector') {
+    const h = String(handle || '');
+    const id = String(entryId || '');
+    if (!h || !id) return null;
+    const buf = buffers.get(h);
+    if (!buf) return null;
+    const entry = buf.find(e => e.id === id);
+    if (!entry || entry.status !== 'running') return null;
+    const controller = inspectionAbortControllers.get(id);
+    if (!controller) return null;
+    if (!markEntryAborted(entry, reason)) return null;
+    inspectionAbortControllers.delete(id);
+    try { controller.abort(reason); } catch { /* already aborted */ }
+    return entry;
+}
+
+/**
+ * How the inspector UI should abort this entry:
+ *   - 'job'     — cancel the generation job (chat / text / image)
+ *   - 'request' — abort the entry's own controller (embedding / rerank)
+ *   - ''        — not abortable
+ *
+ * @param {object} entry
+ * @returns {'job'|'request'|''}
+ */
+export function getAbortKind(entry) {
+    if (!entry || entry.status !== 'running') return '';
+    if (entry.generationJobId) return 'job';
+    if (inspectionAbortControllers.has(entry.id)) return 'request';
+    return '';
+}
+
+// ---- Shared protocol parser integration ----
 
 /**
  * SSE events come in two shapes depending on the caller:
  *   - inspector stream tap pushes plain strings (the SSE data line)
  *   - luker-generation jobs push { seq, data, ts } objects
- * Normalize to the string data line.
+ * Normalize to the string data line while preserving payload whitespace.
  */
 function normalizeEvent(e) {
     let raw = '';
@@ -308,920 +599,53 @@ function normalizeEvent(e) {
     else if (e && typeof e.data === 'string') raw = e.data;
     if (!raw) return '';
     if (raw.startsWith('data:')) {
-        raw = raw.slice(5).replace(/^\s+/, '');
+        raw = raw.startsWith('data: ') ? raw.slice(6) : raw.slice(5);
     }
     return raw;
 }
 
-// ---- Provider-error detection ----
-//
-// Some upstream providers return HTTP 200 with a body that carries an `error`
-// field instead of the usual choices/candidates payload — OpenAI-compatible
-// APIs sometimes surface rate-limit or context-length failures this way, and
-// SSE streams can inject `data: {"error":{...}}` frames mid-stream. Luker's
-// makersuite dispatch also constructs `{error:{message}}` payloads on its own
-// for Gemini's blocked-prompt / blocked-output branches so the client's
-// `data.error` handler fires with a descriptive message.
-//
-// These paths hit `completeInspection*` (dispatch signals "the fetch itself
-// succeeded, hand the payload to the inspector"), so without an `error`
-// field check they'd be marked status='success' with an empty response body
-// — a silent classification bug. The three helpers below are pure structural
-// checks: `error != null` and nothing else, no heuristics.
-
-/**
- * True when a non-streaming payload carries a top-level `error` field. Handles
- * both `error: 'string'` and `error: { message | code | type | ... }` shapes.
- * @param {*} payload
- * @returns {boolean}
- */
-function hasProviderError(payload) {
-    return payload != null
- && typeof payload === 'object'
- && payload.error != null;
+function applyParsedTurnToEntry(entry, turn) {
+    Object.assign(entry.usage, toInspectorUsage(turn.usage));
+    entry.responseText = turn.text;
+    entry.responseParts = turn.parts;
+    entry.finishReason = turn.finishReason;
+    entry.nativeFinishReason = turn.nativeFinishReason;
 }
 
-/**
- * Scan SSE events (tail-first, since the terminal frame is where providers
- * inject an `error` payload) and return the first frame's parsed `error`
- * value if any. Returns `null` when no error frame is present.
- * @param {Array<string|{data:string}>} events
- * @returns {*|null}
- */
-function findErrorFrameInStreamEvents(events) {
-    if (!Array.isArray(events) || events.length === 0) return null;
-    for (let i = events.length - 1; i >= 0; i--) {
-        const raw = normalizeEvent(events[i]);
-        if (!raw || raw === '[DONE]') continue;
-        let parsed;
-        try { parsed = JSON.parse(raw); } catch { continue; }
-        if (parsed?.luker) continue;
-        if (parsed?.error != null) return parsed.error;
-    }
-    return null;
-}
-
-/**
- * Coerce a provider-error value into a display string. Prefers `.message`,
- * falls back to `.code` / `.type`, then to `String(...)` for plain strings,
- * finally `JSON.stringify(...)` for opaque objects. Never returns empty
- * (falls back to `'error'` when the input is `{}`).
- * @param {*} err
- * @returns {string}
- */
-function extractProviderErrorMessage(err) {
-    if (err == null) return 'error';
-    if (typeof err === 'string') return err;
-    if (typeof err !== 'object') return String(err);
-    if (typeof err.message === 'string' && err.message) return err.message;
-    if (typeof err.code === 'string' && err.code) return err.code;
-    if (typeof err.type === 'string' && err.type) return err.type;
-    try {
-        const s = JSON.stringify(err);
-        return s && s !== '{}' ? s : 'error';
-    } catch {
-        return 'error';
+function applyParseFailureToEntry(entry, err, rawDiagnostic) {
+    entry.status = 'error';
+    entry.error = err.message;
+    entry.parseError = err instanceof ProtocolParseError
+        ? err.toDiagnostic()
+        : { protocol: String(entry.source || 'unknown'), stage: 'payload', location: 'root', message: String(err?.message || err) };
+    entry.rawDiagnostic = rawDiagnostic;
+    entry.responseText = '';
+    entry.responseParts = [];
+    entry.finishReason = null;
+    entry.nativeFinishReason = null;
+    if (entry.plainTextFunctionCall?.enabled
+        && (entry.plainTextFunctionCall.status === 'pending' || entry.plainTextFunctionCall.status === 'parsing')) {
+        entry.plainTextFunctionCall.status = 'parse_failed';
+        entry.plainTextFunctionCall.failureReason = 'syntax';
+        entry.plainTextFunctionCall.error = entry.error;
+        entry.plainTextFunctionCall.finalStatus = 'parse_failed';
     }
 }
 
-function extractUsageFromOAI(payload) {
-    const usage = payload?.usage;
-    if (!usage || typeof usage !== 'object') return {};
-    const inputDetails = usage.prompt_tokens_details
-        ?? usage.prompt_token_details
-        ?? usage.input_tokens_details
-        ?? usage.input_token_details;
-    return {
-        prompt_tokens: usage.prompt_tokens ?? null,
-        completion_tokens: usage.completion_tokens ?? null,
-        total_tokens: usage.total_tokens ?? null,
-        cache_read: inputDetails?.cached_tokens
-            ?? inputDetails?.cache_read_input_tokens
-            ?? usage.cache_read_input_tokens
-            ?? usage.prompt_cache_hit_tokens
-            ?? usage.cached_tokens
-            ?? usage.cachedContentTokenCount
-            ?? payload?.usageMetadata?.cachedContentTokenCount
-            ?? null,
-        cache_write: inputDetails?.cache_creation_tokens
-            ?? inputDetails?.cache_creation_input_tokens
-            ?? usage.cache_creation_input_tokens
-            ?? usage.prompt_cache_miss_tokens
-            ?? usage.cache_write
-            ?? null,
-    };
-}
-
-function extractUsageFromClaude(payload) {
-    const usage = payload?.usage;
-    if (!usage || typeof usage !== 'object') return {};
-    return {
-        prompt_tokens: usage.input_tokens ?? null,
-        completion_tokens: usage.output_tokens ?? null,
-        total_tokens: (usage.input_tokens ?? 0) + (usage.output_tokens ?? 0) || null,
-        cache_read: usage.cache_read_input_tokens ?? null,
-        cache_write: usage.cache_creation_input_tokens ?? null,
-    };
-}
-
-function extractUsageFromGemini(payload) {
-    const meta = payload?.usageMetadata;
-    if (!meta || typeof meta !== 'object') return {};
-    return {
-        prompt_tokens: meta.promptTokenCount ?? null,
-        completion_tokens: meta.candidatesTokenCount ?? null,
-        total_tokens: meta.totalTokenCount ?? null,
-        cache_read: meta.cachedContentTokenCount ?? null,
-        cache_write: null,
-    };
-}
-
-function extractUsageFromResponses(payload) {
-    const usage = payload?.usage;
-    if (!usage || typeof usage !== 'object') return {};
-    const promptTokens = usage.input_tokens ?? usage.prompt_tokens ?? null;
-    const completionTokens = usage.output_tokens ?? usage.completion_tokens ?? null;
-    let totalTokens = usage.total_tokens ?? null;
-    if (totalTokens == null && (promptTokens != null || completionTokens != null)) {
-        totalTokens = (promptTokens ?? 0) + (completionTokens ?? 0);
-    }
-    const inputDetails = usage.input_tokens_details
-        ?? usage.input_token_details
-        ?? usage.prompt_tokens_details
-        ?? usage.prompt_token_details;
-    const cacheRead = inputDetails?.cached_tokens
-        ?? inputDetails?.cache_read_input_tokens
-        ?? inputDetails?.cache_read_tokens
-        ?? usage.cache_read_input_tokens
-        ?? usage.cache_read_tokens
-        ?? usage.prompt_cache_hit_tokens
-        ?? usage.cached_tokens
-        ?? usage.cachedContentTokenCount
-        ?? payload?.usageMetadata?.cachedContentTokenCount
-        ?? null;
-    const cacheWrite = inputDetails?.cache_creation_tokens
-        ?? inputDetails?.cache_creation_input_tokens
-        ?? inputDetails?.cache_write_tokens
-        ?? usage.cache_creation_input_tokens
-        ?? usage.cache_creation_tokens
-        ?? usage.cache_write_input_tokens
-        ?? usage.cache_write_tokens
-        ?? usage.cache_write
-        ?? usage.prompt_cache_miss_tokens
-        ?? null;
-    return {
-        prompt_tokens: promptTokens,
-        completion_tokens: completionTokens,
-        total_tokens: totalTokens,
-        cache_read: cacheRead,
-        cache_write: cacheWrite,
-    };
-}
-
-// ---- Finish-reason extraction helpers ----
-
-// Claude stop_reason → OAI finish_reason. Kept in sync with the mapping used
-// on the response-normalization path (src/endpoints/backends/chat-completions.js
-// CLAUDE_STOP_REASON_TO_OAI) so inspector-normalized values match what the
-// client saw in `choices[0].finish_reason`. `pause_turn` and `refusal` have
-// no OAI vocabulary equivalent; leave them null on the normalized field and
-// rely on `nativeFinishReason` to carry the truth.
-const CLAUDE_STOP_TO_OAI = {
-    end_turn: 'stop',
-    stop_sequence: 'stop',
-    max_tokens: 'length',
-    tool_use: 'tool_calls',
-};
-
-// Gemini candidates[0].finishReason → OAI. Mirrors
-// GEMINI_FINISH_REASON_TO_OAI in the response normalizer. `OTHER`,
-// `MALFORMED_FUNCTION_CALL`, and `IMAGE_*` variants deliberately fall
-// through to null so the raw value is the sole source of truth for those.
-const GEMINI_FINISH_TO_OAI = {
-    STOP: 'stop',
-    MAX_TOKENS: 'length',
-    SAFETY: 'content_filter',
-    RECITATION: 'content_filter',
-    BLOCKLIST: 'content_filter',
-    PROHIBITED_CONTENT: 'content_filter',
-    SPII: 'content_filter',
-    LANGUAGE: 'content_filter',
-};
-
-// Cohere finish_reason → OAI. Mirrors COHERE_FINISH_REASON_TO_OAI.
-const COHERE_FINISH_TO_OAI = {
-    COMPLETE: 'stop',
-    STOP_SEQUENCE: 'stop',
-    MAX_TOKENS: 'length',
-    TOOL_CALL: 'tool_calls',
-    ERROR: null,
-};
-
-/**
- * Pull finish/stop reason from a non-streaming response.
- * Returns `{ finishReason, nativeFinishReason }` — either or both may be null
- * when the provider didn't send one (rare) or the payload shape doesn't
- * match the source. `nativeFinishReason` is preserved verbatim (Gemini's
- * SAFETY casing matters; OpenRouter passes through arbitrary upstream tags).
- *
- * @param {object} payload OAI-normalized reply
- * @param {object} [rawApiResponse] provider-native body (Claude/Gemini/Cohere)
- * @param {string} source backend id from body.chat_completion_source
- * @returns {{finishReason: string|null, nativeFinishReason: string|null}}
- */
-function extractFinishReasonFromPayload(payload, rawApiResponse, source) {
-    let nativeFinishReason = null;
-    let finishReason = null;
-
-    if (source === 'claude' && rawApiResponse?.stop_reason) {
-        nativeFinishReason = String(rawApiResponse.stop_reason);
-        finishReason = CLAUDE_STOP_TO_OAI[nativeFinishReason] ?? null;
-    } else if ((source === 'makersuite' || source === 'vertexai') && Array.isArray(rawApiResponse?.candidates)) {
-        const raw = rawApiResponse.candidates[0]?.finishReason;
-        if (raw) {
-            nativeFinishReason = String(raw);
-            finishReason = GEMINI_FINISH_TO_OAI[nativeFinishReason] ?? null;
-        }
-    } else if (source === 'cohere' && rawApiResponse?.finish_reason) {
-        nativeFinishReason = String(rawApiResponse.finish_reason);
-        finishReason = COHERE_FINISH_TO_OAI[nativeFinishReason] ?? null;
-    }
-
-    const respObj = (source === 'openai_responses' && rawApiResponse) ? rawApiResponse : payload;
-    if (source === 'openai_responses' || Array.isArray(respObj?.output)) {
-        const hasToolCall = Array.isArray(respObj?.output) && respObj.output.some(item => item?.type === 'function_call');
-        const status = respObj?.status ? String(respObj.status) : null;
-        const incompleteReason = respObj?.incomplete_details?.reason ? String(respObj.incomplete_details.reason) : null;
-        nativeFinishReason = status;
-        finishReason = hasToolCall
-            ? 'tool_calls'
-            : (status === 'completed'
-                ? 'stop'
-                : (status === 'incomplete'
-                    ? (incompleteReason === 'content_filter' ? 'content_filter' : 'length')
-                    : (status ?? null)));
-    }
-
-    // Fall back / augment from the OAI-shaped choices array. This is the
-    // primary path for OpenAI, DeepSeek, Mistral, xAI, AIMLAPI, OpenRouter,
-    // Azure, MiniMax, Chutes, ElectronHub, AI21, and any other OAI-compatible
-    // upstream that goes through the runner catch-all. OpenRouter also
-    // surfaces `native_finish_reason` on the choice — that's the upstream
-    // provider's original string (e.g. Groq's `length`, Together's `eos`),
-    // which is exactly what "native" means here even though the runner didn't
-    // see a separate raw body.
-    const choice = payload?.choices?.[0];
-    if (choice) {
-        if (!finishReason && choice.finish_reason) {
-            finishReason = String(choice.finish_reason);
-        }
-        if (!nativeFinishReason && choice.native_finish_reason) {
-            nativeFinishReason = String(choice.native_finish_reason);
-        } else if (!nativeFinishReason && choice.finish_reason) {
-            // For plain-OAI providers, native == normalized. Copy so the UI
-            // always has something to show when a reason exists at all.
-            nativeFinishReason = String(choice.finish_reason);
-        }
-    }
-
-    return { finishReason, nativeFinishReason };
-}
-
-/**
- * Pull finish reason from SSE events. Walks in reverse — the finish-carrying
- * frame is always at the tail of a well-formed stream (Claude message_delta,
- * Gemini final candidates chunk, OAI final delta with finish_reason set).
- *
- * @param {Array<string|{data:string}>} events
- * @param {string} source
- * @returns {{finishReason: string|null, nativeFinishReason: string|null}}
- */
-export function extractFinishReasonFromStreamEvents(events, source) {
-    if (!Array.isArray(events) || events.length === 0) {
-        return { finishReason: null, nativeFinishReason: null };
-    }
-
-    for (let i = events.length - 1; i >= 0; i--) {
-        const raw = normalizeEvent(events[i]);
-        if (!raw || raw === '[DONE]') continue;
-
-        let parsed;
-        try { parsed = JSON.parse(raw); } catch { continue; }
-        if (parsed?.luker) continue;
-
-        if (source === 'claude') {
-            // Anthropic streaming emits message_delta with the terminal
-            // stop_reason once the model releases the turn. Nothing else on
-            // the stream carries it.
-            if (parsed?.type === 'message_delta' && parsed?.delta?.stop_reason) {
-                const native = String(parsed.delta.stop_reason);
-                return { finishReason: CLAUDE_STOP_TO_OAI[native] ?? null, nativeFinishReason: native };
-            }
-            continue;
-        }
-
-        if (source === 'makersuite' || source === 'vertexai') {
-            const raw2 = parsed?.candidates?.[0]?.finishReason;
-            if (raw2) {
-                const native = String(raw2);
-                return { finishReason: GEMINI_FINISH_TO_OAI[native] ?? null, nativeFinishReason: native };
-            }
-            continue;
-        }
-
-        if (source === 'openai_responses' || parsed?.type === 'response.completed' || parsed?.type === 'response.incomplete') {
-            const resp = parsed?.response || parsed;
-            const status = resp?.status ? String(resp.status) : (parsed?.type === 'response.completed' ? 'completed' : 'incomplete');
-            const hasToolCalls = events.some(ev => {
-                const evRaw = normalizeEvent(ev);
-                if (!evRaw || evRaw === '[DONE]') return false;
-                let evParsed;
-                try { evParsed = JSON.parse(evRaw); } catch { return false; }
-                if (evParsed?.type === 'response.output_item.added') {
-                    return evParsed?.item?.type === 'function_call';
-                }
-                return evParsed?.type === 'response.function_call_arguments.delta';
-            });
-            const incompleteReason = resp?.incomplete_details?.reason ? String(resp.incomplete_details.reason) : null;
-            const norm = hasToolCalls
-                ? 'tool_calls'
-                : (status === 'completed'
-                    ? 'stop'
-                    : (status === 'incomplete'
-                        ? (incompleteReason === 'content_filter' ? 'content_filter' : 'length')
-                        : status));
-            return { finishReason: norm, nativeFinishReason: status };
-        }
-
-        // OpenAI / OpenAI-compatible. finish_reason on the choice (either
-        // in delta or on the choice itself for providers that fold it in).
-        // Also pick up OpenRouter's `native_finish_reason` when present.
-        const choice = parsed?.choices?.[0];
-        if (!choice) continue;
-        const norm = choice.finish_reason ?? choice.delta?.finish_reason;
-        const nat = choice.native_finish_reason ?? choice.delta?.native_finish_reason;
-        if (norm || nat) {
-            return {
-                finishReason: norm ? String(norm) : null,
-                nativeFinishReason: nat ? String(nat) : (norm ? String(norm) : null),
-            };
-        }
-    }
-
-    return { finishReason: null, nativeFinishReason: null };
-}
-
-/**
- * Extract usage from SSE stream events.
- * @param {string[]} events
- * @param {string} source
- * @returns {object}
- */
-export function extractUsageFromStreamEvents(events, source) {
-    if (!Array.isArray(events) || events.length === 0) return {};
-
-    for (let i = events.length - 1; i >= 0; i--) {
-        const raw = normalizeEvent(events[i]);
-        if (!raw || raw === '[DONE]') continue;
-
-        let parsed;
-        try {
-            parsed = JSON.parse(raw);
-        } catch {
-            continue;
-        }
-
-        if (parsed?.luker) continue;
-
-        if (source === 'claude') {
-            if (parsed?.type === 'message_delta' && parsed?.usage) {
-                return extractUsageFromClaude({ usage: parsed.usage });
-            }
-            if (parsed?.type === 'message_start' && parsed?.message?.usage) {
-                return extractUsageFromClaude({ usage: parsed.message.usage });
-            }
-        }
-
-        if (source === 'makersuite' || source === 'vertexai') {
-            if (parsed?.usageMetadata) {
-                return extractUsageFromGemini(parsed);
-            }
-        }
-
-        if (source === 'openai_responses' || parsed?.type === 'response.completed' || parsed?.type === 'response.incomplete') {
-            const usageObj = parsed?.response?.usage || parsed?.usage;
-            if (usageObj) {
-                return extractUsageFromResponses({ usage: usageObj });
-            }
-        }
-
-        if (parsed?.usage) {
-            const oai = extractUsageFromOAI(parsed);
-            if (oai.prompt_tokens != null) return oai;
-            const respUsage = extractUsageFromResponses(parsed);
-            if (respUsage.prompt_tokens != null) return respUsage;
-        }
-    }
-
-    return {};
-}
-
-/**
- * Extract response text from SSE stream events as a fallback when the caller
- * didn't accumulate text itself.
- * @param {string[]} events
- * @param {string} source
- * @returns {string}
- */
-function extractTextFromStreamEvents(events, source) {
-    if (!Array.isArray(events) || events.length === 0) return '';
-    const out = [];
-    for (const ev of events) {
-        const raw = normalizeEvent(ev);
-        if (!raw || raw === '[DONE]') continue;
-        let parsed;
-        try { parsed = JSON.parse(raw); } catch { continue; }
-        if (parsed?.luker) continue;
-
-        if (source === 'claude') {
-            if (parsed?.type === 'content_block_delta' && parsed?.delta?.type === 'text_delta') {
-                out.push(parsed.delta.text || '');
-            }
-            continue;
-        }
-        if (source === 'makersuite' || source === 'vertexai') {
-            const parts = parsed?.candidates?.[0]?.content?.parts;
-            if (Array.isArray(parts)) {
-                for (const p of parts) if (typeof p?.text === 'string') out.push(p.text);
-            }
-            continue;
-        }
-        if (source === 'openai_responses' || parsed?.type?.startsWith?.('response.')) {
-            if (parsed?.type === 'response.output_text.delta' && typeof parsed.delta === 'string') {
-                out.push(parsed.delta);
-            }
-            continue;
-        }
-        // OpenAI / generic
-        const delta = parsed?.choices?.[0]?.delta?.content
- ?? parsed?.choices?.[0]?.text
- ?? parsed?.choices?.[0]?.message?.content;
-        if (typeof delta === 'string') out.push(delta);
-        else if (Array.isArray(delta)) {
-            for (const p of delta) if (p?.type === 'text' && typeof p.text === 'string') out.push(p.text);
-        }
-    }
-    return out.join('');
-}
-
-/**
- * Extract ordered response parts from SSE stream events.
- * Each part is either {type:'text', text} or
- * {type:'tool_call', id, name, args}.
- *
- * Handles three streaming dialects:
- *   - Claude: content_block_start / content_block_delta with index-keyed
- *     blocks of either text_delta or input_json_delta
- *   - Gemini: candidates[0].content.parts containing text or functionCall
- *   - OpenAI (and OpenAI-compatible): delta.content text + index-keyed
- *     delta.tool_calls increments whose function.arguments is appended as
- *     a JSON string
- */
-function extractPartsFromStreamEvents(events, source) {
-    if (!Array.isArray(events) || events.length === 0) return [];
-
-    if (source === 'claude') {
-        /** @type {Map<number, {type:string,text:string,name:string,id:string,inputJson:string,thinking:string,signature:string,data:string}>} */
-        const blocks = new Map();
-        const order = [];
-        const ensureBlock = (idx) => {
-            let b = blocks.get(idx);
-            if (!b) {
-                b = { type: 'text', text: '', name: '', id: '', inputJson: '', thinking: '', signature: '', data: '' };
-                blocks.set(idx, b);
-                order.push(idx);
-            }
-            return b;
-        };
-        for (const ev of events) {
-            const raw = normalizeEvent(ev);
-            if (!raw || raw === '[DONE]') continue;
-            let parsed;
-            try { parsed = JSON.parse(raw); } catch { continue; }
-            if (parsed?.luker) continue;
-
-            if (parsed?.type === 'content_block_start') {
-                const idx = parsed.index ?? 0;
-                const cb = parsed.content_block || {};
-                const b = ensureBlock(idx);
-                b.type = cb.type || 'text';
-                if (cb.type === 'text' && typeof cb.text === 'string') b.text = cb.text;
-                if (cb.type === 'thinking' && typeof cb.thinking === 'string') b.thinking = cb.thinking;
-                if (cb.type === 'thinking' && typeof cb.signature === 'string') b.signature = cb.signature;
-                if (cb.type === 'redacted_thinking' && typeof cb.data === 'string') b.data = cb.data;
-                if (cb.name) b.name = cb.name;
-                if (cb.id) b.id = cb.id;
-            } else if (parsed?.type === 'content_block_delta') {
-                const idx = parsed.index ?? 0;
-                const b = ensureBlock(idx);
-                const d = parsed.delta;
-                if (d?.type === 'text_delta' && typeof d.text === 'string') b.text += d.text;
-                else if (d?.type === 'input_json_delta' && typeof d.partial_json === 'string') b.inputJson += d.partial_json;
-                else if (d?.type === 'thinking_delta' && typeof d.thinking === 'string') b.thinking += d.thinking;
-                else if (d?.type === 'signature_delta' && typeof d.signature === 'string') b.signature += d.signature;
-            }
-        }
-
-        const parts = [];
-        for (const idx of order) {
-            const b = blocks.get(idx);
-            if (!b) continue;
-            if (b.type === 'text') {
-                if (b.text) parts.push({ type: 'text', text: b.text });
-            } else if (b.type === 'tool_use') {
-                parts.push({ type: 'tool_call', id: b.id, name: b.name, args: coerceToolArgs(b.inputJson) });
-            } else if (b.type === 'thinking') {
-                parts.push({ type: 'reasoning', kind: 'thinking', text: b.thinking, signature: b.signature });
-            } else if (b.type === 'redacted_thinking') {
-                parts.push({ type: 'reasoning', kind: 'redacted_thinking', data: b.data });
-            }
-        }
-        return parts;
-    }
-
-    if (source === 'makersuite' || source === 'vertexai') {
-        const parts = [];
-        let textAccum = '';
-        const flushText = () => {
-            if (textAccum) { parts.push({ type: 'text', text: textAccum }); textAccum = ''; }
-        };
-        for (const ev of events) {
-            const raw = normalizeEvent(ev);
-            if (!raw || raw === '[DONE]') continue;
-            let parsed;
-            try { parsed = JSON.parse(raw); } catch { continue; }
-            if (parsed?.luker) continue;
-            const geminiParts = parsed?.candidates?.[0]?.content?.parts;
-            if (!Array.isArray(geminiParts)) continue;
-            for (const p of geminiParts) {
-                if (typeof p?.text === 'string') {
-                    textAccum += p.text;
-                } else if (p?.functionCall) {
-                    flushText();
-                    parts.push({ type: 'tool_call', id: '', name: p.functionCall.name || '', args: p.functionCall.args ?? {} });
-                }
-            }
-        }
-        flushText();
-        return parts;
-    }
-
-    if (source === 'openai_responses') {
-        const parts = [];
-        let textAccum = '';
-        let reasoningAccum = '';
-        /** @type {Map<number, {id: string, name: string, argsStr: string}>} */
-        const toolCalls = new Map();
-        const toolOrder = [];
-
-        const flushText = () => {
-            if (textAccum) { parts.push({ type: 'text', text: textAccum }); textAccum = ''; }
-        };
-        const flushReasoning = () => {
-            if (reasoningAccum) { parts.push({ type: 'reasoning', kind: 'text', text: reasoningAccum }); reasoningAccum = ''; }
-        };
-
-        for (const ev of events) {
-            const raw = normalizeEvent(ev);
-            if (!raw || raw === '[DONE]') continue;
-            let parsed;
-            try { parsed = JSON.parse(raw); } catch { continue; }
-            if (parsed?.luker) continue;
-
-            const type = parsed?.type;
-            if (type === 'response.output_text.delta' && typeof parsed.delta === 'string') {
-                flushReasoning();
-                textAccum += parsed.delta;
-            } else if ((type === 'response.reasoning_text.delta' || type === 'response.reasoning_summary_text.delta') && typeof parsed.delta === 'string') {
-                flushText();
-                reasoningAccum += parsed.delta;
-            } else if (type === 'response.output_item.added') {
-                const item = parsed.item;
-                if (item?.type === 'function_call') {
-                    const idx = Number(parsed.output_index ?? toolOrder.length);
-                    toolCalls.set(idx, {
-                        id: String(item.call_id || item.id || ''),
-                        name: String(item.name || ''),
-                        argsStr: '',
-                    });
-                    if (!toolOrder.includes(idx)) toolOrder.push(idx);
-                }
-            } else if (type === 'response.function_call_arguments.delta') {
-                const idx = Number(parsed.output_index ?? 0);
-                const tc = toolCalls.get(idx);
-                if (tc && typeof parsed.delta === 'string') {
-                    tc.argsStr += parsed.delta;
-                }
-            }
-        }
-        flushReasoning();
-        flushText();
-        for (const idx of toolOrder) {
-            const tc = toolCalls.get(idx);
-            if (tc) {
-                parts.push({
-                    type: 'tool_call',
-                    id: tc.id,
-                    name: tc.name,
-                    args: coerceToolArgs(tc.argsStr),
-                });
-            }
-        }
-        return parts;
-    }
-
-    // OpenAI / OpenAI-compatible
-    let textAccum = '';
-    let reasoningTextAccum = '';
-    /** @type {Map<string, object>} keyed by detail.id (fallback ordinal); preserves reasoning_details entries */
-    const reasoningDetails = new Map();
-    const reasoningDetailsOrder = [];
-    /** @type {Map<number, {id:string,name:string,argsStr:string}>} */
-    const toolCalls = new Map();
-    const toolOrder = [];
-    const ensureToolCall = (idx) => {
-        let t = toolCalls.get(idx);
-        if (!t) {
-            t = { id: '', name: '', argsStr: '' };
-            toolCalls.set(idx, t);
-            toolOrder.push(idx);
-        }
-        return t;
-    };
-    const ingestReasoningDetails = (arr) => {
-        if (!Array.isArray(arr)) return;
-        for (const detail of arr) {
-            if (!detail || typeof detail !== 'object') continue;
-            const key = detail.id != null ? String(detail.id) : `__ordinal_${reasoningDetailsOrder.length}`;
-            if (!reasoningDetails.has(key)) {
-                reasoningDetails.set(key, { ...detail });
-                reasoningDetailsOrder.push(key);
-            } else {
-                // Streamed data payloads arrive fragmented across multiple deltas;
-                // append instead of overwrite. Metadata fields (type/id/format/index)
-                // are same-value across increments — last-write-wins is safe.
-                const existing = reasoningDetails.get(key);
-                for (const [k, v] of Object.entries(detail)) {
-                    if (k === 'data' && typeof v === 'string' && typeof existing.data === 'string') {
-                        existing.data = existing.data + v;
-                    } else {
-                        existing[k] = v;
-                    }
-                }
-            }
-        }
-    };
-    for (const ev of events) {
-        const raw = normalizeEvent(ev);
-        if (!raw || raw === '[DONE]') continue;
-        let parsed;
-        try { parsed = JSON.parse(raw); } catch { continue; }
-        if (parsed?.luker) continue;
-        const delta = parsed?.choices?.[0]?.delta;
-        if (!delta) continue;
-        const content = delta.content;
-        if (typeof content === 'string') textAccum += content;
-        else if (Array.isArray(content)) {
-            for (const p of content) if (p?.type === 'text' && typeof p.text === 'string') textAccum += p.text;
-        }
-        if (typeof delta.reasoning_content === 'string') reasoningTextAccum += delta.reasoning_content;
-        if (typeof delta.reasoning === 'string') reasoningTextAccum += delta.reasoning;
-        if (Array.isArray(delta.reasoning_details)) ingestReasoningDetails(delta.reasoning_details);
-        if (Array.isArray(delta.tool_calls)) {
-            for (const tc of delta.tool_calls) {
-                const idx = tc?.index ?? 0;
-                const t = ensureToolCall(idx);
-                if (tc?.id) t.id = tc.id;
-                if (tc?.function?.name) t.name = tc.function.name;
-                if (typeof tc?.function?.arguments === 'string') t.argsStr += tc.function.arguments;
-            }
-        }
-    }
-
-    const parts = [];
-    if (reasoningTextAccum) parts.push({ type: 'reasoning', kind: 'text', text: reasoningTextAccum });
-    if (reasoningDetailsOrder.length) {
-        parts.push({
-            type: 'reasoning',
-            kind: 'details',
-            details: reasoningDetailsOrder.map(k => reasoningDetails.get(k)),
-        });
-    }
-    if (textAccum) parts.push({ type: 'text', text: textAccum });
-    for (const idx of toolOrder) {
-        const t = toolCalls.get(idx);
-        parts.push({ type: 'tool_call', id: t.id, name: t.name, args: coerceToolArgs(t.argsStr) });
-    }
-    return parts;
-}
-
-/**
- * Extract response text from a non-streaming payload.
- * @param {object} payload OpenAI-shaped payload (post-conversion in chat-completions)
- * @param {string} source backend identifier
- * @param {object} [rawApiResponse] native API response (pre-conversion), if available
- * @returns {string}
- */
-function extractTextFromPayload(payload, source, rawApiResponse) {
-    if (rawApiResponse) {
-        if (source === 'claude' && Array.isArray(rawApiResponse.content)) {
-            return rawApiResponse.content
-                .filter(p => p?.type === 'text' && typeof p.text === 'string')
-                .map(p => p.text)
-                .join('');
-        }
-        if ((source === 'makersuite' || source === 'vertexai') && Array.isArray(rawApiResponse.candidates)) {
-            const parts = rawApiResponse.candidates[0]?.content?.parts;
-            if (Array.isArray(parts)) {
-                return parts.filter(p => typeof p?.text === 'string').map(p => p.text).join('');
-            }
-        }
-    }
-    const respObj = (source === 'openai_responses' && rawApiResponse) ? rawApiResponse : payload;
-    if (source === 'openai_responses' || Array.isArray(respObj?.output)) {
-        const out = [];
-        for (const item of Array.isArray(respObj?.output) ? respObj.output : []) {
-            if (item?.type === 'message' && Array.isArray(item.content)) {
-                for (const part of item.content) {
-                    if (part?.type === 'output_text' && typeof part.text === 'string') {
-                        out.push(part.text);
-                    }
-                }
-            }
-        }
-        if (out.length > 0) return out.join('');
-    }
-    const choice = payload?.choices?.[0];
-    const msgContent = choice?.message?.content ?? choice?.text;
-    if (typeof msgContent === 'string') return msgContent;
-    if (Array.isArray(msgContent)) {
-        return msgContent
-            .filter(p => p?.type === 'text' && typeof p.text === 'string')
-            .map(p => p.text)
-            .join('');
-    }
+function extractLegacyTextGenText(payload) {
+    if (!payload || typeof payload !== 'object') return '';
+    if (typeof payload.results?.[0]?.text === 'string') return payload.results[0].text;
+    if (typeof payload.output === 'string') return payload.output;
+    if (typeof payload.choices?.[0]?.text === 'string') return payload.choices[0].text;
+    if (typeof payload.response === 'string') return payload.response;
+    if (typeof payload.text === 'string') return payload.text;
     return '';
 }
 
 /**
- * Coerce a tool-call args field into a plain object (parsing JSON strings).
- * Falls back to the original value if parsing fails.
- */
-function coerceToolArgs(raw) {
-    if (raw == null) return {};
-    if (typeof raw === 'string') {
-        try { return JSON.parse(raw); } catch { return raw; }
-    }
-    return raw;
-}
-
-/**
- * Extract ordered response parts from a non-streaming payload.
- * Each part is either {type:'text', text} or
- * {type:'tool_call', id, name, args}.
- */
-function extractPartsFromPayload(payload, source, rawApiResponse) {
-    const parts = [];
-
-    if (rawApiResponse) {
-        if (source === 'claude' && Array.isArray(rawApiResponse.content)) {
-            for (const p of rawApiResponse.content) {
-                if (p?.type === 'text' && typeof p.text === 'string') {
-                    if (p.text) parts.push({ type: 'text', text: p.text });
-                } else if (p?.type === 'tool_use') {
-                    parts.push({ type: 'tool_call', id: p.id || '', name: p.name || '', args: p.input ?? {} });
-                } else if (p?.type === 'thinking') {
-                    parts.push({
-                        type: 'reasoning',
-                        kind: 'thinking',
-                        text: typeof p.thinking === 'string' ? p.thinking : '',
-                        signature: typeof p.signature === 'string' ? p.signature : '',
-                    });
-                } else if (p?.type === 'redacted_thinking') {
-                    parts.push({
-                        type: 'reasoning',
-                        kind: 'redacted_thinking',
-                        data: typeof p.data === 'string' ? p.data : '',
-                    });
-                }
-            }
-            return parts;
-        }
-        if ((source === 'makersuite' || source === 'vertexai') && Array.isArray(rawApiResponse.candidates)) {
-            const geminiParts = rawApiResponse.candidates[0]?.content?.parts;
-            if (Array.isArray(geminiParts)) {
-                for (const p of geminiParts) {
-                    if (typeof p?.text === 'string') {
-                        if (p.text) parts.push({ type: 'text', text: p.text });
-                    } else if (p?.functionCall) {
-                        parts.push({ type: 'tool_call', id: '', name: p.functionCall.name || '', args: p.functionCall.args ?? {} });
-                    }
-                }
-                return parts;
-            }
-        }
-    }
-
-    const respObj = (source === 'openai_responses' && rawApiResponse) ? rawApiResponse : payload;
-    if (source === 'openai_responses' || Array.isArray(respObj?.output)) {
-        for (const item of Array.isArray(respObj?.output) ? respObj.output : []) {
-            if (item?.type === 'message' && Array.isArray(item.content)) {
-                for (const p of item.content) {
-                    if (p?.type === 'output_text' && typeof p.text === 'string' && p.text) {
-                        parts.push({ type: 'text', text: p.text });
-                    }
-                }
-            } else if (item?.type === 'reasoning') {
-                for (const summary of Array.isArray(item.summary) ? item.summary : []) {
-                    if (summary?.type === 'summary_text' && typeof summary.text === 'string' && summary.text) {
-                        parts.push({ type: 'reasoning', kind: 'thinking', text: summary.text });
-                    }
-                }
-                if (typeof item.text === 'string' && item.text) {
-                    parts.push({ type: 'reasoning', kind: 'thinking', text: item.text });
-                }
-            } else if (item?.type === 'function_call') {
-                parts.push({
-                    type: 'tool_call',
-                    id: String(item.call_id || item.id || ''),
-                    name: String(item.name || ''),
-                    args: coerceToolArgs(item.arguments),
-                });
-            }
-        }
-        return parts;
-    }
-
-    const choice = payload?.choices?.[0];
-    if (choice) {
-        const msg = choice?.message || {};
-        if (typeof msg.reasoning_content === 'string' && msg.reasoning_content) {
-            parts.push({ type: 'reasoning', kind: 'text', text: msg.reasoning_content });
-        } else if (typeof msg.reasoning === 'string' && msg.reasoning) {
-            parts.push({ type: 'reasoning', kind: 'text', text: msg.reasoning });
-        }
-        if (Array.isArray(msg.reasoning_details) && msg.reasoning_details.length) {
-            parts.push({ type: 'reasoning', kind: 'details', details: msg.reasoning_details });
-        }
-        if (Array.isArray(msg.reasoning_blocks) && msg.reasoning_blocks.length) {
-            for (const b of msg.reasoning_blocks) {
-                if (b?.type === 'thinking') {
-                    parts.push({
-                        type: 'reasoning',
-                        kind: 'thinking',
-                        text: typeof b.thinking === 'string' ? b.thinking : '',
-                        signature: typeof b.signature === 'string' ? b.signature : '',
-                    });
-                } else if (b?.type === 'redacted_thinking') {
-                    parts.push({
-                        type: 'reasoning',
-                        kind: 'redacted_thinking',
-                        data: typeof b.data === 'string' ? b.data : '',
-                    });
-                }
-            }
-        }
-        const msgContent = msg.content ?? choice?.text;
-        if (typeof msgContent === 'string' && msgContent) {
-            parts.push({ type: 'text', text: msgContent });
-        } else if (Array.isArray(msgContent)) {
-            for (const p of msgContent) {
-                if (p?.type === 'text' && typeof p.text === 'string' && p.text) {
-                    parts.push({ type: 'text', text: p.text });
-                }
-            }
-        }
-        const tcs = msg.tool_calls;
-        if (Array.isArray(tcs)) {
-            for (const tc of tcs) {
-                parts.push({
-                    type: 'tool_call',
-                    id: tc?.id || '',
-                    name: tc?.function?.name || tc?.name || '',
-                    args: coerceToolArgs(tc?.function?.arguments ?? tc?.arguments),
-                });
-            }
-        }
-        const fc = msg.function_call;
-        if (fc) {
-            parts.push({ type: 'tool_call', id: '', name: fc.name || '', args: coerceToolArgs(fc.arguments) });
-        }
-    }
-    return parts;
-}
-
-/**
- * Complete an inspection with success + usage data from a non-streaming response.
+ * Complete an inspection from a non-streaming response using the shared
+ * strict protocol parser. Never switches protocols on mismatch and never
+ * renders invalid responses as valid output.
  * @param {import('express').Request} request
  * @param {object} payload
  * @param {object} [rawApiResponse]
@@ -1229,100 +653,269 @@ function extractPartsFromPayload(payload, source, rawApiResponse) {
 export function completeInspection(request, payload, rawApiResponse) {
     const entry = findEntry(request);
     if (!entry) return;
+    // An inspector abort may race the dispatch's completion callback. The
+    // abort wins: never overwrite an explicit user-visible abort with success.
+    if (entry.status === 'aborted') return;
 
     entry.status = 'success';
     entry.durationMs = Date.now() - entry.timestamp;
     entry.httpStatus = 200;
+    entry.parseError = null;
+    entry.rawDiagnostic = null;
 
-    const source = entry.source;
-    let usage = {};
-
-    if (rawApiResponse) {
-        if (source === 'claude') {
-            usage = extractUsageFromClaude(rawApiResponse);
-        } else if (source === 'makersuite' || source === 'vertexai') {
-            usage = extractUsageFromGemini(rawApiResponse);
-        } else if (source === 'openai_responses') {
-            usage = extractUsageFromResponses(rawApiResponse);
+    const protocol = resolveWireProtocol(entry.source);
+    if (!protocol) {
+        if (payload && typeof payload === 'object' && payload.error != null) {
+            entry.status = 'error';
+            entry.error = extractProviderErrorMessage(payload.error);
+        } else {
+            const text = extractLegacyTextGenText(rawApiResponse ?? payload);
+            entry.responseText = text;
+            entry.responseParts = text ? [{ type: 'text', text }] : [];
         }
+        inspectorLedger.retouch(entry);
+        enforceByteBudget();
+        return;
     }
 
-    if (!usage.prompt_tokens) {
-        if (source === 'openai_responses' || payload?.usage?.input_tokens != null || Array.isArray(payload?.output)) {
-            const respUsage = extractUsageFromResponses(payload);
-            if (respUsage.prompt_tokens != null) {
-                usage = respUsage;
+    const wirePayload = (rawApiResponse !== undefined && rawApiResponse !== null) ? rawApiResponse : payload;
+
+    try {
+        const turn = parseProtocolResponse(protocol, wirePayload);
+        applyParsedTurnToEntry(entry, turn);
+        // Preserve upstream provider-error classification if a caller still
+        // passes an explicit error envelope alongside rawApiResponse.
+        if (payload && typeof payload === 'object' && payload.error != null) {
+            entry.status = 'error';
+            entry.error = extractProviderErrorMessage(payload.error);
+        }
+    } catch (err) {
+        if (err instanceof ProtocolParseError && err.stage === 'provider_error') {
+            entry.status = 'error';
+            entry.error = err.message;
+            if (entry.plainTextFunctionCall?.enabled
+                && (entry.plainTextFunctionCall.status === 'pending' || entry.plainTextFunctionCall.status === 'parsing')) {
+                entry.plainTextFunctionCall.status = 'network_error';
+                entry.plainTextFunctionCall.failureReason = 'network';
+                entry.plainTextFunctionCall.error = entry.error;
+                entry.plainTextFunctionCall.finalStatus = 'network_error';
             }
+        } else {
+            applyParseFailureToEntry(entry, err, {
+                kind: 'non-streaming',
+                protocol,
+                payload: wirePayload,
+            });
         }
     }
 
-    if (!usage.prompt_tokens) {
-        const oaiUsage = extractUsageFromOAI(payload);
-        if (oaiUsage.prompt_tokens) {
-            usage = oaiUsage;
-        }
-    }
-
-    Object.assign(entry.usage, usage);
-    entry.responseText = extractTextFromPayload(payload, source, rawApiResponse);
-    entry.responseParts = extractPartsFromPayload(payload, source, rawApiResponse);
-
-    const fr = extractFinishReasonFromPayload(payload, rawApiResponse, source);
-    entry.finishReason = fr.finishReason;
-    entry.nativeFinishReason = fr.nativeFinishReason;
-
-    // HTTP 200 but body carries `{ error: {...} }` — provider signalled failure
-    // through the payload instead of a non-2xx status. Reclassify from success
-    // to error and surface the message; `httpStatus` stays 200 (truthful) so
-    // the UI shows the "HTTP OK, body was an error" case explicitly.
-    if (hasProviderError(payload)) {
-        entry.status = 'error';
-        entry.error = extractProviderErrorMessage(payload.error);
-    }
+    inspectorLedger.retouch(entry);
+    enforceByteBudget();
 }
 
 /**
- * Complete an inspection from streaming events.
+ * Complete an inspection from streaming SSE events using the shared strict
+ * protocol parser. Invalid JSON, cross-protocol mismatches, broken tool
+ * correlation, and premature EOF fail with structured parseError + rawDiagnostic.
+ *
  * @param {import('express').Request} request
- * @param {string[]} events
- * @param {string} [accumulatedText] caller-side accumulated text (preferred over re-parsing events)
+ * @param {Array<string|{data:string,event?:string}>} events
+ * @param {string} [_accumulatedText] Deprecated legacy parameter; text is derived solely from the shared parser
  */
-export function completeInspectionFromStream(request, events, accumulatedText) {
+export function completeInspectionFromStream(request, events, _accumulatedText) {
     const entry = findEntry(request);
     if (!entry) return;
+    if (entry.status === 'aborted') return;
 
     entry.status = 'success';
     entry.durationMs = Date.now() - entry.timestamp;
     entry.httpStatus = 200;
+    entry.parseError = null;
+    entry.rawDiagnostic = null;
 
-    const usage = extractUsageFromStreamEvents(events, entry.source);
-    Object.assign(entry.usage, usage);
-
-    entry.responseParts = extractPartsFromStreamEvents(events, entry.source);
-
-    if (typeof accumulatedText === 'string' && accumulatedText.length) {
-        entry.responseText = accumulatedText;
-    } else {
-        entry.responseText = entry.responseParts
-            .filter(p => p.type === 'text')
-            .map(p => p.text)
-            .join('') || extractTextFromStreamEvents(events, entry.source);
+    const protocol = resolveWireProtocol(entry.source);
+    if (!protocol) {
+        const text = typeof _accumulatedText === 'string' ? _accumulatedText : '';
+        entry.responseText = text;
+        entry.responseParts = text ? [{ type: 'text', text }] : [];
+        inspectorLedger.retouch(entry);
+        enforceByteBudget();
+        return;
     }
 
-    const fr = extractFinishReasonFromStreamEvents(events, entry.source);
-    entry.finishReason = fr.finishReason;
-    entry.nativeFinishReason = fr.nativeFinishReason;
+    const normalizedEvents = Array.isArray(events) ? events : [];
+    const parser = createProtocolStreamParser(protocol);
 
-    // SSE stream carried a `data: {"error":{...}}` frame — provider aborted
-    // mid-stream (rate limit, context length, policy trigger, upstream cut).
-    // Reclassify from success to error and surface the message; already
-    // accumulated deltas stay in responseText / responseParts so the user can
-    // see how far the model got before the stream broke.
-    const providerError = findErrorFrameInStreamEvents(events);
-    if (providerError != null) {
+    try {
+        for (const ev of normalizedEvents) {
+            const raw = normalizeEvent(ev);
+            if (!raw) continue;
+            const eventName = (ev && typeof ev === 'object' && typeof ev.event === 'string') ? ev.event : '';
+            parser.feedFrame(raw, eventName);
+        }
+        const turn = parser.finish();
+        applyParsedTurnToEntry(entry, turn);
+    } catch (err) {
+        if (err instanceof ProtocolParseError && err.stage === 'eof') {
+            const partial = parser.getSnapshot();
+            if (!isParsedTurnEmpty(partial)) {
+                applyParsedTurnToEntry(entry, partial);
+            } else {
+                applyParseFailureToEntry(entry, err, {
+                    kind: 'stream',
+                    protocol,
+                    events: normalizedEvents.map(normalizeEvent),
+                });
+            }
+        } else if (err instanceof ProtocolParseError && err.stage === 'provider_error') {
+            const partial = parser.getSnapshot();
+            applyParsedTurnToEntry(entry, partial);
+            entry.status = 'error';
+            entry.error = err.message;
+            if (entry.plainTextFunctionCall?.enabled
+                && (entry.plainTextFunctionCall.status === 'pending' || entry.plainTextFunctionCall.status === 'parsing')) {
+                entry.plainTextFunctionCall.status = 'network_error';
+                entry.plainTextFunctionCall.failureReason = 'network';
+                entry.plainTextFunctionCall.error = entry.error;
+                entry.plainTextFunctionCall.finalStatus = 'network_error';
+            }
+        } else {
+            applyParseFailureToEntry(entry, err, {
+                kind: 'stream',
+                protocol,
+                events: normalizedEvents.map(normalizeEvent),
+            });
+        }
+    }
+
+    inspectorLedger.retouch(entry);
+    enforceByteBudget();
+}
+
+/**
+ * Mark an inspection as failed with a structured parse error and labeled raw
+ * diagnostic payload (e.g. non-JSON body returned on HTTP 200).
+ * @param {import('express').Request} request
+ * @param {Error} err
+ * @param {*} rawDiagnostic
+ * @param {number} [httpStatus]
+ */
+export function failInspectionParseError(request, err, rawDiagnostic, httpStatus = 200) {
+    const entry = findEntry(request);
+    if (!entry) return;
+    if (entry.status === 'aborted') return;
+
+    entry.durationMs = Date.now() - entry.timestamp;
+    entry.httpStatus = httpStatus;
+    applyParseFailureToEntry(entry, err, rawDiagnostic);
+    inspectorLedger.retouch(entry);
+    enforceByteBudget();
+}
+
+/**
+ * Update live plain-text function-call metadata on a running inspection entry
+ * (e.g. transitioning into `parsing` while streaming or recording abort/network
+ * failure reasons).
+ * @param {import('express').Request} request
+ * @param {object} patch
+ */
+export function updateInspectionPlainTextState(request, patch) {
+    const entry = findEntry(request);
+    if (!entry || !patch || typeof patch !== 'object') return;
+    if (!entry.plainTextFunctionCall) {
+        entry.plainTextFunctionCall = { enabled: true };
+    }
+    Object.assign(entry.plainTextFunctionCall, patch);
+    inspectorLedger.retouch(entry);
+}
+
+/**
+ * Apply the authoritative backend plain-text function-call parse result onto
+ * an inspection entry, preserving preceding thinking/text parts in exact order
+ * and replacing only the call region with a toggleable `plain_text_tool_calls`
+ * part.
+ * @param {import('express').Request} request
+ * @param {{ turn: object, ptResult: object, config: object, attempt?: number, maxAttempts?: number, retryOf?: string|null, originalError?: string }} params
+ */
+export function applyInspectionPlainTextResult(request, {
+    turn,
+    ptResult,
+    config,
+    responseParts = null,
+    attempt = 1,
+    maxAttempts = 1,
+    retryOf = null,
+    originalError = '',
+} = {}) {
+    const entry = findEntry(request);
+    if (!entry || !ptResult) return;
+    if (entry.status === 'aborted') return;
+
+    const existing = entry.plainTextFunctionCall || {};
+    entry.plainTextFunctionCall = {
+        ...existing,
+        enabled: true,
+        mode: String(config?.mode || existing.mode || 'prompt_xml'),
+        triggerSignal: String(config?.triggerSignal || existing.triggerSignal || ''),
+        tools: Array.isArray(config?.tools) ? config.tools : (existing.tools || []),
+        toolChoice: config?.toolChoice ?? existing.toolChoice ?? 'auto',
+        status: ptResult.status,
+        failureReason: ptResult.failureReason || null,
+        error: String(ptResult.error || ''),
+        calls: Array.isArray(ptResult.calls) ? ptResult.calls : [],
+        displayText: String(ptResult.displayText ?? ''),
+        rawResponseText: String(ptResult.rawResponseText ?? turn?.text ?? ''),
+        callRegionRaw: String(ptResult.callRegionRaw ?? ''),
+        callSpan: ptResult.callSpan ? { ...ptResult.callSpan } : null,
+        attempt,
+        maxAttempts,
+        retryOf: retryOf || entry.retryOf || null,
+        originalError: String(originalError || entry.originalError || ''),
+        finalStatus: ptResult.status,
+    };
+
+    if (Array.isArray(responseParts)) {
+        entry.responseParts = responseParts;
+    }
+
+    if (ptResult.status === 'parsed') {
+        entry.responseText = ptResult.displayText ?? '';
+        entry.finishReason = 'tool_calls';
+    } else if (ptResult.status === 'parse_failed' || ptResult.status === 'network_error') {
         entry.status = 'error';
-        entry.error = extractProviderErrorMessage(providerError);
+        entry.error = ptResult.error || 'Plain-text function call parse failed.';
+        entry.responseText = ptResult.displayText ?? '';
     }
+
+    inspectorLedger.retouch(entry);
+    enforceByteBudget();
+}
+
+/**
+ * Link a retry inspection entry back to its original failed attempt so the
+ * Request Inspector UI shows the complete retry chain and final status.
+ * @param {string} handle
+ * @param {string} originalEntryId
+ * @param {string} retryEntryId
+ * @param {string} finalStatus
+ */
+export function linkInspectionRetry(handle, originalEntryId, retryEntryId, finalStatus) {
+    const h = String(handle || '');
+    if (!h || !originalEntryId || !retryEntryId) return;
+    const buf = buffers.get(h);
+    if (!buf) return;
+    const original = buf.find(e => e.id === originalEntryId);
+    if (!original) return;
+    if (!Array.isArray(original.retryEntryIds)) {
+        original.retryEntryIds = [];
+    }
+    if (!original.retryEntryIds.includes(retryEntryId)) {
+        original.retryEntryIds.push(retryEntryId);
+    }
+    if (original.plainTextFunctionCall) {
+        original.plainTextFunctionCall.finalStatus = finalStatus || original.plainTextFunctionCall.finalStatus;
+    }
+    inspectorLedger.retouch(original);
 }
 
 /**
@@ -1334,11 +927,23 @@ export function completeInspectionFromStream(request, events, accumulatedText) {
 export function failInspection(request, errorMessage, httpStatus) {
     const entry = findEntry(request);
     if (!entry) return;
+    if (entry.status === 'aborted') return;
 
     entry.status = 'error';
     entry.durationMs = Date.now() - entry.timestamp;
     entry.httpStatus = httpStatus ?? null;
     entry.error = String(errorMessage || 'Unknown error');
+    if (entry.plainTextFunctionCall?.enabled
+        && (entry.plainTextFunctionCall.status === 'pending' || entry.plainTextFunctionCall.status === 'parsing')) {
+        entry.plainTextFunctionCall.status = 'network_error';
+        entry.plainTextFunctionCall.failureReason = 'network';
+        entry.plainTextFunctionCall.error = entry.error;
+        entry.plainTextFunctionCall.finalStatus = 'network_error';
+    }
+
+    // error strings are bounded but can still carry a whole provider body.
+    inspectorLedger.retouch(entry);
+    enforceByteBudget();
 }
 
 /**
@@ -1348,10 +953,7 @@ export function failInspection(request, errorMessage, httpStatus) {
 export function abortInspection(request) {
     const entry = findEntry(request);
     if (!entry) return;
-    if (entry.status !== 'running') return;
-
-    entry.status = 'aborted';
-    entry.durationMs = Date.now() - entry.timestamp;
+    markEntryAborted(entry, 'Aborted');
 }
 
 // ---- ComfyUI Workflow Parsing ----
@@ -1371,8 +973,17 @@ function parseComfyWorkflow(promptData) {
     }
     if (!workflow || typeof workflow !== 'object') return result;
 
-    const nodes = Object.values(workflow);
-    for (const node of nodes) {
+    // The client posts `body.prompt` verbatim to ComfyUI's /prompt route, so
+    // the node graph is nested under `prompt` (with an optional client_id
+    // sibling). Accept a bare node graph as well.
+    if (workflow.prompt && typeof workflow.prompt === 'object' && !Array.isArray(workflow.prompt)) {
+        workflow = workflow.prompt;
+    }
+
+    const textByNodeId = new Map();
+    let samplerInputs = null;
+
+    for (const [nodeId, node] of Object.entries(workflow)) {
         const cls = node?.class_type;
         const inputs = node?.inputs;
         if (!cls || !inputs) continue;
@@ -1382,14 +993,12 @@ function parseComfyWorkflow(promptData) {
             result.cfgScale = inputs.cfg ?? result.cfgScale;
             result.seed = inputs.seed ?? inputs.noise_seed ?? result.seed;
             result.sampler = inputs.sampler_name ?? result.sampler;
-        } else if (cls === 'CLIPTextEncode') {
-            const text = typeof inputs.text === 'string' ? inputs.text : '';
-            // Heuristic: shorter CLIP texts or ones with "negative" in node title are negative prompts
-            if (!result.prompt) {
-                result.prompt = text;
-            } else if (!result.negativePrompt && text.length < result.prompt.length) {
-                result.negativePrompt = text;
-            }
+            if (!samplerInputs && inputs.positive && inputs.negative) samplerInputs = inputs;
+        } else if (cls === 'CLIPTextEncode' || cls === 'CLIPTextEncodeSDXL') {
+            const text = typeof inputs.text === 'string'
+                ? inputs.text
+                : (typeof inputs.text_g === 'string' ? inputs.text_g : '');
+            if (text) textByNodeId.set(String(nodeId), text);
         } else if (cls === 'CheckpointLoaderSimple' || cls === 'CheckpointLoader') {
             result.model = inputs.ckpt_name ?? result.model;
         } else if (cls === 'EmptyLatentImage') {
@@ -1397,10 +1006,43 @@ function parseComfyWorkflow(promptData) {
             result.height = inputs.height ?? result.height;
         }
     }
+
+    const linkedText = (link) => {
+        if (!Array.isArray(link)) return '';
+        return textByNodeId.get(String(link[0])) ?? '';
+    };
+
+    if (samplerInputs) {
+        result.prompt = linkedText(samplerInputs.positive);
+        result.negativePrompt = linkedText(samplerInputs.negative);
+    }
+
+    // Fallback for workflows whose sampler does not link straight to text
+    // nodes: first remaining text is the prompt, a shorter one is negative.
+    if (!result.prompt || !result.negativePrompt) {
+        const remaining = [...textByNodeId.values()].filter(text => text !== result.prompt);
+        if (!result.prompt) result.prompt = remaining.shift() ?? '';
+        if (!result.negativePrompt && remaining.length) {
+            result.negativePrompt = remaining.find(text => text.length < result.prompt.length) ?? remaining[0];
+        }
+    }
+
     return result;
 }
 
 // ---- Image Inspection ----
+
+/**
+ * Parse a `WxH` size string into numeric dimensions.
+ * @param {*} size
+ * @returns {{width: number, height: number}|null}
+ */
+function parseSizeDimensions(size) {
+    if (typeof size !== 'string') return null;
+    const [width, height] = size.toLowerCase().split('x').map(Number);
+    if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return null;
+    return { width, height };
+}
 
 /**
  * Extract normalized image generation metadata from various backend request bodies.
@@ -1443,6 +1085,7 @@ export function extractImageMeta(source, body) {
         case 'sd_cpp':
             meta.prompt = body.prompt || '';
             meta.negativePrompt = body.negative_prompt || '';
+            meta.model = body.model || '';
             meta.width = body.width ?? null;
             meta.height = body.height ?? null;
             meta.steps = body.steps ?? null;
@@ -1478,16 +1121,15 @@ export function extractImageMeta(source, body) {
             break;
         case 'stability':
             meta.prompt = body.payload?.prompt || '';
+            meta.negativePrompt = body.payload?.negative_prompt || '';
             meta.model = body.model || '';
             meta.seed = body.payload?.seed ?? null;
             break;
         case 'electronhub': {
             meta.prompt = body.prompt || '';
             meta.model = body.model || '';
-            if (typeof body.size === 'string' && body.size.includes('x')) {
-                const [w, h] = body.size.split('x').map(Number);
-                if (w && h) { meta.width = w; meta.height = h; }
-            }
+            const dims = parseSizeDimensions(body.size);
+            if (dims) { meta.width = dims.width; meta.height = dims.height; }
             break;
         }
         case 'chutes':
@@ -1497,7 +1139,7 @@ export function extractImageMeta(source, body) {
             meta.width = body.width ?? null;
             meta.height = body.height ?? null;
             meta.steps = body.steps ?? null;
-            meta.cfgScale = body.guidance ?? null;
+            meta.cfgScale = body.guidance_scale ?? body.guidance ?? null;
             meta.seed = body.seed ?? null;
             break;
         case 'bfl':
@@ -1511,6 +1153,7 @@ export function extractImageMeta(source, body) {
             break;
         case 'falai':
             meta.prompt = body.prompt || '';
+            meta.negativePrompt = body.negative_prompt || '';
             meta.model = body.model || '';
             meta.width = body.width ?? null;
             meta.height = body.height ?? null;
@@ -1518,14 +1161,63 @@ export function extractImageMeta(source, body) {
             meta.cfgScale = body.guidance ?? null;
             meta.seed = body.seed ?? null;
             break;
+        case 'nanogpt':
+            meta.prompt = body.prompt || '';
+            meta.negativePrompt = body.negative_prompt || '';
+            meta.model = body.model || '';
+            meta.width = body.width ?? null;
+            meta.height = body.height ?? null;
+            meta.steps = body.num_steps ?? null;
+            meta.cfgScale = body.scale ?? null;
+            break;
+        case 'aimlapi': {
+            meta.prompt = body.prompt || '';
+            meta.model = body.model || '';
+            meta.width = body.width ?? null;
+            meta.height = body.height ?? null;
+            meta.steps = body.steps ?? null;
+            meta.cfgScale = body.guidance ?? null;
+            meta.seed = body.seed ?? null;
+            const dims = parseSizeDimensions(body.size);
+            if (dims) { meta.width = dims.width; meta.height = dims.height; }
+            break;
+        }
+        case 'workersai':
+            meta.prompt = body.prompt || '';
+            meta.negativePrompt = body.negative_prompt || '';
+            meta.model = body.model || '';
+            meta.width = body.width ?? null;
+            meta.height = body.height ?? null;
+            meta.steps = body.steps ?? null;
+            meta.cfgScale = body.scale ?? null;
+            meta.seed = body.seed ?? null;
+            break;
+        case 'zai': {
+            meta.prompt = body.prompt || '';
+            meta.model = body.model || '';
+            const dims = parseSizeDimensions(body.size);
+            if (dims) { meta.width = dims.width; meta.height = dims.height; }
+            break;
+        }
         default:
-            // huggingface, nanogpt, xai, and any future backends
+            // huggingface, xai, and any future backends
             meta.prompt = body.prompt || body.inputs || '';
             meta.model = body.model || '';
             break;
     }
 
     return meta;
+}
+
+/**
+ * Mime type for an image file extension captured from the upstream output.
+ * @param {string|null} format
+ * @returns {string}
+ */
+function imageMimeFromFormat(format) {
+    const f = String(format || '').toLowerCase();
+    if (!f) return '';
+    return f === 'jpg' ? 'image/jpeg' : `image/${f}`;
 }
 
 /**
@@ -1536,12 +1228,14 @@ export function extractImageMeta(source, body) {
 export function startImageInspection(request, meta) {
     const handle = String(request?.user?.profile?.handle || '');
     if (!handle) return;
+    if (getRequestTransientSession(request)) return;
 
     const entry = {
         id: randomUUID(),
         type: 'image',
         handle,
         timestamp: Date.now(),
+        generationJobId: String(request?.lukerGenerationJob?.id || ''),
         source: String(meta.source || 'unknown'),
         prompt: String(meta.prompt || ''),
         negativePrompt: String(meta.negativePrompt || ''),
@@ -1560,6 +1254,7 @@ export function startImageInspection(request, meta) {
         error: '',
         outputFormat: null,
         outputSizeBytes: null,
+        outputImage: null,
     };
 
     pushEntry(handle, entry);
@@ -1570,19 +1265,34 @@ export function startImageInspection(request, meta) {
 /**
  * Complete an image inspection with success.
  * @param {import('express').Request} request
- * @param {object} [resultMeta] - { format, sizeBytes }
+ * @param {object} [resultMeta] - { format, sizeBytes, data, mime }
  */
 export function completeImageInspection(request, resultMeta) {
     const entry = findEntry(request);
     if (!entry) return;
+    if (entry.status === 'aborted') return;
 
     entry.status = 'success';
     entry.durationMs = Date.now() - entry.timestamp;
     entry.httpStatus = 200;
     if (resultMeta) {
+        const data = typeof resultMeta.data === 'string' ? resultMeta.data : '';
         entry.outputFormat = resultMeta.format || null;
-        entry.outputSizeBytes = resultMeta.sizeBytes ?? null;
+        entry.outputSizeBytes = resultMeta.sizeBytes
+            ?? (data ? Buffer.byteLength(data, 'base64') : null);
+        if (data) {
+            entry.outputImage = {
+                type: 'image',
+                mime: String(resultMeta.mime || imageMimeFromFormat(entry.outputFormat)),
+                data,
+            };
+        }
     }
+
+    // The generated image can be several megabytes — re-estimate and evict
+    // before returning.
+    inspectorLedger.retouch(entry);
+    enforceByteBudget();
 }
 
 /**
@@ -1594,6 +1304,7 @@ export function completeImageInspection(request, resultMeta) {
 export function failImageInspection(request, errorMessage, httpStatus) {
     const entry = findEntry(request);
     if (!entry) return;
+    if (entry.status === 'aborted') return;
 
     entry.status = 'error';
     entry.durationMs = Date.now() - entry.timestamp;
@@ -1723,12 +1434,14 @@ export function extractEmbeddingMeta(routeKind, body = {}) {
 export function startEmbeddingInspection(request, meta) {
     const handle = String(request?.user?.profile?.handle || '');
     if (!handle) return;
+    if (getRequestTransientSession(request)) return;
 
     const entry = {
         id: randomUUID(),
         type: 'embedding',
         handle,
         timestamp: Date.now(),
+        generationJobId: '',
         source: String(meta.source || 'unknown'),
         operation: meta.operation === 'rerank' ? 'rerank' : 'embed',
         routeKind: String(meta.routeKind || ''),
@@ -1754,6 +1467,9 @@ export function startEmbeddingInspection(request, meta) {
     };
 
     pushEntry(handle, entry);
+    const abortController = new AbortController();
+    inspectionAbortControllers.set(entry.id, abortController);
+    request.__inspectorAbortController = abortController;
     request.__inspectorId = entry.id;
     request.__inspectorTimestamp = entry.timestamp;
 }
@@ -1773,6 +1489,8 @@ export function startEmbeddingInspection(request, meta) {
 export function completeEmbeddingInspection(request, resultMeta) {
     const entry = findEntry(request);
     if (!entry) return;
+    if (entry.status === 'aborted') return;
+    releaseInspectionAbortController(entry);
 
     entry.status = 'success';
     entry.durationMs = Date.now() - entry.timestamp;
@@ -1793,6 +1511,8 @@ export function completeEmbeddingInspection(request, resultMeta) {
 export function failEmbeddingInspection(request, errorMessage, httpStatus) {
     const entry = findEntry(request);
     if (!entry) return;
+    if (entry.status === 'aborted') return;
+    releaseInspectionAbortController(entry);
 
     entry.status = 'error';
     entry.durationMs = Date.now() - entry.timestamp;
@@ -1803,6 +1523,10 @@ export function failEmbeddingInspection(request, errorMessage, httpStatus) {
 // ---- Express Router ----
 
 export const router = express.Router();
+
+// Transport bound for `/list` summary search snippets (up to 200 entries sent
+// in one JSON response); full request/response bodies are served on `/:id`.
+const INSPECTOR_LIST_SEARCH_SNIPPET_MAX_CHARS = 8192;
 
 function buildSearchSnippet(entry) {
     if (entry.type === 'image') {
@@ -1826,7 +1550,9 @@ function buildSearchSnippet(entry) {
             hitsText,
             entry.error,
         ].filter(Boolean).join(' ');
-        return combined.length > 8192 ? combined.slice(0, 8192) : combined;
+        return combined.length > INSPECTOR_LIST_SEARCH_SNIPPET_MAX_CHARS
+            ? combined.slice(0, INSPECTOR_LIST_SEARCH_SNIPPET_MAX_CHARS)
+            : combined;
     }
     const messageText = Array.isArray(entry.fullMessages)
         ? entry.fullMessages.map(m => {
@@ -1837,7 +1563,9 @@ function buildSearchSnippet(entry) {
         }).join(' ')
         : '';
     const combined = [entry.source, entry.model, entry.error, messageText, entry.responseText || ''].filter(Boolean).join(' ');
-    return combined.length > 8192 ? combined.slice(0, 8192) : combined;
+    return combined.length > INSPECTOR_LIST_SEARCH_SNIPPET_MAX_CHARS
+        ? combined.slice(0, INSPECTOR_LIST_SEARCH_SNIPPET_MAX_CHARS)
+        : combined;
 }
 
 router.get('/list', (req, res) => {
@@ -1856,6 +1584,8 @@ router.get('/list', (req, res) => {
             status: e.status,
             httpStatus: e.httpStatus,
             error: e.error,
+            generationJobId: e.generationJobId || '',
+            abortKind: getAbortKind(e),
             searchText: buildSearchSnippet(e),
         };
         if (e.type === 'image') {
@@ -1881,12 +1611,53 @@ router.get('/list', (req, res) => {
             base.maxTokens = e.maxTokens;
             base.usage = e.usage;
             base.responseChars = (e.responseText || '').length;
+            if (e.plainTextFunctionCall?.enabled) {
+                base.plainTextFunctionCall = {
+                    enabled: true,
+                    status: e.plainTextFunctionCall.status,
+                    callCount: Array.isArray(e.plainTextFunctionCall.calls) ? e.plainTextFunctionCall.calls.length : 0,
+                    attempt: e.attempt || 1,
+                    retryOf: e.retryOf || null,
+                    finalStatus: e.plainTextFunctionCall.finalStatus || e.plainTextFunctionCall.status,
+                };
+            }
+            if (e.parseError) {
+                base.parseError = {
+                    protocol: e.parseError.protocol,
+                    stage: e.parseError.stage,
+                    message: e.parseError.message,
+                };
+            }
         }
         return base;
     });
 
     summaries.reverse();
     return res.json(summaries);
+});
+
+router.post('/:id/abort', (req, res) => {
+    const handle = String(req?.user?.profile?.handle || '');
+    if (!handle) return res.status(401).send({ error: 'Unauthorized' });
+
+    const buf = getBuffer(handle);
+    const entry = buf.find(e => e.id === req.params.id);
+    if (!entry) return res.status(404).send({ error: 'Not found' });
+    if (entry.status !== 'running') {
+        return res.status(409).json({ aborted: false, error: 'not_running' });
+    }
+    if (entry.generationJobId) {
+        // Job-backed entries are aborted through the generation-control
+        // endpoint so the job's AbortController and WS terminal frame are
+        // handled in one place.
+        return res.status(409).json({ aborted: false, error: 'use_generation_abort' });
+    }
+
+    const aborted = abortInspectionEntry(handle, entry.id, 'Aborted from request inspector');
+    if (!aborted) {
+        return res.status(409).json({ aborted: false, error: 'not_abortable' });
+    }
+    return res.json({ aborted: true });
 });
 
 router.get('/:id', (req, res) => {
@@ -1897,7 +1668,7 @@ router.get('/:id', (req, res) => {
     const entry = buf.find(e => e.id === req.params.id);
     if (!entry) return res.status(404).send({ error: 'Not found' });
 
-    return res.json(entry);
+    return res.json({ ...entry, abortKind: getAbortKind(entry) });
 });
 
 router.get('/:id/export', (req, res) => {
@@ -1908,9 +1679,7 @@ router.get('/:id/export', (req, res) => {
     const entry = buf.find(e => e.id === req.params.id);
     if (!entry) return res.status(404).send({ error: 'Not found' });
 
-    // Re-compute schema snapshot at export time so caller can compare with
-    // `messageSchemaAtCapture`. If the two disagree, something downstream
-    // mutated `body.messages` in place after `startInspection`.
+    // Compute a compact per-message shape summary for exported diagnostic files.
     const exportMessages = Array.isArray(entry.fullMessages) ? entry.fullMessages : [];
     const messageSchemaAtExport = exportMessages.map(m => {
         const content = m?.content;

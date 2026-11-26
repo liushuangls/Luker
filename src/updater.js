@@ -5,6 +5,7 @@ import { createRequire } from 'node:module';
 import { sync as commandExistsSync } from 'command-exists';
 import { CheckRepoActions, default as simpleGit } from 'simple-git';
 import { serverDirectory } from './server-directory.js';
+import { compareSemver } from './semver.js';
 
 const MAX_LOG_ENTRIES = 1000;
 const DEFAULT_LOG_LIMIT = 400;
@@ -63,6 +64,15 @@ function parseGitHubRepository(repositoryField) {
     } catch {
         return null;
     }
+}
+
+/**
+ * The repository whose published releases are queried, parsed once from the
+ * package metadata.
+ * @returns {{ owner: string, repo: string } | null}
+ */
+export function getGitHubRepository() {
+    return githubRepository;
 }
 
 function resetGitUpdateStateForRun() {
@@ -360,14 +370,48 @@ export function startGitUpdate() {
     };
 }
 
-export async function fetchLatestApkReleaseInfo() {
-    if (!githubRepository) {
+/**
+ * Converts a GitHub release payload into the shape the update checks consume.
+ * @param {any} payload
+ * @returns {{ tagName: string, name: string, htmlUrl: string, publishedAt: string | null, assets: Array<{ name: string, url: string, size: number }> }}
+ */
+function mapReleasePayload(payload) {
+    const assets = Array.isArray(payload?.assets) ? payload.assets : [];
+
+    return {
+        tagName: String(payload?.tag_name || ''),
+        name: String(payload?.name || ''),
+        htmlUrl: String(payload?.html_url || ''),
+        publishedAt: payload?.published_at || null,
+        assets: assets.map(asset => ({
+            name: String(asset?.name || ''),
+            url: String(asset?.browser_download_url || ''),
+            size: Number(asset?.size) || 0,
+        })),
+    };
+}
+
+/**
+ * Fetches the newest published release of the configured repository.
+ * Resolves to null when the repository has no published release at all, and
+ * throws for every other unsuccessful response. When `includePrerelease` is
+ * true, every published release is considered and the highest semantic version
+ * wins, so a prerelease published after the latest stable one is returned.
+ * @param {{ apiBase?: string, fetchImpl?: typeof fetch, includePrerelease?: boolean }} [options]
+ * @returns {Promise<{ tagName: string, name: string, htmlUrl: string, publishedAt: string | null, assets: Array<{ name: string, url: string, size: number }> } | null>}
+ */
+export async function fetchLatestRelease({ apiBase = process.env.LUKER_GITHUB_API_BASE || 'https://api.github.com', fetchImpl = globalThis.fetch, includePrerelease = false } = {}) {
+    const repository = getGitHubRepository();
+    if (!repository) {
         throw new Error('GitHub repository metadata is unavailable.');
     }
 
-    const { owner, repo } = githubRepository;
-    const releaseApiUrl = `https://api.github.com/repos/${owner}/${repo}/releases/latest`;
-    const response = await fetch(releaseApiUrl, {
+    const base = String(apiBase).replace(/\/+$/, '');
+    const releasesApiUrl = `${base}/repos/${repository.owner}/${repository.repo}/releases`;
+    const releaseApiUrl = includePrerelease
+        ? `${releasesApiUrl}?per_page=100`
+        : `${releasesApiUrl}/latest`;
+    const response = await fetchImpl(releaseApiUrl, {
         method: 'GET',
         headers: {
             Accept: 'application/vnd.github+json',
@@ -375,30 +419,172 @@ export async function fetchLatestApkReleaseInfo() {
         },
     });
 
+    if (response.status === 404) {
+        return null;
+    }
+
     if (!response.ok) {
-        throw new Error(`Failed to query latest GitHub release (${response.status}).`);
+        throw new Error(`Failed to query GitHub releases (${response.status}).`);
     }
 
     const payload = await response.json();
-    const assets = Array.isArray(payload?.assets) ? payload.assets : [];
-    const apkAsset = assets.find(asset =>
-        typeof asset?.name === 'string'
-        && typeof asset?.browser_download_url === 'string'
-        && asset.name.toLowerCase().endsWith('.apk'));
+
+    if (!includePrerelease) {
+        return mapReleasePayload(payload);
+    }
+
+    const releases = payload.filter(release => release?.draft !== true);
+    if (releases.length === 0) {
+        return null;
+    }
+
+    let latest = null;
+    for (const release of releases) {
+        const candidate = mapReleasePayload(release);
+        if (!candidate.tagName) {
+            continue;
+        }
+        if (!latest || compareSemver(candidate.tagName, latest.tagName) > 0) {
+            latest = candidate;
+        }
+    }
+
+    return latest;
+}
+
+const DESKTOP_OS_NAMES = { darwin: 'mac', win32: 'win', linux: 'linux' };
+const DESKTOP_INSTALLER_EXTENSIONS = ['.dmg', '.exe', '.zip'];
+const LINUX_FLAVOUR_EXTENSIONS = { appimage: ['.appimage'], deb: ['.deb'], rpm: ['.rpm'] };
+const LINUX_ARCH_ALIASES = { x64: ['x64', 'x86_64', 'amd64'], arm64: ['arm64', 'aarch64'] };
+
+/**
+ * Picks the release asset built for the requested desktop platform and
+ * architecture, preferring an installer over an archive. A Linux build ships
+ * one asset per install flavour, so the requested flavour names the extension
+ * the asset must carry and the architecture matches any of its aliases.
+ * Resolves to null when the release carries no asset for that platform,
+ * architecture and flavour.
+ * @param {Array<{ name: string, url: string, size: number }>} assets
+ * @param {string} platform
+ * @param {string} arch
+ * @param {string} [flavour] Install flavour of the running Linux app.
+ * @returns {{ name: string, url: string, size: number } | null}
+ */
+export function selectDesktopAsset(assets, platform, arch, flavour = '') {
+    const osName = DESKTOP_OS_NAMES[platform];
+    if (!osName) {
+        return null;
+    }
+
+    if (platform === 'linux') {
+        const extensions = LINUX_FLAVOUR_EXTENSIONS[flavour];
+        if (!extensions) {
+            return null;
+        }
+
+        const archAliases = LINUX_ARCH_ALIASES[arch] || [];
+        for (const extension of extensions) {
+            for (const archAlias of archAliases) {
+                const asset = assets.find(candidate =>
+                    candidate.name.toLowerCase().endsWith(`-${osName}-${archAlias}${extension}`));
+                if (asset) {
+                    return { name: asset.name, url: asset.url, size: asset.size };
+                }
+            }
+        }
+
+        return null;
+    }
+
+    const suffix = `-${osName}-${arch}`;
+    for (const extension of DESKTOP_INSTALLER_EXTENSIONS) {
+        const asset = assets.find(candidate =>
+            candidate.name.toLowerCase().endsWith(`${suffix}${extension}`));
+        if (asset) {
+            return { name: asset.name, url: asset.url, size: asset.size };
+        }
+    }
+
+    return null;
+}
+
+const ANDROID_ABI_TOKENS = ['arm64-v8a', 'armeabi-v7a', 'x86_64', 'x86'];
+
+/**
+ * Classifies an APK asset filename by its target Android ABI, or `'universal'`
+ * when the filename marks a universal package or omits an ABI token.
+ * @param {string} fileName
+ * @returns {string}
+ */
+function classifyApkAbi(fileName) {
+    const lower = String(fileName || '').toLowerCase();
+    for (const abi of ANDROID_ABI_TOKENS) {
+        const escaped = abi.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        if (new RegExp(`(?:^|[-_.])${escaped}(?=$|[-_.])`).test(lower)) {
+            return abi;
+        }
+    }
+    return 'universal';
+}
+
+/**
+ * Picks the APK release asset matching the device's preferred Android ABIs,
+ * falling back to a universal APK when no ABI-specific asset matches.
+ * @param {Array<{ name: string, url: string, size: number }>} assets
+ * @param {string[]} [supportedAbis] Device ABIs ordered by preference (e.g. `Build.SUPPORTED_ABIS`).
+ * @returns {{ name: string, url: string, size: number } | null}
+ */
+export function selectApkAsset(assets, supportedAbis = []) {
+    const apkAssets = (Array.isArray(assets) ? assets : []).filter(asset =>
+        asset?.url && String(asset.name || '').toLowerCase().endsWith('.apk'));
+    if (apkAssets.length === 0) {
+        return null;
+    }
+
+    const classified = apkAssets.map(asset => ({
+        asset: { name: asset.name, url: asset.url, size: asset.size },
+        abi: classifyApkAbi(asset.name),
+    }));
+    const normalizedAbis = (Array.isArray(supportedAbis) ? supportedAbis : [])
+        .map(abi => String(abi || '').trim().toLowerCase())
+        .filter(Boolean);
+
+    if (normalizedAbis.length > 0) {
+        for (const abi of normalizedAbis) {
+            const match = classified.find(entry => entry.abi === abi);
+            if (match) {
+                return match.asset;
+            }
+        }
+        const universal = classified.find(entry => entry.abi === 'universal');
+        return universal ? universal.asset : null;
+    }
+
+    const universal = classified.find(entry => entry.abi === 'universal');
+    return universal ? universal.asset : classified[0].asset;
+}
+
+export async function fetchLatestApkReleaseInfo({ includePrerelease = false, abis = [] } = {}) {
+    const release = await fetchLatestRelease({ includePrerelease });
+    if (!release) {
+        throw new Error('The repository has no published release.');
+    }
+
+    const apkAsset = selectApkAsset(release.assets, abis);
 
     if (!apkAsset) {
-        throw new Error('Latest release does not contain an APK asset.');
+        throw new Error('Latest release does not contain a compatible APK asset.');
     }
 
     return {
-        tagName: String(payload.tag_name || ''),
-        name: String(payload.name || ''),
-        htmlUrl: String(payload.html_url || ''),
-        publishedAt: payload.published_at || null,
+        tagName: release.tagName,
+        name: release.name,
+        htmlUrl: release.htmlUrl,
+        publishedAt: release.publishedAt,
         apk: {
-            name: String(apkAsset.name || ''),
-            url: String(apkAsset.browser_download_url || ''),
-            size: Number(apkAsset.size) || 0,
+            name: apkAsset.name,
+            url: apkAsset.url,
+            size: apkAsset.size,
         },
     };
 }

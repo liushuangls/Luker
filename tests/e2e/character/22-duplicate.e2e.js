@@ -5,8 +5,8 @@
 // description via the UI; verify the dup's description is unchanged.
 // Restart; both persist independently.
 
-import { test, expect } from '@playwright/test';
-import { startServer, tearDownServer } from '../_lib/server.js';
+import { test, expect } from '../../harness/playwright.js';
+import { startServer } from '../../harness/server.js';
 import { startMockLLM } from '../_lib/mockLLM.js';
 import { bootstrapCustomBackend, appendConnectionProfile, markOnboarded, listCharacters } from '../_lib/fixtures.js';
 import { disableTagImportPopup, dismissAnyPopup, openCharacterEditPanel, clickCharacterCard, writeEmbeddedCharacter } from './_helpers.js';
@@ -35,7 +35,7 @@ async function duplicateSelectedViaUI(page, { timeoutMs = 20_000 } = {}) {
     const popup = page.locator('dialog.popup[open]').last();
     await popup.waitFor({ state: 'visible', timeout: 8000 });
     await popup.locator('.popup-button-ok').first().click();
-    await popup.waitFor({ state: 'detached', timeout: 8000 }).catch(() => {});
+    await popup.waitFor({ state: 'detached', timeout: 8000 });
     // Wait for the new avatar to land in ctx.characters.
     await page.waitForFunction((before) => {
         const ctx = window.Luker?.getContext?.();
@@ -50,9 +50,10 @@ async function duplicateSelectedViaUI(page, { timeoutMs = 20_000 } = {}) {
     return afterAvatars.find(a => !beforeAvatars.includes(a));
 }
 
-test.beforeAll(async () => {
+test.beforeAll(async ({ workerResources }, testInfo) => {
+    const scope = await workerResources.scenario(testInfo.file);
     mock = await startMockLLM({});
-    server = await startServer({ batchKey: 'character', scenarioId: 'duplicate' });
+    server = await startServer({ scope, batchKey: 'character', scenarioId: 'duplicate' });
     markOnboarded({ dataRoot: server.dataRoot });
     disableTagImportPopup({ dataRoot: server.dataRoot });
     bootstrapCustomBackend({ dataRoot: server.dataRoot, baseURL: mock.baseURL });
@@ -61,7 +62,7 @@ test.beforeAll(async () => {
 });
 
 test.afterAll(async () => {
-    await tearDownServer(server);
+
     await mock?.stop();
 });
 
@@ -80,8 +81,8 @@ test.describe('#22 — Duplicate character via UI — no cross-pollution', () =>
         expect(dupAvatar, 'duplicate produced a new avatar').toBeTruthy();
         await dismissAnyPopup(page);
 
-        const afterCount = await page.locator('#rm_print_characters_block .character_select').count();
-        expect(afterCount).toBe(beforeCount + 1);
+        const afterCount = page.locator('#rm_print_characters_block .character_select');
+        await expect(afterCount).toHaveCount(beforeCount + 1);
 
         // Both files exist on disk.
         const onDisk = listCharacters({ dataRoot: server.dataRoot });
@@ -101,7 +102,7 @@ test.describe('#22 — Duplicate character via UI — no cross-pollution', () =>
             const t = setTimeout(() => reject(new Error('character edit timeout')), 30_000);
             const off = ctx.eventSource.on(ctx.eventTypes.CHARACTER_EDITED, () => {
                 clearTimeout(t);
-                try { ctx.eventSource.removeListener(ctx.eventTypes.CHARACTER_EDITED, off); } catch {}
+                try { ctx.eventSource.removeListener(ctx.eventTypes.CHARACTER_EDITED, off); } catch { /* ignore */ }
                 resolve(true);
             });
         }));
@@ -110,16 +111,16 @@ test.describe('#22 — Duplicate character via UI — no cross-pollution', () =>
         await editedPromise;
 
         // Re-read Ash's description from UI — should be MODIFIED_DESC.
-        expect(await page.locator('#description_textarea').inputValue()).toBe(MODIFIED_DESC);
+        await expect(page.locator('#description_textarea')).toHaveValue(MODIFIED_DESC);
 
         // Click into the duplicate — its description should still be
         // the original Ash text.
         await clickCharacterCard(page, { avatar: dupAvatar });
         await dismissAnyPopup(page);
         await openCharacterEditPanel(page);
-        const dupDesc = await page.locator('#description_textarea').inputValue();
-        expect(dupDesc).toContain('wiry coastal cartographer'); // original
-        expect(dupDesc).not.toBe(MODIFIED_DESC);
+        const dupDesc = page.locator('#description_textarea');
+        await expect(dupDesc).toHaveValue(/wiry coastal cartographer/); // original
+        await expect(dupDesc).not.toHaveValue(MODIFIED_DESC);
 
         // ── Persistence ─────────────────────────────────────────────────
         await server.restart();
@@ -128,11 +129,11 @@ test.describe('#22 — Duplicate character via UI — no cross-pollution', () =>
         await clickCharacterCard(page, { avatar });
         await dismissAnyPopup(page);
         await openCharacterEditPanel(page);
-        expect(await page.locator('#description_textarea').inputValue()).toBe(MODIFIED_DESC);
+        await expect(page.locator('#description_textarea')).toHaveValue(MODIFIED_DESC);
 
         await clickCharacterCard(page, { avatar: dupAvatar });
         await dismissAnyPopup(page);
         await openCharacterEditPanel(page);
-        expect(await page.locator('#description_textarea').inputValue()).toContain('wiry coastal cartographer');
+        await expect(page.locator('#description_textarea')).toHaveValue(/wiry coastal cartographer/);
     });
 });

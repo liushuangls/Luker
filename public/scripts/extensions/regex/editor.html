@@ -11,9 +11,6 @@
             </div>
         </h3>
 
-        <small class="flex-container extensions_info" data-i18n="ext_regex_desc">
-            Regex is a tool to find/replace strings using regular expressions. If you want to learn more, click on the ? next to the title.
-        </small>
         <hr />
 
         <div id="regex_info_block_wrapper">
@@ -76,7 +73,10 @@
 
         <div class="flex-container">
             <div class="flex1 wi-enter-footer-text flex-container flexFlowColumn flexNoGap alignitemsstart">
-                <small data-i18n="ext_regex_affects">Affects</small>
+                <span class="flex-container flexNoGap">
+                    <small data-i18n="ext_regex_affects">Affects</small>
+                    <a class="regex-scope-help-link note-link-span fa-solid fa-circle-question" href="#" role="button" data-i18n="[title]ext_regex_affects_help" title="How scope and placement combine"></a>
+                </span>
                 <div data-i18n="[title]ext_regex_user_input_desc" title="Messages sent by the user.">
                     <label class="checkbox flex-container">
                         <input type="checkbox" name="replace_position" value="1">
@@ -106,6 +106,21 @@
                         <input type="checkbox" name="replace_position" value="6">
                         <span data-i18n="Reasoning">Reasoning</span>
                     </label>
+                </div>
+                <div class="flex-container flexFlowColumn flexNoGap">
+                    <small data-i18n="Plugin Messages">Plugin Messages</small>
+                    <div data-i18n="[title]ext_regex_plugin_request_desc" title="Applies to the text going into a plugin request: chat floor text, plugin-composed messages, and world info entries. Select at least one message type above.">
+                        <label class="checkbox flex-container">
+                            <input type="checkbox" name="plugin_request" />
+                            <span data-i18n="Plugin Requests">Plugin Requests</span>
+                        </label>
+                    </div>
+                    <div data-i18n="[title]ext_regex_plugin_reply_desc" title="Applies to the assistant text a plugin request returns. Message types do not apply.">
+                        <label class="checkbox flex-container">
+                            <input type="checkbox" name="plugin_reply" />
+                            <span data-i18n="Plugin Replies">Plugin Replies</span>
+                        </label>
+                    </div>
                 </div>
                 <div class="flex-container wide100p marginTop5">
                     <div class="flex1 flex-container flexNoGap">
@@ -147,19 +162,15 @@
                 </label>
                 <span>
                     <small data-i18n="Ephemerality">Ephemerality</small>
-                    <span class="fa-solid fa-circle-question note-link-span" data-i18n="[title]ext_regex_other_options_desc" title="By default, regex scripts alter the chat file directly and irreversibly.&#13;Enabling any of the options below will prevent chat file alteration, while still altering the specified item(s). With none of the three boxes ticked, the rule rewrites the chat history itself."></span>
+                    <span class="fa-solid fa-circle-question note-link-span" data-i18n="[title]ext_regex_other_options_desc" title="By default, regex scripts alter the chat file directly and irreversibly.&#13;Enabling any of the options below will prevent chat file alteration, while still altering the specified item(s). With neither box ticked, the rule rewrites the chat history itself."></span>
                 </span>
                 <label class="checkbox flex-container" data-i18n="[title]ext_regex_only_format_visual_desc" title="Chat history file contents won't change, but regex will be applied to the messages displayed in the Chat UI. This never affects what is sent to the LLM.">
                     <input type="checkbox" name="only_format_display" />
                     <span data-i18n="Only Format Display">Alter Chat Display</span>
                 </label>
-                <label class="checkbox flex-container" data-i18n="[title]ext_regex_only_format_prompt_desc" title="Applies only to the main chat outgoing prompt. Not applied to plugin requests — those are governed by Alter Plugin Messages.">
+                <label class="checkbox flex-container" data-i18n="[title]ext_regex_only_format_prompt_desc" title="Applies only to the main chat outgoing prompt.">
                     <input type="checkbox" name="only_format_prompt" />
                     <span data-i18n="Only Format Prompt (?)">Alter Outgoing Prompt</span>
-                </label>
-                <label class="checkbox flex-container" data-i18n="[title]ext_regex_only_format_plugin_desc" title="Applies to the plugin channel: floor text inside plugin requests, plugin-composed messages, and sub-agent output fed back through tools. Depth filters use each floor's real position in the chat.">
-                    <input type="checkbox" name="only_format_plugin" />
-                    <span data-i18n="Alter Plugin Messages">Alter Plugin Messages</span>
                 </label>
 
             </div>

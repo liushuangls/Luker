@@ -212,6 +212,24 @@ CardApp 的上下文物件提供以下 API：
 | `ctx.setInterval(fn, ms)` | `setInterval` 的封裝，卸載時控制代碼自動清理。 |
 | `ctx.setTimeout(fn, ms)` | `setTimeout` 的封裝，卸載時控制代碼自動清理。 |
 | `ctx.onDispose(fn)` | 註冊清理回呼，CardApp 卸載（切換聊天、熱重載、切換角色）時執行。 |
+| `ctx.activityGuard` | 繫結生命週期的[後台活動保護](/zh-TW/development/extension-api/plugin-integration#後台活動保護)介面，提供 `acquire`、`run`、`hasUnloadGuard`、`hasChatSwitchGuard`、`hasKeepAliveHold`、`list` 與 `subscribe` 方法。`acquire` 與 `run` 預設將 `scope` 設為 `'chat'`，跨聊天任務需顯式傳 `scope: 'global'`；活躍租約與 `subscribe` 監聽器均在 CardApp 卸載時自動釋放。 |
+
+範例 —— 為非同步 CardApp 任務啟用離開提醒、行動端後台保活與切換聊天確認：
+
+```javascript
+const controller = new AbortController();
+
+await ctx.activityGuard.run({
+    source: 'my-cardapp:turn-sim',
+    label: '推演回合狀態',
+    onCancel: () => controller.abort(),
+}, async () => {
+    await ctx.lukerContext.generateTask({
+        taskMessages: [{ role: 'user', content: '計算下一回合狀態。' }],
+        abortSignal: controller.signal,
+    });
+});
+```
 
 範例 —— 聊天切換或當前 swipe 改變時重新整理面板：
 
@@ -291,9 +309,9 @@ Luker 支援將世界書綁定到預設。當使用者切換預設時，關聯�
 
 ## 相關頁面
 
-- [CardApp Studio](/zh-TW/features/card-editor/studio) — CardApp 的完整開發環境
-- [角色卡編輯助手](/zh-TW/features/card-editor/) — 編輯助手概覽（含彈窗 / Studio 兩種模式）
-- [記憶圖](/zh-TW/features/memory-graph) — 長期記憶系統
-- [編排器](/zh-TW/features/orchestrator/) — 提示詞編排工作流
-- [CardApp](/zh-TW/features/cardapp) — 角色卡內嵌應用詳細說明
-- [擴充 API 參考](/zh-TW/development/extension-api/) — API 詳細文件
+- [CardApp Studio](/zh-TW/features/card-editor/studio) —— CardApp 的完整開發環境
+- [角色卡編輯助手](/zh-TW/features/card-editor/) —— 編輯助手概覽（含彈窗 / Studio 兩種模式）
+- [記憶圖](/zh-TW/features/memory-graph) —— 長期記憶系統
+- [編排器](/zh-TW/features/orchestrator/) —— 提示詞編排工作流
+- [CardApp](/zh-TW/features/cardapp) —— 角色卡內嵌應用詳細說明
+- [擴充 API 參考](/zh-TW/development/extension-api/) —— API 詳細文件

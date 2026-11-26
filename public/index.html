@@ -17,6 +17,11 @@
             background-color: rgb(36, 36, 37);
         }
     </style>
+    <script>
+        if (window.LukerIOS) {
+            document.documentElement.classList.add('luker-ios-app');
+        }
+    </script>
     <link rel="preload" as="style" href="style.css">
     <link rel="manifest" crossorigin="use-credentials" href="manifest.json">
     <link href="webfonts/NotoSans/stylesheet.css" rel="stylesheet">
@@ -27,13 +32,13 @@
     <link href="css/jquery-ui.min.css" rel="stylesheet">
     <link href="css/bright.min.css" rel="stylesheet">
     <link href="css/cropper.min.css" rel="stylesheet">
-    <link href="css/toastr.min.css" rel="stylesheet">
     <link href="css/select2.min.css" rel="stylesheet">
     <link rel="apple-touch-icon" sizes="57x57" href="img/apple-icon-57x57.png" />
     <link rel="apple-touch-icon" sizes="72x72" href="img/apple-icon-72x72.png" />
     <link rel="apple-touch-icon" sizes="114x114" href="img/apple-icon-114x114.png" />
     <link rel="apple-touch-icon" sizes="144x144" href="img/apple-icon-144x144.png" />
     <link rel="stylesheet" type="text/css" href="style.css">
+    <link rel="stylesheet" type="text/css" href="css/luker-toast.css">
     <link rel="stylesheet" type="text/css" href="css/st-tailwind.css">
     <link rel="stylesheet" type="text/css" href="css/rm-groups.css">
     <link rel="stylesheet" type="text/css" href="css/group-avatars.css">
@@ -50,6 +55,7 @@
     <link rel="stylesheet" type="text/css" href="css/user.css">
     <link rel="stylesheet" type="text/css" href="css/request-inspector.css">
     <link rel="stylesheet" type="text/css" href="css/storage-inspector.css">
+    <link rel="stylesheet" type="text/css" href="css/sync-conflicts.css">
     <link rel="stylesheet" type="text/css" href="css/media-deletion-dialog.css">
     <link rel="icon" type="image/x-icon" href="favicon.ico">
     <!-- Scripts are loaded at the end of the body to improve page load speed -->
@@ -662,7 +668,7 @@
                                         <input type="number" id="openai_max_tokens" name="openai_max_tokens" class="text_pole" min="1" max="128000" step="1">
                                     </div>
                                 </div>
-                                <div class="range-block" data-source="openai,custom,xai,aimlapi,moonshot,azure_openai">
+                                <div class="range-block" data-source="openai,custom,xai,aimlapi,azure_openai,mistralai,ai21,siliconflow,workers_ai">
                                     <div class="range-block-title" data-i18n="Multiple swipes per generation">
                                         Multiple swipes per generation
                                     </div>
@@ -713,7 +719,7 @@
                                                 </span>
                                             </div>
                                         </div>
-                                        <div class="range-block" data-source="openai,claude,aimlapi,openrouter,ai21,makersuite,vertexai,mistralai,custom,cohere,perplexity,groq,siliconflow,minimax,electronhub,chutes,nanogpt,deepseek,xai,pollinations,moonshot,fireworks,cometapi,azure_openai,zai,workers_ai">
+                                        <div class="range-block" data-source="openai,claude,aimlapi,openrouter,ai21,makersuite,vertexai,mistralai,custom,cohere,perplexity,groq,siliconflow,minimax,electronhub,chutes,nanogpt,deepseek,xai,pollinations,fireworks,cometapi,azure_openai,zai,workers_ai">
                                             <div class="range-block-title" data-i18n="Temperature">
                                                 Temperature
                                             </div>
@@ -726,7 +732,7 @@
                                                 </div>
                                             </div>
                                         </div>
-                                        <div class="range-block" data-source="openai,aimlapi,openrouter,custom,cohere,perplexity,groq,siliconflow,mistralai,electronhub,nanogpt,deepseek,xai,pollinations,moonshot,fireworks,cometapi,azure_openai,chutes,workers_ai">
+                                        <div class="range-block" data-source="openai,aimlapi,openrouter,custom,cohere,siliconflow,mistralai,electronhub,nanogpt,xai,pollinations,fireworks,cometapi,azure_openai,chutes,workers_ai">
                                             <div class="range-block-title" data-i18n="Frequency Penalty">
                                                 Frequency Penalty
                                             </div>
@@ -739,7 +745,7 @@
                                                 </div>
                                             </div>
                                         </div>
-                                        <div class="range-block" data-source="openai,aimlapi,openrouter,custom,cohere,perplexity,groq,siliconflow,mistralai,electronhub,nanogpt,deepseek,xai,pollinations,moonshot,fireworks,cometapi,azure_openai,chutes,workers_ai">
+                                        <div class="range-block" data-source="openai,aimlapi,openrouter,custom,cohere,siliconflow,mistralai,electronhub,nanogpt,xai,pollinations,fireworks,cometapi,azure_openai,chutes,workers_ai">
                                             <div class="range-block-title" data-i18n="Presence Penalty">
                                                 Presence Penalty
                                             </div>
@@ -752,7 +758,7 @@
                                                 </div>
                                             </div>
                                         </div>
-                                        <div class="range-block" data-source="claude,aimlapi,openrouter,makersuite,vertexai,cohere,perplexity,electronhub,chutes,nanogpt,workers_ai">
+                                        <div class="range-block" data-source="claude,openrouter,makersuite,vertexai,cohere,electronhub,chutes,nanogpt,workers_ai,mistralai,siliconflow">
                                             <div class="range-block-title" data-i18n="Top K">
                                                 Top K
                                             </div>
@@ -765,7 +771,7 @@
                                                 </div>
                                             </div>
                                         </div>
-                                        <div class="range-block" data-source="openai,claude,aimlapi,openrouter,ai21,makersuite,vertexai,mistralai,custom,cohere,perplexity,groq,siliconflow,minimax,electronhub,chutes,nanogpt,deepseek,xai,pollinations,moonshot,fireworks,cometapi,azure_openai,zai,workers_ai">
+                                        <div class="range-block" data-source="openai,claude,aimlapi,openrouter,ai21,makersuite,vertexai,mistralai,custom,cohere,perplexity,groq,siliconflow,minimax,electronhub,chutes,nanogpt,deepseek,xai,pollinations,fireworks,cometapi,azure_openai,zai,workers_ai">
                                             <div class="range-block-title" data-i18n="Top P">
                                                 Top P
                                             </div>
@@ -791,7 +797,7 @@
                                                 </div>
                                             </div>
                                         </div>
-                                        <div class="range-block" data-source="openrouter,nanogpt,chutes">
+                                        <div class="range-block" data-source="openrouter,nanogpt,chutes,siliconflow">
                                             <div class="range-block-title" data-i18n="Min P">
                                                 Min P
                                             </div>
@@ -2004,7 +2010,7 @@
                                             </span>
                                         </div>
                                     </div>
-                                    <div class="range-block" data-source="makersuite,vertexai,aimlapi,openrouter,claude,electronhub,chutes,nanogpt,openai_responses">
+                                    <div class="range-block" data-source="makersuite,vertexai,openrouter,claude,electronhub,nanogpt,openai_responses">
                                         <label for="openai_enable_web_search" class="checkbox_label flexWrap widthFreeExpand">
                                             <input id="openai_enable_web_search" type="checkbox" />
                                             <span data-i18n="Enable web search">Enable web search</span>
@@ -2071,7 +2077,7 @@
                                             </em>
                                         </div>
                                     </div>
-                                    <div class="range-block" data-source="openai,openai_responses,aimlapi,openrouter,mistralai,makersuite,vertexai,claude,custom,xai,pollinations,moonshot,cohere,cometapi,nanogpt,electronhub,azure_openai,zai,siliconflow,chutes,workers_ai">
+                                    <div class="range-block" data-source="openai,openai_responses,aimlapi,openrouter,mistralai,makersuite,vertexai,claude,custom,xai,pollinations,moonshot,cohere,cometapi,nanogpt,electronhub,azure_openai,zai,siliconflow,chutes,workers_ai,deepseek">
                                         <label for="openai_media_inlining" class="checkbox_label flexWrap widthFreeExpand">
                                             <input id="openai_media_inlining" type="checkbox" />
                                             <span data-i18n="Send inline media">Send inline media</span>
@@ -2113,7 +2119,7 @@
                                             <input id="openai_request_images" type="checkbox" />
                                             <span>
                                                 <span data-i18n="Request inline images">Request inline images</span>
-                                                <i class="opacity50p fa-solid fa-circle-info" title="Gemini 2.5 Flash Image / Gemini 3 Pro Image"></i>
+                                                <i class="opacity50p fa-solid fa-circle-info" title="Gemini Nano Banana 2.1 / Gemini 3 Pro Image / Gemini 3.1 Flash Image / Gemini 2.5 Flash Image"></i>
                                             </span>
                                         </label>
                                         <div class="toggle-description justifyLeft marginBot5">
@@ -2121,7 +2127,7 @@
                                                 Allows the model to return image attachments.
                                             </span>
                                             <em data-source="makersuite,vertexai" data-i18n="Request inline images_desc_2">
-                                                Incompatible with the following features: function calling, web search, system prompt.
+                                                Incompatible with function calling. Web search support depends on the selected image model.
                                             </em>
                                         </div>
                                         <div id="request_images_settings" class="flex-container wide100p textAlignCenter">
@@ -2156,52 +2162,34 @@
                                             </div>
                                         </div>
                                     </div>
-                                    <div class="range-block" data-source="deepseek,aimlapi,openrouter,custom,claude,xai,makersuite,vertexai,pollinations,moonshot,mistralai,fireworks,cometapi,electronhub,chutes,azure_openai,nanogpt,zai,workers_ai,openai_responses">
+                                    <div class="range-block" id="openai_show_thoughts_block">
                                         <label for="openai_show_thoughts" class="checkbox_label widthFreeExpand">
                                             <input id="openai_show_thoughts" type="checkbox" />
-                                            <span data-i18n="Request model reasoning">Request model reasoning</span>
+                                            <span data-i18n="Show chain of thought">Show chain of thought</span>
                                         </label>
                                         <div class="toggle-description justifyLeft marginBot5">
-                                            <span data-i18n="Allows the model to return its thinking process.">
-                                                Allows the model to return its thinking process.
-                                            </span>
                                             <strong data-i18n="This setting affects visibility only.">
                                                 This setting affects visibility only.
                                             </strong>
                                         </div>
                                     </div>
-                                    <div class="flex-container flexFlowColumn wide100p textAlignCenter marginTop10" data-source="openai,custom,claude,xai,makersuite,vertexai,aimlapi,openrouter,pollinations,perplexity,cometapi,electronhub,azure_openai,chutes,nanogpt,deepseek,openai_responses,fireworks">
-                                        <div class="flex-container oneline-dropdown" title="Constrains effort on reasoning for reasoning models.&#10;Reducing reasoning effort can result in faster responses and fewer tokens used on reasoning in a response." data-i18n="[title]Constrains effort on reasoning for reasoning models.">
+                                    <div class="flex-container flexFlowColumn wide100p textAlignCenter marginTop10" id="openai_reasoning_effort_block" data-source="openai,custom,claude,xai,makersuite,vertexai,aimlapi,openrouter,pollinations,perplexity,electronhub,azure_openai,chutes,nanogpt,deepseek,openai_responses,fireworks,moonshot,zai,siliconflow,workers_ai,minimax,mistralai,cohere,groq">
+                                        <div class="flex-container oneline-dropdown">
                                             <label for="openai_reasoning_effort">
                                                 <span data-i18n="Reasoning Effort">Reasoning Effort</span>
                                                 <a href="https://docs.sillytavern.app/usage/prompts/reasoning/#reasoning-effort" target="_blank" class="opacity50p fa-solid fa-circle-question"></a>
                                             </label>
                                             <select id="openai_reasoning_effort">
-                                                <option data-i18n="openai_reasoning_effort_auto" value="auto">Auto</option>
-                                                <option data-i18n="openai_reasoning_effort_minimum" value="min">Minimum</option>
-                                                <option data-i18n="openai_reasoning_effort_low" value="low">Low</option>
-                                                <option data-i18n="openai_reasoning_effort_medium" value="medium">Medium</option>
-                                                <option data-i18n="openai_reasoning_effort_high" value="high">High</option>
-                                                <option data-i18n="openai_reasoning_effort_maximum" value="max">Maximum</option>
+                                                <option value="auto" data-i18n="openai_reasoning_effort_auto">Auto</option>
+                                                <option value="off" data-i18n="openai_reasoning_effort_off">Off</option>
+                                                <option value="minimal" data-i18n="openai_reasoning_effort_minimum">Minimal</option>
+                                                <option value="low" data-i18n="openai_reasoning_effort_low">Low</option>
+                                                <option value="medium" data-i18n="openai_reasoning_effort_medium">Medium</option>
+                                                <option value="high" data-i18n="openai_reasoning_effort_high">High</option>
+                                                <option value="xhigh" data-i18n="openai_reasoning_effort_xhigh">Extra high</option>
+                                                <option value="max" data-i18n="openai_reasoning_effort_maximum">Max</option>
                                             </select>
-                                            <div class="toggle-description justifyLeft marginBot5" data-source="openai,custom,xai,aimlapi,openrouter,pollinations,perplexity,cometapi,electronhub,azure_openai,chutes" data-i18n="OpenAI-compatible effort levels vary by model. Minimum and maximum may use model-specific aliases. Auto does not send an effort level.">
-                                                OpenAI-compatible effort levels vary by model. Minimum and maximum may use model-specific aliases. Auto does not send an effort level.
-                                            </div>
-                                            <div class="toggle-description justifyLeft marginBot5" data-source="fireworks" data-i18n="Fireworks supports low, medium, high, and max as distinct effort levels. Minimum is aliased to low. Auto does not send an effort level.">
-                                                Fireworks supports low, medium, high, and max as distinct effort levels. Minimum is aliased to low. Auto does not send an effort level.
-                                            </div>
-                                            <div class="toggle-description justifyLeft marginBot5" data-source="claude" data-i18n="Selects an effort level on adaptive-thinking models. On older Claude models, it allocates a portion of the response length to thinking. Auto does not request thinking.">
-                                                Selects an effort level on adaptive-thinking models. On older Claude models, it allocates a portion of the response length to thinking. Auto does not request thinking.
-                                            </div>
-                                            <div class="toggle-description justifyLeft marginBot5" data-source="makersuite,vertexai">
-                                                <span data-i18n="Sets a dynamic reasoning depth level for thinking (Flash 3/Pro 3). High and low are supported by both, minimal and medium are Flash 3 only. Auto lets the model decide.">
-                                                    Sets a dynamic reasoning depth level for thinking (Flash 3/Pro 3). High and low are supported by both, minimal and medium are Flash 3 only. Auto lets the model decide.
-                                                </span>
-                                                <br>
-                                                <span data-i18n="Allocates a portion of the response length for thinking (Flash 2.5/Pro 2.5) (min: 0/128 tokens, low: 10%, medium: 25%, high: 50%, max: 24576/32768 tokens). Auto lets the model decide.">
-                                                    Allocates a portion of the response length for thinking (Flash 2.5/Pro 2.5) (min: 0/128 tokens, low: 10%, medium: 25%, high: 50%, max: 24576/32768 tokens). Auto lets the model decide.
-                                                </span>
-                                            </div>
+                                            <small id="openai_reasoning_effort_hint" class="toggle-description justifyLeft marginBot5"></small>
                                         </div>
                                     </div>
                                     <div class="flex-container flexFlowColumn wide100p textAlignCenter marginTop10" data-source="openai,custom,openrouter,claude">
@@ -2272,7 +2260,7 @@
                                         </div>
                                     </div>
                                 </div>
-                                <div class="range-block m-t-1" data-source="openai,aimlapi,openrouter,custom,electronhub,azure_openai,chutes">
+                                <div class="range-block m-t-1" data-source="openai,aimlapi,openrouter,custom,electronhub,azure_openai,chutes,workers_ai">
                                     <div id="logit_bias_openai" class="range-block-title openai_restorable" data-i18n="Logit Bias">
                                         Logit Bias
                                     </div>
@@ -3082,6 +3070,11 @@
                                         </div>
                                     </div>
                                 </div>
+                                <div id="reverse_proxy_conflict_warning" class="reverse_proxy_conflict_warning">
+                                    <b data-i18n="Base URL and a legacy Proxy Server URL are both set. The proxy URL takes precedence and Base URL is ignored.">
+                                        Base URL and a legacy Proxy Server URL are both set. The proxy URL takes precedence and Base URL is ignored.
+                                    </b>
+                                </div>
                             </div>
                         </div>
                         <div id="ReverseProxyWarningMessage" data-source="openai,claude,mistralai,makersuite,vertexai,deepseek,xai,zai,moonshot">
@@ -3139,6 +3132,7 @@
                                 <select id="model_openai_select">
                                     <optgroup label="GPT-6">
                                         <option value="gpt-6-astra">gpt-6-astra</option>
+                                        <option value="gpt-6.1-sol">gpt-6.1-sol</option>
                                     </optgroup>
                                     <optgroup label="GPT-5.6">
                                         <option value="gpt-5.6">gpt-5.6</option>
@@ -3400,6 +3394,10 @@
                                         <option value="gemini-3.1-pro-preview">gemini-3.1-pro-preview</option>
                                         <option value="gemini-3.1-flash-lite">gemini-3.1-flash-lite</option>
                                         <option value="gemini-3.1-flash-image">gemini-3.1-flash-image</option>
+                                        <option value="gemini-3.1-flash-lite-image">gemini-3.1-flash-lite-image</option>
+                                    </optgroup>
+                                    <optgroup label="Gemini Image">
+                                        <option value="gemini-nano-banana-2.1">gemini-nano-banana-2.1</option>
                                     </optgroup>
                                     <optgroup label="Gemini 3.0">
                                         <option value="gemini-3-pro-image">gemini-3-pro-image</option>
@@ -3530,6 +3528,8 @@
 
                                 <datalist id="vertexai_region_suggestions">
                                     <option value="global">global</option>
+                                    <option value="us">us</option>
+                                    <option value="eu">eu</option>
                                     <option value="us-central1">us-central1</option>
                                     <option value="us-east1">us-east1</option>
                                     <option value="us-east4">us-east4</option>
@@ -3573,6 +3573,10 @@
                                         <option value="gemini-3.1-pro-preview">gemini-3.1-pro-preview</option>
                                         <option value="gemini-3.1-flash-lite">gemini-3.1-flash-lite</option>
                                         <option value="gemini-3.1-flash-image">gemini-3.1-flash-image</option>
+                                        <option value="gemini-3.1-flash-lite-image">gemini-3.1-flash-lite-image</option>
+                                    </optgroup>
+                                    <optgroup label="Gemini Image">
+                                        <option value="gemini-nano-banana-2.1">gemini-nano-banana-2.1</option>
                                     </optgroup>
                                     <optgroup label="Gemini 3.0">
                                         <option value="gemini-3-pro-image">gemini-3-pro-image</option>
@@ -4191,7 +4195,7 @@
                         <div class="flex-container flex">
                             <div id="api_button_openai" class="api_button menu_button menu_button_icon" type="submit" data-i18n="Connect">Connect</div>
                             <div class="api_loading menu_button menu_button_icon" data-i18n="Cancel">Cancel</div>
-                            <div data-source="custom,deepseek,claude,openai_responses" id="customize_additional_parameters" class="menu_button menu_button_icon" data-i18n="Additional Parameters">Additional Parameters</div>
+                            <div id="customize_additional_parameters" class="menu_button menu_button_icon" data-i18n="Additional Parameters">Additional Parameters</div>
                             <div data-source="openrouter" class="menu_button menu_button_icon openrouter_authorize" title="Get your OpenRouter API token using OAuth flow. You will be redirected to openrouter.ai" data-i18n="Authorize;[title]Get your OpenRouter API token using OAuth flow. You will be redirected to openrouter.ai">Authorize</div>
                             <div id="test_api_button" class="menu_button menu_button_icon" title="Verifies your API connection by sending a short test message. Be aware that you'll be credited for it!" data-i18n="Test Message;[title]Verifies your API connection by sending a short test message. Be aware that you'll be credited for it!">Test Message</div>
                         </div>
@@ -5183,9 +5187,20 @@
                                 <i class="fa-fw fa-solid fa-scroll"></i>
                                 <span data-i18n="Logs">Logs</span>
                             </div>
-                            <div id="debug-export-btn" class="margin0 menu_button_icon menu_button" title="Export a bundled debug report for troubleshooting." data-i18n="[title]Export a bundled debug report for troubleshooting.">
-                                <i class="fa-fw fa-solid fa-bug"></i>
-                                <span data-i18n="Export Debug Logs">Export Debug Logs</span>
+                            <div id="debug-menu" class="debug-menu">
+                                <div id="debug-export-btn" class="margin0 menu_button_icon menu_button" title="Diagnostics" data-i18n="[title]Diagnostics">
+                                    <i class="fa-fw fa-solid fa-bug"></i>
+                                    <span data-i18n="Diagnostics">Diagnostics</span>
+                                </div>
+                                <div id="debug-menu-list" class="debug-menu-list" role="menu" hidden>
+                                    <div class="debug-menu-item" role="menuitem" data-debug-action="export-bundle" data-i18n="Export Debug Logs">Export Debug Logs</div>
+                                    <div class="debug-menu-item luker-web-only" role="menuitem" data-debug-action="download-perf-report" data-i18n="Download Performance Profile">Download Performance Profile</div>
+                                    <div class="debug-menu-item debug-menu-toggle luker-web-only" role="menuitemcheckbox" aria-checked="false" data-debug-toggle="1" data-debug-action="toggle-self-profiling" data-i18n="Enable JS Self-Profiling (Experimental)">Enable JS Self-Profiling (Experimental)</div>
+                                    <div class="debug-menu-item debug-menu-toggle" role="menuitemcheckbox" aria-checked="false" data-debug-toggle="1" data-debug-action="toggle-frontend-debug-log" data-i18n="Frontend debug logs">Frontend debug logs</div>
+                                    <div class="debug-menu-item debug-menu-toggle luker-android-only" role="menuitemcheckbox" aria-checked="false" data-debug-toggle="1" data-debug-action="toggle-android-debug-recording" data-i18n="Android debug recording">Android debug recording</div>
+                                    <div class="debug-menu-item" role="menuitem" data-debug-action="capture-heap" data-i18n="Capture Memory Snapshot" hidden>Capture Memory Snapshot</div>
+                                    <div class="debug-menu-item" role="menuitem" data-debug-action="toggle-perf-recording" data-i18n="Start Performance Recording" hidden>Start Performance Recording</div>
+                                </div>
                             </div>
                             <div id="admin_button" class="margin0 menu_button_icon menu_button">
                                 <i class="fa-fw fa-solid fa-user-tie"></i>
@@ -5198,6 +5213,14 @@
                             <div id="immersive_mode_toggle" class="margin0 menu_button_icon menu_button" title="Enter immersive mode" data-i18n="[title]Enter immersive mode">
                                 <i id="immersiveModeIcon" class="fa-fw fa-solid fa-expand"></i>
                                 <span id="immersiveModeLabel" data-i18n="Enter immersive mode">Enter immersive mode</span>
+                            </div>
+                            <div id="app_reload_button" class="margin0 menu_button_icon menu_button" style="display: none;" title="Refresh" data-i18n="[title]Refresh">
+                                <i class="fa-fw fa-solid fa-arrows-rotate"></i>
+                                <span data-i18n="Refresh">Refresh</span>
+                            </div>
+                            <div id="app_endpoint_button" class="margin0 menu_button_icon menu_button" style="display: none;" title="Endpoint" data-i18n="[title]Endpoint">
+                                <i class="fa-fw fa-solid fa-plug"></i>
+                                <span data-i18n="Endpoint">Endpoint</span>
                             </div>
                         </div>
                         <textarea id="settingsSearch" class="textarea_compact flex1" rows="1" placeholder="Search Settings" data-i18n="[placeholder]Search Settings"></textarea>
@@ -5449,9 +5472,21 @@
                                     <input id="immersiveKeepTopBar" type="checkbox" />
                                     <small data-i18n="Keep top bar in immersive mode">Keep top bar in immersive mode</small>
                                 </label>
+                                <label for="expand_composer_on_long_draft" class="checkbox_label" title="Move the message input onto its own full-width row when the draft wraps or contains line breaks." data-i18n="[title]Move the message input onto its own full-width row when the draft wraps or contains line breaks.">
+                                    <input id="expand_composer_on_long_draft" type="checkbox" />
+                                    <small data-i18n="Expand input bar on long drafts">Expand input bar on long drafts</small>
+                                </label>
                                 <label for="luker_mobile_keep_alive" class="checkbox_label" title="Keep AI requests running when the app or browser is in the background on mobile devices." data-i18n="[title]Keep AI requests running when the app or browser is in the background on mobile devices.">
                                     <input id="luker_mobile_keep_alive" type="checkbox" />
                                     <small data-i18n="Background keep-alive on mobile">Background keep-alive on mobile</small>
+                                </label>
+                                <label for="luker_open_external_links_in_browser" class="checkbox_label" title="Open external links in the system browser" data-i18n="[title]Open external links in the system browser">
+                                    <input id="luker_open_external_links_in_browser" type="checkbox" />
+                                    <small data-i18n="Open external links in the system browser">Open external links in the system browser</small>
+                                </label>
+                                <label for="luker_check_beta_updates" class="checkbox_label" title="Include beta and RC releases in update checks." data-i18n="[title]Include beta and RC releases in update checks.">
+                                    <input id="luker_check_beta_updates" type="checkbox" />
+                                    <small data-i18n="Check for pre-release updates">Check for pre-release updates</small>
                                 </label>
                             </div>
                         </div>
@@ -5624,6 +5659,13 @@
                                     <span data-i18n="Custom CSS">Custom CSS</span>
                                     <i class="editor_maximize fa-solid fa-maximize right_menu_button" data-for="customCSS" title="Expand the editor" data-i18n="[title]Expand the editor"></i>
                                 </h4>
+                                <div id="customCSS_builtin_notice" class="flex-container flexFlowColumn gap5 displayNone">
+                                    <small class="text_muted" data-i18n="Built-in theme styles are read-only and stay updated with Luker. Create an editable copy to customize CSS.">Built-in theme styles are read-only and stay updated with Luker. Create an editable copy to customize CSS.</small>
+                                    <div id="ui_preset_derive_button" class="menu_button menu_button_icon margin0" title="Create an editable copy of the current theme" data-i18n="[title]Create an editable copy of the current theme">
+                                        <i class="fa-solid fa-copy"></i>
+                                        <span data-i18n="Create editable copy">Create editable copy</span>
+                                    </div>
+                                </div>
                                 <div id="CustomCSS-textAreaBlock" class="flex-container flexnowrap alignitemscenter">
                                     <textarea id="customCSS" class="text_pole margin0 margin-r5 textarea_compact monospace" rows="8"></textarea>
                                 </div>
@@ -5712,10 +5754,15 @@
                                         <input id="swipes-checkbox" type="checkbox" />
                                         <small data-i18n="Swipes">Swipes</small><i class="fa-solid fa-desktop"></i><i class="fa-solid fa-mobile-screen-button"></i>
                                     </label>
-                                    <label class="checkbox_label" for="gestures-checkbox" title="Allow using swiping gestures on the last in-chat message to trigger swipe generation. Mobile only, no effect on PC." , data-i18n="[title]Allow using swiping gestures on the last in-chat message to trigger swipe generation. Mobile only, no effect on PC">
+                                    <label class="checkbox_label" for="gestures-checkbox" title="Swipe the last message to generate another reply." data-i18n="[title]Swipe the last message to generate another reply.">
                                         <input id="gestures-checkbox" type="checkbox" />
-                                        <small data-i18n="Gestures">Gestures</small>
+                                        <small data-i18n="Swipe gestures">Swipe gestures</small>
                                         <i class="fa-solid fa-mobile-screen-button"></i>
+                                    </label>
+                                    <label class="checkbox_label" for="arrow-key-swipes" title="Use the left and right arrow keys to swipe the last message." data-i18n="[title]Use the left and right arrow keys to swipe the last message.">
+                                        <input id="arrow-key-swipes" type="checkbox" />
+                                        <small data-i18n="Arrow key swipes">Arrow key swipes</small>
+                                        <i class="fa-solid fa-desktop"></i>
                                     </label>
                                 </div>
                                 <label class="checkbox_label" for="auto-load-chat-checkbox">
@@ -5734,16 +5781,6 @@
                                     <input id="confirm_message_delete" type="checkbox" />
                                     <small data-i18n="Confirm message deletion">Confirm message deletion</small>
                                 </label>
-                                <div class="flex-container alignitemscenter" title="Warn before closing/reloading this page." data-i18n="[title]Warn before closing/reloading this page.">
-                                    <small data-i18n="Leave-page confirmation">
-                                        Leave-page confirmation:
-                                    </small>
-                                    <select id="before_unload_guard_mode" class="widthNatural flex1 margin0">
-                                        <option value="off" data-i18n="Never">Never</option>
-                                        <option value="smart" data-i18n="Only when risky">Only when risky</option>
-                                        <option value="always" data-i18n="Always">Always</option>
-                                    </select>
-                                </div>
                                 <label class="checkbox_label" for="auto_fix_generated_markdown">
                                     <input id="auto_fix_generated_markdown" type="checkbox" />
                                     <small data-i18n="Auto-fix Markdown">Auto-fix Markdown</small>
@@ -5777,23 +5814,6 @@
                                     <input id="disable_group_trimming" type="checkbox" />
                                     <small data-i18n="Relax message trim in Groups">Relax message trim in Groups</small>
                                 </label>
-                                <label class="checkbox_label" for="frontend_debug_logging" title="Enable routine frontend console output and verbose plugin/core debug logs for troubleshooting." data-i18n="[title]Enable routine frontend console output and verbose plugin/core debug logs for troubleshooting.">
-                                    <input id="frontend_debug_logging" type="checkbox" />
-                                    <small data-i18n="Frontend debug logs">Frontend debug logs</small>
-                                </label>
-                                <label class="checkbox_label luker-android-only" for="android_debug_recording" title="Record additional Android-side diagnostics for crash reports. Off by default. Turn on and reproduce to get more details." data-i18n="[title]Record additional Android-side diagnostics for crash reports. Off by default. Turn on and reproduce to get more details.">
-                                    <input id="android_debug_recording" type="checkbox" />
-                                    <small data-i18n="Android debug recording">Android debug recording</small>
-                                    <i class="fa-solid fa-circle-info opacity50p" title="Takes effect after the next app restart. Also enables in-app WebView CDP diagnostics collection while on." data-i18n="[title]Takes effect after the next app restart. Also enables in-app WebView CDP diagnostics collection while on."></i>
-                                </label>
-                                <label class="checkbox_label" for="self_profiling_enabled" title="Start JS Self-Profiling as early as possible on page load and keep collecting samples until disabled." data-i18n="[title]Start JS Self-Profiling as early as possible on page load and keep collecting samples until disabled.">
-                                    <input id="self_profiling_enabled" type="checkbox" />
-                                    <small data-i18n="Enable JS Self-Profiling (Experimental)">Enable JS Self-Profiling (Experimental)</small>
-                                    <i class="fa-solid fa-circle-exclamation" title="JS Self-Profiling API support is limited to Chrome/Edge based browsers. Safari and Firefox are not supported." data-i18n="[title]JS Self-Profiling API support is limited to Chrome/Edge based browsers. Safari and Firefox are not supported."></i>
-                                </label>
-                                <div class="flex-container alignitemscenter" title="Download a profile snapshot now. Profiling continues automatically after download when enabled." data-i18n="[title]Download a profile snapshot now. Profiling continues automatically after download when enabled.">
-                                    <button id="download_self_profile_report" class="menu_button whitespacenowrap" type="button" data-i18n="Download Performance Profile">Download Performance Profile</button>
-                                </div>
                                 <label class="checkbox_label" for="console_log_prompts">
                                     <input id="console_log_prompts" type="checkbox" />
                                     <small data-i18n="Log prompts to console">Log prompts to console</small>
@@ -7814,6 +7834,7 @@
                             <div class="extraMesButtons">
                                 <div title="Translate message" class="mes_button mes_translate fa-solid fa-language" data-i18n="[title]Translate message"></div>
                                 <div title="Generate Image" class="mes_button sd_message_gen fa-solid fa-paintbrush" data-i18n="[title]Generate Image"></div>
+                                <div title="AI Illustration" class="mes_button sd_illustration_gen fa-solid fa-image" data-i18n="[title]sd_illustration_message_button"></div>
                                 <div title="Narrate" class="mes_button mes_narrate fa-solid fa-bullhorn" data-i18n="[title]Narrate"></div>
                                 <div title="Prompt" class="mes_button mes_prompt fa-solid fa-square-poll-horizontal " data-i18n="[title]Prompt" style="display: none;"></div>
                                 <div title="Exclude message from prompts" class="mes_button mes_hide fa-solid fa-eye" data-i18n="[title]Exclude message from prompts"></div>
@@ -7861,6 +7882,7 @@
                         <div class="mes_reasoning"></div>
                     </details>
                     <div class="mes_text"></div>
+                    <div class="mes_citations_wrapper"></div>
                     <div class="mes_media_wrapper"></div>
                     <div class="mes_file_wrapper"></div>
                     <div class="mes_bias"></div>
@@ -8710,7 +8732,6 @@
     <script src="lib/jquery.ui.touch-punch.min.js"></script>
     <script src="lib/cropper.min.js"></script>
     <script src="lib/jquery-cropper.min.js"></script>
-    <script src="lib/toastr.min.js"></script>
     <script src="lib/select2.min.js"></script>
     <script src="lib/select2-search-placeholder.js"></script>
     <script src="lib/pagination.js"></script>
@@ -8719,6 +8740,7 @@
     <script type="module" src="lib/structured-clone/monkey-patch.js"></script>
     <script type="module" src="lib/swiped-events.js"></script>
     <script type="module" src="lib/eventemitter.js"></script>
+    <script type="module" src="scripts/luker-toast.js"></script>
     <script type="module" src="scripts/i18n.js"></script>
     <script type="module" src="scripts/request-inspector.js"></script>
     <script type="module" src="init.js"></script>

@@ -1,7 +1,6 @@
 import { Popper } from '../lib.js';
 
-import { eventSource, event_types, saveSettings, saveSettingsDebounced, getRequestHeaders, animation_duration, EXTENSIONS_CLIENT_VERSION, buildObjectPatchOperationsAsync, buildObjectPatchOperations, cloneJsonValue } from '../script.js';
-import { showLoader } from './loader.js';
+import { eventSource, event_types, saveSettings, saveSettingsDebounced, getRequestHeaders, animation_duration, EXTENSIONS_CLIENT_VERSION, buildObjectPatchOperationsAsync, buildObjectPatchOperations, cloneAsJsonWire, ensureFullSettingsLoaded } from '../script.js';
 import { POPUP_RESULT, POPUP_TYPE, Popup, callGenericPopup } from './popup.js';
 import { renderTemplate, renderTemplateAsync } from './templates.js';
 import { delay, deleteValueByPath, equalsIgnoreCaseAndAccents, escapeHtml, isSubsetOf, sanitizeSelector, setValueByPath, versionCompare } from './utils.js';
@@ -11,13 +10,15 @@ import { addLocaleData, getCurrentLocale, t } from './i18n.js';
 import { debounce_timeout } from './constants.js';
 import { accountStorage } from './util/AccountStorage.js';
 import { SimpleMutex } from './util/SimpleMutex.js';
-import { STATE_ERROR_REASONS, makeStateError, makeStateOk } from './state-errors.js';
+import { STATE_ERROR_REASONS, makeStateError, makeStateOk } from './lib/state-errors.js';
+import { invalidateStateResources, readStateEnvelope } from './state-resource.js';
+import { transientSessionHeaders } from './lib/transient-session.js';
 import {
     formatHttpErrorHint,
     formatTransportErrorHint,
     formatConflictHint,
     formatValidationArgsHint,
-} from './state-errors/format.js';
+} from './lib/state-errors-format.js';
 
 export {
     getContext,
@@ -85,11 +86,6 @@ let extensionBootstrapPromise = null;
  * @type {Record<string, object>}
  */
 let manifests = {};
-
-/**
- * Default URL for the Extras API.
- */
-const defaultUrl = 'http://localhost:5100';
 
 /**
  * Checks if the extension is officially supported by its URL pattern.
@@ -208,6 +204,8 @@ export const extension_settings = {
     regex: [],
     /** @type {import('./extensions/regex/index.js').RegexPreset[]} */
     regex_presets: [],
+    /** Whether slow regex scripts are detected, paused, and reported. */
+    regex_perf_detection: true,
     /** @type {string[]} */
     character_allowed_regex: [],
     /** @type {Record<string, string[]>} */
@@ -475,7 +473,7 @@ export async function enableExtension(name, reload = true) {
     await callExtensionHook(name, 'enable');
     extension_settings.disabledExtensions = extension_settings.disabledExtensions.filter(x => x !== name);
     stateChanged = true;
-    await saveSettings();
+    if (!(await saveSettings()).ok) return;
     if (reload) {
         location.reload();
     } else {
@@ -492,7 +490,7 @@ export async function disableExtension(name, reload = true) {
     await callExtensionHook(name, 'disable');
     extension_settings.disabledExtensions.push(name);
     stateChanged = true;
-    await saveSettings();
+    if (!(await saveSettings()).ok) return;
     if (reload) {
         location.reload();
     } else {
@@ -574,13 +572,12 @@ async function getManifests(names) {
  * higher-`loading_order` extension starts, while still parallelizing
  * extensions that share an order.
  *
- * Cross-order ordering matters in practice: e.g. ST-Prompt-Template
- * (`loading_order: 1`) registers a `USER_MESSAGE_RENDERED` listener that
- * rewrites `.mes_text` via `updateMessageBlock`, and JS-Slash-Runner
- * registers a listener that wraps `<pre>` into a `TH-render` iframe.
- * If the iframe-wrapping listener runs first and the DOM-rewriting one
- * runs second, the iframe is destroyed; the only thing keeping that
- * order stable is `loading_order`-driven serial init.
+ * Cross-order ordering matters in practice: one extension may register a
+ * `USER_MESSAGE_RENDERED` listener that rewrites `.mes_text` via
+ * `updateMessageBlock`, while another registers a listener that wraps
+ * `<pre>` into an iframe. If the iframe-wrapping listener runs first and
+ * the DOM-rewriting one runs second, the iframe is destroyed; the only
+ * thing keeping that order stable is `loading_order`-driven serial init.
  * @returns {Promise<void>}
  */
 async function activateExtensions() {
@@ -1273,9 +1270,10 @@ async function showExtensionsDetails() {
                 if (stateChanged) {
                     waitingForSave = true;
                     const toast = toastr.info(t`The page will be reloaded shortly...`, t`Extensions state changed`);
-                    await saveSettings();
+                    const outcome = await saveSettings();
                     toastr.clear(toast);
                     waitingForSave = false;
+                    if (!outcome.ok) return false;
                     requiresReload = true;
                 }
 
@@ -1444,7 +1442,7 @@ async function cleanExtension(extensionName) {
     await callExtensionHook(fullExtensionName, 'clean');
 
     // Clean might have updated settings, which could race with the page reload, so we'll force save here
-    await saveSettings();
+    if (!(await saveSettings()).ok) return;
 
     toastr.success(t`Extension ${extensionName} data cleaned`);
     delay(1000).then(() => location.reload());
@@ -1587,7 +1585,7 @@ export async function deleteExtension(extensionName, shouldClean = false) {
     }
 
     // Delete or clean might have updated settings, which could race with the page reload, so we'll force save here
-    await saveSettings();
+    if (!(await saveSettings()).ok) return false;
 
     requiresReload = true;
     toastr.success(t`Extension ${extensionName} deleted`, t`Reload the page to apply changes`);
@@ -1847,6 +1845,9 @@ export async function bootstrapExtensions(options = null) {
             await autoUpdateExtensions(false);
         }
 
+        if (!await ensureFullSettingsLoaded()) {
+            throw new Error('Full settings resources could not be loaded.');
+        }
         await activateExtensions();
         await eventSource.emit(event_types.EXTENSION_SETTINGS_LOADED);
     })();
@@ -1957,7 +1958,13 @@ async function checkForUpdatesManual(sortFn, abortSignal) {
 
                     const versionElement = extensionBlock.querySelector('.extension_version');
                     if (versionElement) {
-                        versionElement.textContent += ` (${branch}-${commitHash.substring(0, 7)})`;
+                        const shortHash = commitHash ? commitHash.substring(0, 7) : '';
+                        const gitRefLabel = branch && shortHash
+                            ? `${branch}-${shortHash}`
+                            : (branch || shortHash);
+                        if (gitRefLabel) {
+                            versionElement.textContent += ` (${gitRefLabel})`;
+                        }
                     }
                 }
             } catch (error) {
@@ -2108,6 +2115,41 @@ export async function runGenerationInterceptors(chat, contextSize, type) {
  */
 export const UNSET_VALUE = '__@@UNSET@@__';
 
+// Only the latest request for a character field owns local publication.
+// A WeakMap keeps replaced character objects out of future acknowledgements.
+const extensionFieldWrites = new WeakMap();
+const extensionFieldMutations = new WeakMap();
+const extensionFieldPersists = new WeakMap();
+const extensionFieldPersistTokens = new WeakMap();
+
+async function enqueueExtensionFieldPersist(persists, persistTokens, key, run) {
+    const previous = persists.get(key) || Promise.resolve();
+    const next = previous.catch(() => {}).then(() => {
+        const persistToken = {};
+        persistTokens.set(key, persistToken);
+        return run(persistToken);
+    });
+    persists.set(key, next);
+    try { return await next; } finally { if (persists.get(key) === next) persists.delete(key); }
+}
+
+function isCharacterPresent(context, character) {
+    return Boolean(character) && Array.isArray(context?.characters) && context.characters.includes(character);
+}
+
+function stripUnsetSentinels(node) {
+    if (!node || typeof node !== 'object') return node;
+    if (Array.isArray(node)) {
+        return node.map(item => stripUnsetSentinels(item));
+    }
+    const out = {};
+    for (const [k, v] of Object.entries(node)) {
+        if (v === UNSET_VALUE) continue;
+        out[k] = stripUnsetSentinels(v);
+    }
+    return out;
+}
+
 /**
  * Writes `data.extensions[key]` on a character card and persists.
  *
@@ -2125,17 +2167,79 @@ export const UNSET_VALUE = '__@@UNSET@@__';
  *
  * @param {number|string} characterId Index in the character array
  * @param {string} key Field name
- * @param {any} value Field value, or {@link UNSET_VALUE} to delete
- * @returns {Promise<void>} When the field is written
+ * @param {any|function(any): any} value Field value, deletion sentinel, or serialized read/modify/write callback
+ * @param {object} [options] Additional ownership of preparation and local acknowledgement
+ * @param {() => boolean} [options.isCurrent] False refuses preparation or publication without undoing a server commit
+ * @param {object} [options.ifMatch] Original server write versions for a conditional update
+ * @param {(response: Response) => void} [options.onAcknowledged] Observe a successful, locally owned acknowledgement
+ * @param {boolean} [options.requireSaved] Throw on missing character or failed merge if true
+ * @returns {Promise<boolean>} HTTP success, or false for a missing character or non-OK response
+ * @throws {TypeError|Error} A network failure rejects without publishing the value locally; throws Error when requireSaved is true and merge fails.
  */
-export async function writeExtensionField(characterId, key, value) {
+export async function writeExtensionField(characterId, key, value, { isCurrent = () => true, ifMatch, onAcknowledged, requireSaved = false } = {}) {
     const context = getContext();
     const character = context.characters[characterId];
     if (!character) {
+        if (requireSaved) throw new Error('Character not found');
         console.warn('Character not found', characterId);
-        return;
+        return false;
+    }
+    const writes = extensionFieldWrites.get(character) || new Map();
+    extensionFieldWrites.set(character, writes);
+    const persists = extensionFieldPersists.get(character) || new Map();
+    extensionFieldPersists.set(character, persists);
+    const persistTokens = extensionFieldPersistTokens.get(character) || new Map();
+    extensionFieldPersistTokens.set(character, persistTokens);
+    // Read/modify/write consumers resolve their mutation only after the prior
+    // mutation settled. Failed values never become the next operation's base.
+    if (typeof value === 'function') {
+        const queues = extensionFieldMutations.get(character) || new Map();
+        extensionFieldMutations.set(character, queues);
+        const previous = queues.get(key) || Promise.resolve();
+        const next = previous.catch(() => {}).then(async () => {
+            while (persists.has(key)) {
+                await persists.get(key).catch(() => {});
+            }
+            if (!isCharacterPresent(getContext(), character) || !isCurrent()) return false;
+            const current = character.data?.extensions?.[key];
+            const source = JSON.stringify(current);
+            const token = {};
+            writes.set(key, token);
+            const replacement = await value(cloneAsJsonWire(current));
+            // Preparation belongs to the original target and source. A direct
+            // request or local edit during an async callback is a conflict, not
+            // a new baseline. The callback is never retried.
+            if (!isCharacterPresent(getContext(), character) || writes.get(key) !== token || JSON.stringify(character.data?.extensions?.[key]) !== source || !isCurrent()) return false;
+            return enqueueExtensionFieldPersist(persists, persistTokens, key, persistToken =>
+                persistExtensionField(characterId, character, key, replacement, writes, token, source, {
+                    isCurrent,
+                    ifMatch,
+                    onAcknowledged,
+                    requireSaved,
+                    isWriteOwned: () => persistTokens.get(key) === persistToken,
+                }),
+            );
+        });
+        queues.set(key, next);
+        try { return await next; } finally { if (queues.get(key) === next) queues.delete(key); }
     }
 
+    if (!isCurrent()) return false;
+    const token = {};
+    writes.set(key, token);
+    return enqueueExtensionFieldPersist(persists, persistTokens, key, persistToken => {
+        if (!isCharacterPresent(getContext(), character) || !isCurrent()) return false;
+        return persistExtensionField(characterId, character, key, value, writes, token, JSON.stringify(character.data?.extensions?.[key]), {
+            isCurrent,
+            ifMatch,
+            onAcknowledged,
+            requireSaved,
+            isWriteOwned: () => persistTokens.get(key) === persistToken,
+        });
+    });
+}
+
+async function persistExtensionField(characterId, character, key, value, writes, token, previous, { isCurrent, ifMatch, onAcknowledged, requireSaved = false, isWriteOwned = () => writes.get(key) === token }) {
     const summary = Array.isArray(value)
         ? {
             kind: 'array',
@@ -2152,7 +2256,7 @@ export async function writeExtensionField(characterId, key, value) {
     const isUnset = value === UNSET_VALUE;
     console.info('[Extensions] writeExtensionField requested', {
         characterId,
-        contextCharacterId: context.characterId,
+        contextCharacterId: getContext().characterId,
         avatar: character.avatar || null,
         key,
         path: extensionPath,
@@ -2160,35 +2264,6 @@ export async function writeExtensionField(characterId, key, value) {
         valueSummary: summary,
         isUnset,
     });
-    if (isUnset) {
-        deleteValueByPath(character, extensionPath);
-    } else {
-        setValueByPath(character, extensionPath, value);
-    }
-
-    // Process JSON data
-    if (character.json_data) {
-        const jsonData = JSON.parse(character.json_data);
-        if (isUnset) {
-            deleteValueByPath(jsonData, extensionPath);
-        } else {
-            setValueByPath(jsonData, extensionPath, value);
-        }
-        character.json_data = JSON.stringify(jsonData);
-
-        // Make sure the data doesn't get lost when saving the current character
-        if (Number(characterId) === Number(context.characterId)) {
-            $('#character_json_data').val(character.json_data);
-        }
-
-        console.debug('[Extensions] writeExtensionField updated in-memory character JSON', {
-            characterId,
-            avatar: character.avatar || null,
-            key,
-            mirroredToOpenEditor: Number(characterId) === Number(context.characterId),
-            jsonLength: character.json_data.length,
-        });
-    }
 
     // Save data to the server
     const saveDataRequest = {
@@ -2200,10 +2275,18 @@ export async function writeExtensionField(characterId, key, value) {
         },
         replacePaths: [`data.extensions.${key}`],
     };
+    if (ifMatch !== undefined) saveDataRequest.ifMatch = ifMatch;
+    // Serialize once so later mutations of the caller's value cannot change
+    // either the request or the value published after its acknowledgement.
+    const body = JSON.stringify(saveDataRequest);
+    const parsedWrittenValue = JSON.parse(body).data.extensions[key];
+    const writtenValue = !isUnset && parsedWrittenValue && typeof parsedWrittenValue === 'object'
+        ? stripUnsetSentinels(parsedWrittenValue)
+        : parsedWrittenValue;
     const mergeResponse = await fetch('/api/characters/merge-attributes', {
         method: 'POST',
         headers: getRequestHeaders(),
-        body: JSON.stringify(saveDataRequest),
+        body,
     });
 
     console.info('[Extensions] writeExtensionField merge response', {
@@ -2216,8 +2299,29 @@ export async function writeExtensionField(characterId, key, value) {
     });
 
     if (!mergeResponse.ok) {
+        if (requireSaved) {
+            throw new Error(`Failed to save extension field (${mergeResponse.status}): ${mergeResponse.statusText}`);
+        }
         console.error('Failed to save extension field', mergeResponse.statusText);
+        return false;
     }
+    if (!isCurrent()) return false;
+    // A refresh or another edit while the request was pending owns the live
+    // object now. Do not overwrite it with this older acknowledgement.
+    const live = getContext();
+    if (isWriteOwned() && isCharacterPresent(live, character) && JSON.stringify(character.data?.extensions?.[key]) === previous) {
+        if (isUnset) deleteValueByPath(character, extensionPath);
+        else setValueByPath(character, extensionPath, writtenValue);
+        if (character.json_data) {
+            const jsonData = JSON.parse(character.json_data);
+            if (isUnset) deleteValueByPath(jsonData, extensionPath);
+            else setValueByPath(jsonData, extensionPath, writtenValue);
+            character.json_data = JSON.stringify(jsonData);
+            if (character.avatar && live.characters[live.characterId] === character && live.menuType !== 'create') $('#character_json_data').val(character.json_data);
+        }
+        onAcknowledged?.(mergeResponse);
+    }
+    return mergeResponse.ok;
 }
 
 /**
@@ -2242,28 +2346,23 @@ export async function getCharacterState(avatar, namespace) {
             reason: STATE_ERROR_REASONS.VALIDATION_ARGS,
             hint: formatValidationArgsHint('namespace', 'is required') };
     }
-    let response;
     try {
-        response = await fetch('/api/characters/state/get', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            body: JSON.stringify({ avatar_url: safeAvatar, namespace: safeNamespace }),
-            cache: 'no-cache',
+        const payload = await readStateEnvelope('/api/characters/state/get', {
+            avatar: safeAvatar,
+            namespace: safeNamespace,
         });
+        const state = payload && typeof payload === 'object' ? payload.data : null;
+        return { ok: true, state };
     } catch (error) {
+        if (error?.status) {
+            return { ok: false, state: null,
+                reason: STATE_ERROR_REASONS.HTTP_ERROR,
+                hint: formatHttpErrorHint(error.status, '', error.message) };
+        }
         return { ok: false, state: null,
             reason: STATE_ERROR_REASONS.TRANSPORT_ERROR,
             hint: formatTransportErrorHint(error?.message || error) };
     }
-    if (!response.ok) {
-        const bodyText = await response.text().catch(() => '');
-        return { ok: false, state: null,
-            reason: STATE_ERROR_REASONS.HTTP_ERROR,
-            hint: formatHttpErrorHint(response.status, response.statusText, bodyText) };
-    }
-    const payload = await response.json().catch(() => null);
-    const state = payload && typeof payload === 'object' ? payload.data : null;
-    return { ok: true, state };
 }
 
 /**
@@ -2294,6 +2393,9 @@ export async function setCharacterState(avatar, namespace, data) {
             body: JSON.stringify({ avatar_url: safeAvatar, namespace: safeNamespace, data }),
             cache: 'no-cache',
         });
+        if (response.ok) {
+            await invalidateStateResources('/api/characters/state/get', { avatar: safeAvatar }, [safeNamespace]);
+        }
     } catch (error) {
         return makeStateError(STATE_ERROR_REASONS.TRANSPORT_ERROR,
             formatTransportErrorHint(error?.message || error));
@@ -2344,6 +2446,9 @@ export async function patchCharacterState(avatar, namespace, operations) {
             body: JSON.stringify({ avatar_url: safeAvatar, namespace: safeNamespace, operations }),
             cache: 'no-cache',
         });
+        if (response.ok) {
+            await invalidateStateResources('/api/characters/state/get', { avatar: safeAvatar }, [safeNamespace]);
+        }
     } catch (error) {
         return makeStateError(STATE_ERROR_REASONS.TRANSPORT_ERROR,
             formatTransportErrorHint(error?.message || error));
@@ -2389,35 +2494,29 @@ export async function getCharacterStateBatch(avatar, namespaces) {
         return { ok: true, results: new Map() };
     }
 
-    let response;
     try {
-        response = await fetch('/api/characters/state/get-batch', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            body: JSON.stringify({ avatar_url: safeAvatar, namespaces: cleaned }),
-            cache: 'no-cache',
-        });
+        const payloads = await Promise.all(cleaned.map((namespace) =>
+            readStateEnvelope('/api/characters/state/get', {
+                avatar: safeAvatar,
+                namespace,
+            })));
+        const results = new Map();
+        for (let index = 0; index < cleaned.length; index += 1) {
+            const payload = payloads[index];
+            const state = payload && typeof payload === 'object' ? payload.data : null;
+            results.set(cleaned[index], { ok: true, state });
+        }
+        return { ok: true, results };
     } catch (error) {
+        if (error?.status) {
+            return { ok: false, results: new Map(),
+                reason: STATE_ERROR_REASONS.HTTP_ERROR,
+                hint: formatHttpErrorHint(error.status, '', error.message) };
+        }
         return { ok: false, results: new Map(),
             reason: STATE_ERROR_REASONS.TRANSPORT_ERROR,
             hint: formatTransportErrorHint(error?.message || error) };
     }
-    if (!response.ok) {
-        const bodyText = await response.text().catch(() => '');
-        return { ok: false, results: new Map(),
-            reason: STATE_ERROR_REASONS.HTTP_ERROR,
-            hint: formatHttpErrorHint(response.status, response.statusText, bodyText) };
-    }
-    const payload = await response.json().catch(() => null);
-    const data = (payload && typeof payload === 'object' && payload.data && typeof payload.data === 'object')
-        ? payload.data : {};
-
-    const results = new Map();
-    for (const ns of cleaned) {
-        const raw = Object.prototype.hasOwnProperty.call(data, ns) ? data[ns] : null;
-        results.set(ns, { ok: true, state: raw });
-    }
-    return { ok: true, results };
 }
 
 /**
@@ -2462,16 +2561,22 @@ export async function updateCharacterState(avatar, namespace, updater, options =
 
     let lastFailure = null;
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
+        try {
+            await invalidateStateResources('/api/characters/state/get', { avatar: safeAvatar }, [safeNamespace]);
+        } catch (error) {
+            return makeStateError(STATE_ERROR_REASONS.TRANSPORT_ERROR,
+                formatTransportErrorHint(error?.message || error));
+        }
         const readResult = await getCharacterState(safeAvatar, safeNamespace);
         if (!readResult.ok) {
             return { ok: false, reason: readResult.reason, hint: readResult.hint };
         }
         const currentRaw = readResult.state;
         const currentState = (currentRaw != null && typeof currentRaw === 'object' && !Array.isArray(currentRaw))
-            ? cloneJsonValue(currentRaw) : {};
+            ? cloneAsJsonWire(currentRaw) : {};
         let nextRaw;
         try {
-            nextRaw = await updater(cloneJsonValue(currentState), {
+            nextRaw = await updater(cloneAsJsonWire(currentState), {
                 attempt, avatar: safeAvatar, namespace: safeNamespace,
             });
         } catch (reducerError) {
@@ -2487,7 +2592,7 @@ export async function updateCharacterState(avatar, namespace, updater, options =
             return makeStateError(STATE_ERROR_REASONS.VALIDATION_ARGS,
                 'updater must return a plain object (or null/undefined to skip)');
         }
-        const nextState = cloneJsonValue(nextRaw);
+        const nextState = cloneAsJsonWire(nextRaw);
         const operations = options?.asyncDiff === false
             ? buildObjectPatchOperations(currentState, nextState, { maxOperations })
             : await buildObjectPatchOperationsAsync(currentState, nextState, { maxOperations });
@@ -2531,6 +2636,340 @@ export async function deleteCharacterState(avatar, namespace) {
             body: JSON.stringify({ avatar_url: safeAvatar, namespace: safeNamespace }),
             cache: 'no-cache',
         });
+        if (response.ok) {
+            await invalidateStateResources('/api/characters/state/get', { avatar: safeAvatar }, [safeNamespace]);
+        }
+    } catch (error) {
+        return makeStateError(STATE_ERROR_REASONS.TRANSPORT_ERROR,
+            formatTransportErrorHint(error?.message || error));
+    }
+    if (response.ok) return makeStateOk();
+    const bodyText = await response.text().catch(() => '');
+    return makeStateError(STATE_ERROR_REASONS.HTTP_ERROR,
+        formatHttpErrorHint(response.status, response.statusText, bodyText));
+}
+
+/**
+ * Validate and normalize a global state namespace on the client.
+ * Mirrors server-side `normalizeGlobalStateNamespace` rules for unsafe paths
+ * and control characters so invalid callers fail fast with VALIDATION_ARGS.
+ * @param {*} namespace
+ * @returns {string} Trimmed namespace, or empty string if invalid.
+ */
+function normalizeGlobalStateNamespaceClient(namespace) {
+    if (typeof namespace !== 'string') {
+        return '';
+    }
+    const trimmed = namespace.trim();
+    if (!trimmed) {
+        return '';
+    }
+    if (
+        trimmed.includes('/')
+        || trimmed.includes('\\')
+        || trimmed.includes('..')
+        || trimmed.includes('\0')
+        || trimmed.startsWith('.')
+        || /[\x00-\x1f\x7f]/.test(trimmed)
+    ) {
+        return '';
+    }
+    return trimmed;
+}
+
+/**
+ * Read per-user global state for a given namespace.
+ * Data is stored in the user's globalStates repository bucket,
+ * separate from settings.json.
+ * @param {string} namespace - Storage namespace (e.g. 'my_extension')
+ * @returns {Promise<{ok: boolean, state: object|null, reason?: string, hint?: string}>}
+ *          Envelope: `{ok: true, state}` on hit or empty miss; `{ok: false, state: null, reason, hint}` on failure.
+ */
+export async function getGlobalState(namespace) {
+    const safeNamespace = normalizeGlobalStateNamespaceClient(namespace);
+    if (!safeNamespace) {
+        return { ok: false, state: null,
+            reason: STATE_ERROR_REASONS.VALIDATION_ARGS,
+            hint: formatValidationArgsHint('namespace', 'is required and must be a valid identifier') };
+    }
+    try {
+        const payload = await readStateEnvelope('/api/state/get', {
+            namespace: safeNamespace,
+        });
+        const state = payload && typeof payload === 'object' ? (payload.data ?? null) : null;
+        return { ok: true, state };
+    } catch (error) {
+        if (error?.status) {
+            return { ok: false, state: null,
+                reason: STATE_ERROR_REASONS.HTTP_ERROR,
+                hint: formatHttpErrorHint(error.status, '', error.message) };
+        }
+        return { ok: false, state: null,
+            reason: STATE_ERROR_REASONS.TRANSPORT_ERROR,
+            hint: formatTransportErrorHint(error?.message || error) };
+    }
+}
+
+/**
+ * Write per-user global state for a given namespace.
+ * @param {string} namespace - Storage namespace (e.g. 'my_extension')
+ * @param {object} data - Plain object data to store
+ * @param {{transientSessionId?: string}} [options] - Optional media-session commit authority.
+ * @returns {Promise<{ok: boolean, state?: object, reason?: string, hint?: string}>}
+ *          Envelope: `{ok: true, state}` on success; `{ok: false, reason, hint}` on failure.
+ */
+export async function setGlobalState(namespace, data, options = {}) {
+    const safeNamespace = normalizeGlobalStateNamespaceClient(namespace);
+    if (!safeNamespace) {
+        return makeStateError(STATE_ERROR_REASONS.VALIDATION_ARGS,
+            formatValidationArgsHint('namespace', 'is required and must be a valid identifier'));
+    }
+    let response;
+    try {
+        response = await fetch('/api/state/set', {
+            method: 'POST',
+            headers: { ...getRequestHeaders(), ...transientSessionHeaders(options.transientSessionId) },
+            body: JSON.stringify({ namespace: safeNamespace, data }),
+            cache: 'no-cache',
+        });
+        if (response.ok) {
+            await invalidateStateResources('/api/state/get', {}, [safeNamespace]);
+        }
+    } catch (error) {
+        return makeStateError(STATE_ERROR_REASONS.TRANSPORT_ERROR,
+            formatTransportErrorHint(error?.message || error));
+    }
+    if (response.ok) return makeStateOk({ state: data });
+    const bodyText = await response.text().catch(() => '');
+    return makeStateError(STATE_ERROR_REASONS.HTTP_ERROR,
+        formatHttpErrorHint(response.status, response.statusText, bodyText));
+}
+
+/**
+ * Apply RFC 6902 JSON Patch operations to a per-user global state entry.
+ * The server reads the current state, applies the operations, and writes
+ * the result back atomically. Returns an envelope; on success `applied` is
+ * the count of ops applied and `created` is true when the state did not
+ * previously exist (seeded from `{}`).
+ *
+ * Returns `{ok: false, reason: CONFLICT}` when the server returns 409
+ * (patch test/missing-parent failures — treat as "another writer changed
+ * the state; retry"). Returns `{ok: false, reason: HTTP_ERROR}` for other
+ * non-2xx responses (e.g. 400 on malformed operations).
+ *
+ * @param {string} namespace - Storage namespace
+ * @param {Array<object>} operations - RFC 6902 patch operations
+ * @param {{transientSessionId?: string}} [options] - Optional media-session commit authority.
+ * @returns {Promise<{ok: boolean, applied?: number, created?: boolean, reason?: string, hint?: string}>}
+ */
+export async function patchGlobalState(namespace, operations, options = {}) {
+    const safeNamespace = normalizeGlobalStateNamespaceClient(namespace);
+    if (!safeNamespace) {
+        return makeStateError(STATE_ERROR_REASONS.VALIDATION_ARGS,
+            formatValidationArgsHint('namespace', 'is required and must be a valid identifier'));
+    }
+    if (!Array.isArray(operations) || operations.length === 0) {
+        return makeStateError(STATE_ERROR_REASONS.VALIDATION_ARGS,
+            formatValidationArgsHint('operations', 'must be a non-empty array'));
+    }
+    let response;
+    try {
+        response = await fetch('/api/state/patch', {
+            method: 'POST',
+            headers: { ...getRequestHeaders(), ...transientSessionHeaders(options.transientSessionId) },
+            body: JSON.stringify({ namespace: safeNamespace, operations }),
+            cache: 'no-cache',
+        });
+        if (response.ok) {
+            await invalidateStateResources('/api/state/get', {}, [safeNamespace]);
+        }
+    } catch (error) {
+        return makeStateError(STATE_ERROR_REASONS.TRANSPORT_ERROR,
+            formatTransportErrorHint(error?.message || error));
+    }
+    if (response.ok) {
+        const result = await response.json().catch(() => null);
+        return makeStateOk({
+            applied: Number(result?.applied) || 0,
+            created: Boolean(result?.created),
+        });
+    }
+    if (response.status === 409) {
+        return makeStateError(STATE_ERROR_REASONS.CONFLICT, formatConflictHint(0));
+    }
+    const bodyText = await response.text().catch(() => '');
+    return makeStateError(STATE_ERROR_REASONS.HTTP_ERROR,
+        formatHttpErrorHint(response.status, response.statusText, bodyText));
+}
+
+/**
+ * Read multiple global state namespaces in one batch. Returns an envelope
+ * with a per-namespace results map. Missing namespaces map to
+ * `{ok: true, state: null}` (treated as empty miss). Top-level `ok` reflects
+ * whole-batch transport/validation success.
+ *
+ * @param {string[]} namespaces - Storage namespaces to read
+ * @returns {Promise<{ok: boolean, results: Map<string, {ok: boolean, state: object|null, reason?: string, hint?: string}>, reason?: string, hint?: string}>}
+ */
+export async function getGlobalStateBatch(namespaces) {
+    const rawList = Array.isArray(namespaces) ? namespaces : [];
+    if (rawList.length === 0) {
+        return { ok: true, results: new Map() };
+    }
+    const seen = new Set();
+    const cleaned = [];
+    for (const entry of rawList) {
+        const safeNamespace = normalizeGlobalStateNamespaceClient(entry);
+        if (!safeNamespace) {
+            return { ok: false, results: new Map(),
+                reason: STATE_ERROR_REASONS.VALIDATION_ARGS,
+                hint: formatValidationArgsHint('namespaces', 'contains an invalid namespace') };
+        }
+        if (!seen.has(safeNamespace)) {
+            seen.add(safeNamespace);
+            cleaned.push(safeNamespace);
+        }
+    }
+
+    try {
+        const payloads = await Promise.all(cleaned.map((namespace) =>
+            readStateEnvelope('/api/state/get', {
+                namespace,
+            })));
+        const results = new Map();
+        for (let index = 0; index < cleaned.length; index += 1) {
+            const payload = payloads[index];
+            const state = payload && typeof payload === 'object' ? (payload.data ?? null) : null;
+            results.set(cleaned[index], { ok: true, state });
+        }
+        return { ok: true, results };
+    } catch (error) {
+        if (error?.status) {
+            return { ok: false, results: new Map(),
+                reason: STATE_ERROR_REASONS.HTTP_ERROR,
+                hint: formatHttpErrorHint(error.status, '', error.message) };
+        }
+        return { ok: false, results: new Map(),
+            reason: STATE_ERROR_REASONS.TRANSPORT_ERROR,
+            hint: formatTransportErrorHint(error?.message || error) };
+    }
+}
+
+/**
+ * Read-modify-write helper for per-user global state. The `updater` receives
+ * a deep clone of the current state (`{}` when none exists) and must return
+ * the next state. The diff is computed with `buildObjectPatchOperationsAsync`
+ * and shipped through `patchGlobalState` — only the changed slice crosses
+ * the wire, not the whole document.
+ *
+ * Use this in preference to `setGlobalState` for any non-trivial payload.
+ * Returning `null` / `undefined` from the updater is treated as "no change"
+ * and resolves with `updated: false`.
+ *
+ * On a 409 (concurrent edit) the helper re-reads the state and re-runs the
+ * updater. The retry budget is controlled by `options.maxRetries` (default 1,
+ * i.e. one re-attempt after the initial try). All failures — transport, HTTP,
+ * conflict-after-retries, validation, reducer-throw — surface as `{ok: false,
+ * reason, hint}` envelopes; this helper does not throw.
+ *
+ * @param {string} namespace - Storage namespace
+ * @param {(currentState: object, meta: { attempt: number, namespace: string }) => (object|null|undefined|Promise<object|null|undefined>)} updater
+ * @param {object} [options]
+ * @param {number} [options.maxOperations] - Cap on patch op count before falling back to a single replace op. Default 2000.
+ * @param {number} [options.maxRetries] - Re-attempts on 409. Default 1.
+ * @param {boolean} [options.asyncDiff] - When `false`, use the sync diff path (skips the worker).
+ * @param {string} [options.transientSessionId] - Optional media-session commit authority.
+ * @returns {Promise<{ok: boolean, state?: object|null, updated?: boolean, created?: boolean, reason?: string, hint?: string}>}
+ */
+export async function updateGlobalState(namespace, updater, options = {}) {
+    const safeNamespace = normalizeGlobalStateNamespaceClient(namespace);
+    if (!safeNamespace || typeof updater !== 'function') {
+        return makeStateError(STATE_ERROR_REASONS.VALIDATION_ARGS,
+            formatValidationArgsHint(!safeNamespace ? 'namespace' : 'updater',
+                'is required / must be a function'));
+    }
+
+    const maxOperations = Number.isInteger(options?.maxOperations) && options.maxOperations > 0
+        ? Number(options.maxOperations) : 2000;
+    const maxRetries = Number.isInteger(options?.maxRetries) && options.maxRetries >= 0
+        ? Number(options.maxRetries) : 1;
+
+    let lastFailure = null;
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+        try {
+            await invalidateStateResources('/api/state/get', {}, [safeNamespace]);
+        } catch (error) {
+            return makeStateError(STATE_ERROR_REASONS.TRANSPORT_ERROR,
+                formatTransportErrorHint(error?.message || error));
+        }
+        const readResult = await getGlobalState(safeNamespace);
+        if (!readResult.ok) {
+            return { ok: false, reason: readResult.reason, hint: readResult.hint };
+        }
+        const currentRaw = readResult.state;
+        const currentState = (currentRaw != null && typeof currentRaw === 'object' && !Array.isArray(currentRaw))
+            ? cloneAsJsonWire(currentRaw) : {};
+        let nextRaw;
+        try {
+            nextRaw = await updater(cloneAsJsonWire(currentState), {
+                attempt, namespace: safeNamespace,
+            });
+        } catch (reducerError) {
+            return makeStateError(
+                STATE_ERROR_REASONS.VALIDATION_ARGS,
+                `reducer threw: ${String(reducerError?.message || reducerError).slice(0, 80)}`,
+            );
+        }
+        if (nextRaw === undefined || nextRaw === null) {
+            return makeStateOk({ state: currentState, updated: false });
+        }
+        if (!(nextRaw && typeof nextRaw === 'object' && !Array.isArray(nextRaw))) {
+            return makeStateError(STATE_ERROR_REASONS.VALIDATION_ARGS,
+                'updater must return a plain object (or null/undefined to skip)');
+        }
+        const nextState = cloneAsJsonWire(nextRaw);
+        const operations = options?.asyncDiff === false
+            ? buildObjectPatchOperations(currentState, nextState, { maxOperations })
+            : await buildObjectPatchOperationsAsync(currentState, nextState, { maxOperations });
+        if (operations.length === 0) {
+            return makeStateOk({ state: nextState, updated: false });
+        }
+
+        const patchResult = await patchGlobalState(safeNamespace, operations, options);
+        if (patchResult.ok) {
+            return makeStateOk({
+                state: nextState, updated: true, created: Boolean(patchResult.created),
+            });
+        }
+        lastFailure = patchResult;
+        if (patchResult.reason !== STATE_ERROR_REASONS.CONFLICT) return patchResult;
+    }
+    return lastFailure ?? makeStateError(STATE_ERROR_REASONS.CONFLICT, formatConflictHint(maxRetries));
+}
+
+/**
+ * Remove a per-user global state entry entirely.
+ *
+ * @param {string} namespace
+ * @returns {Promise<{ok: boolean, reason?: string, hint?: string}>}
+ */
+export async function deleteGlobalState(namespace) {
+    const safeNamespace = normalizeGlobalStateNamespaceClient(namespace);
+    if (!safeNamespace) {
+        return makeStateError(STATE_ERROR_REASONS.VALIDATION_ARGS,
+            formatValidationArgsHint('namespace', 'is required and must be a valid identifier'));
+    }
+    let response;
+    try {
+        response = await fetch('/api/state/delete', {
+            method: 'POST',
+            headers: getRequestHeaders(),
+            body: JSON.stringify({ namespace: safeNamespace }),
+            cache: 'no-cache',
+        });
+        if (response.ok) {
+            await invalidateStateResources('/api/state/get', {}, [safeNamespace]);
+        }
     } catch (error) {
         return makeStateError(STATE_ERROR_REASONS.TRANSPORT_ERROR,
             formatTransportErrorHint(error?.message || error));
@@ -2572,15 +3011,18 @@ export async function deleteCharacterState(avatar, namespace) {
  *   Defaults to `data.extensions.<key>` when unsetting, so deletion requests
  *   automatically skip characters where the field is missing/`undefined`.
  * @returns {Promise<BulkExtensionFieldResult>} Summary of the bulk operation
+ * @throws {Error} HTTP failures reject. Network failures also propagate.
  */
 export async function writeExtensionFieldBulk(avatars, key, value, { filterPath } = {}) {
-    const context = getContext();
     const extensionPath = `data.extensions.${key}`;
     const isUnset = value === UNSET_VALUE;
+    const avatarList = Array.isArray(avatars) && avatars.length > 0 ? avatars : [];
+    const avatarFilter = avatarList.length > 0 ? new Set(avatarList) : null;
 
-    // Build the server request
+    // Build and serialize once so later mutations of caller-owned objects
+    // cannot alter the request or the values published after acknowledgement.
     const requestBody = {
-        avatars: Array.isArray(avatars) && avatars.length > 0 ? avatars : [],
+        avatars: avatarList,
         data: {
             data: {
                 extensions: {
@@ -2597,52 +3039,122 @@ export async function writeExtensionFieldBulk(avatars, key, value, { filterPath 
         requestBody.filter = { path: resolvedFilterPath };
     }
 
-    const mergeResponse = await fetch('/api/characters/merge-attributes', {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        body: JSON.stringify(requestBody),
-    });
+    const body = JSON.stringify(requestBody);
+    const parsedWrittenValue = JSON.parse(body).data.data.extensions[key];
+    const writtenValue = !isUnset && parsedWrittenValue && typeof parsedWrittenValue === 'object'
+        ? stripUnsetSentinels(parsedWrittenValue)
+        : parsedWrittenValue;
 
-    if (!mergeResponse.ok) {
-        console.error('Bulk extension field update failed', mergeResponse.statusText);
-        return { updated: [], skipped: [], failed: [] };
+    // Drain any in-flight per-character persists for targeted characters until
+    // truly settled, then claim write & persist ownership across the bulk
+    // request so queued read/modify/write mutations wait and newer writes are
+    // never overwritten.
+    while (true) {
+        const currentContext = getContext();
+        const currentChars = (Array.isArray(currentContext.characters) ? currentContext.characters : [])
+            .filter(character => character && (!avatarFilter || avatarFilter.has(character.avatar)));
+        const priorPersists = [];
+        for (const character of currentChars) {
+            const persists = extensionFieldPersists.get(character);
+            if (persists?.has(key)) priorPersists.push(persists.get(key));
+        }
+        if (priorPersists.length === 0) break;
+        await Promise.allSettled(priorPersists);
     }
 
-    /** @type {BulkExtensionFieldResult} */
-    const result = await mergeResponse.json();
+    const bulkToken = {};
+    let resolveBulkDone;
+    const bulkDone = new Promise(resolve => { resolveBulkDone = resolve; });
+    const trackedChars = [];
+    const trackedSet = new Set();
+    const preFetchContext = getContext();
+    for (const character of (Array.isArray(preFetchContext.characters) ? preFetchContext.characters : [])) {
+        if (!character || (avatarFilter && !avatarFilter.has(character.avatar))) continue;
+        let writes = extensionFieldWrites.get(character);
+        if (!writes) extensionFieldWrites.set(character, writes = new Map());
+        let persists = extensionFieldPersists.get(character);
+        if (!persists) extensionFieldPersists.set(character, persists = new Map());
+        let persistTokens = extensionFieldPersistTokens.get(character);
+        if (!persistTokens) extensionFieldPersistTokens.set(character, persistTokens = new Map());
+        writes.set(key, bulkToken);
+        persistTokens.set(key, bulkToken);
+        persists.set(key, bulkDone);
+        trackedChars.push({ character, persists });
+        trackedSet.add(character);
+    }
 
-    // Sync in-memory character objects for successfully updated characters
-    const updatedSet = new Set(result.updated);
-    for (const character of context.characters) {
-        if (!character || !updatedSet.has(character.avatar)) continue;
+    try {
+        const mergeResponse = await fetch('/api/characters/merge-attributes', {
+            method: 'POST',
+            headers: getRequestHeaders(),
+            body,
+        });
 
-        if (isUnset) {
-            deleteValueByPath(character, extensionPath);
-        } else {
-            setValueByPath(character, extensionPath, value);
+        if (!mergeResponse.ok) {
+            console.error('Bulk extension field update failed', mergeResponse.statusText);
+            throw new Error(`Bulk extension field update failed: ${mergeResponse.status} ${mergeResponse.statusText}`);
         }
 
-        // Keep json_data in sync
-        if (character.json_data) {
-            const jsonData = JSON.parse(character.json_data);
-            if (isUnset) {
-                deleteValueByPath(jsonData, extensionPath);
-            } else {
-                setValueByPath(jsonData, extensionPath, value);
+        /** @type {BulkExtensionFieldResult} */
+        const result = await mergeResponse.json();
+
+        // Re-read live context after await; only publish to characters whose
+        // persist turn is still owned by this bulk write (or freshly loaded
+        // with no concurrent write). A single write queued behind bulkDone has
+        // already updated `writes` but will not take `persistTokens` until
+        // bulkDone resolves in finally, so this bulk write still publishes its
+        // acknowledged baseline first.
+        const live = getContext();
+        const updatedSet = new Set(result.updated);
+        const locallyUpdated = new Set();
+        for (const character of (Array.isArray(live.characters) ? live.characters : [])) {
+            if (!character || !updatedSet.has(character.avatar)) continue;
+            const writes = extensionFieldWrites.get(character);
+            const persistTokens = extensionFieldPersistTokens.get(character);
+            if (trackedSet.has(character)) {
+                if (persistTokens?.get(key) !== bulkToken) continue;
+            } else if (writes?.has(key) || persistTokens?.has(key)) {
+                continue;
             }
-            character.json_data = JSON.stringify(jsonData);
-        }
-    }
 
-    // If the currently active character was updated, sync the hidden input
-    if (context.characterId !== undefined) {
-        const activeChar = context.characters[context.characterId];
-        if (activeChar && updatedSet.has(activeChar.avatar) && activeChar.json_data) {
-            $('#character_json_data').val(activeChar.json_data);
-        }
-    }
+            const perCharacterValue = !isUnset && writtenValue && typeof writtenValue === 'object'
+                ? structuredClone(writtenValue)
+                : writtenValue;
 
-    return result;
+            if (isUnset) {
+                deleteValueByPath(character, extensionPath);
+            } else {
+                setValueByPath(character, extensionPath, perCharacterValue);
+            }
+
+            // Keep json_data in sync
+            if (character.json_data) {
+                const jsonData = JSON.parse(character.json_data);
+                if (isUnset) {
+                    deleteValueByPath(jsonData, extensionPath);
+                } else {
+                    setValueByPath(jsonData, extensionPath, structuredClone(perCharacterValue));
+                }
+                character.json_data = JSON.stringify(jsonData);
+            }
+            locallyUpdated.add(character);
+        }
+
+        // If the currently active character was updated (and not in create mode), sync the hidden input
+        if (live.characterId !== undefined && live.menuType !== 'create') {
+            const activeChar = live.characters[live.characterId];
+            if (activeChar && locallyUpdated.has(activeChar) && activeChar.json_data) {
+                $('#character_json_data').val(activeChar.json_data);
+            }
+        }
+
+        return result;
+    } finally {
+        for (const { persists } of trackedChars) {
+            if (persists.get(key) === bulkDone) persists.delete(key);
+        }
+        resolveBulkDone();
+    }
 }
 
 /**

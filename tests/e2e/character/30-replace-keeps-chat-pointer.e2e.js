@@ -29,11 +29,10 @@
 // write (merge-attributes) and a failed post-replace refresh whose
 // fallback refresh still succeeds.
 
-import { test, expect } from '@playwright/test';
+import { test, expect } from '../../harness/playwright.js';
 import { resolve } from 'node:path';
-import { readFileSync, writeFileSync, mkdtempSync, rmSync, existsSync, readdirSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { startServer, tearDownServer } from '../_lib/server.js';
+import { readFileSync, writeFileSync, existsSync, readdirSync } from 'node:fs';
+import { startServer } from '../../harness/server.js';
 import { startMockLLM } from '../_lib/mockLLM.js';
 import { bootstrapCustomBackend, appendConnectionProfile, markOnboarded } from '../_lib/fixtures.js';
 import { disableTagImportPopup, dismissAnyPopup, clickCharacterCard, openCharacterEditPanel, writeEmbeddedCharacter } from './_helpers.js';
@@ -82,6 +81,10 @@ function readCardDataFromDisk(charsDir, expectedName) {
         } catch { /* skip non-card PNGs */ }
     }
     return null;
+}
+
+function renamedChatId(chatId) {
+    return `${BRIALLEN_NAME} - ${String(chatId).slice(`${ASH_NAME} - `.length)}`;
 }
 
 function listJsonlFiles(root) {
@@ -135,13 +138,14 @@ async function cancelReplaceChoicePopup(page) {
 let mock, tmpDir, briallenPngPath, briallenYamlPath;
 
 test.describe('#30 — replace keeps the active chat pointer', () => {
-    test.beforeAll(async () => {
+    test.beforeAll(async ({ workerResources }, testInfo) => {
+        const scope = await workerResources.scenario(testInfo.file);
         mock = await startMockLLM({
             scriptedReplies: [
                 '*Ash taps the chart with a knuckle.* "Then we wait for the tide to turn."',
             ],
         });
-        tmpDir = mkdtempSync(resolve(tmpdir(), 'luker-e2e-replace-chat-pointer-'));
+        tmpDir = (await scope.directory('luker-e2e-replace-chat-pointer')).path;
         const seed = readFileSync(resolve(REPO_ROOT, 'default/content/default_Seraphina.png'));
         briallenPngPath = resolve(tmpDir, 'briallen-replace.png');
         writeFileSync(briallenPngPath, buildBriallenPng(seed));
@@ -161,19 +165,16 @@ test.describe('#30 — replace keeps the active chat pointer', () => {
 
     test.afterAll(async () => {
         await mock?.stop();
-        if (tmpDir && existsSync(tmpDir)) {
-            try { rmSync(tmpDir, { recursive: true, force: true }); } catch { /* best effort */ }
-        }
     });
 
-    test('pointer survives the replace in memory, on disk, and across reload', async ({ page }) => {
+    test('pointer survives the replace in memory, on disk, and across reload', async ({ resources, page }) => {
         test.setTimeout(120_000);
-        const server = await startServer({
+        const server = await startServer({ scope: resources,
             batchKey: 'character',
             scenarioId: 'replace-chat-pointer',
-            extraConfig: { 'performance.lazyLoadCharacters': true },
+            extraConfig: { performance: { lazyLoadCharacters: true } },
         });
-        try {
+        {
             markOnboarded({ dataRoot: server.dataRoot });
             disableTagImportPopup({ dataRoot: server.dataRoot });
             bootstrapCustomBackend({ dataRoot: server.dataRoot, baseURL: mock.baseURL });
@@ -191,6 +192,7 @@ test.describe('#30 — replace keeps the active chat pointer', () => {
             const before = await getChatSnapshot(page);
             expect(before.chatId, 'chat file name is set before replace').toBeTruthy();
             expect(before.messages?.length, 'chat has first_mes + user + reply').toBeGreaterThanOrEqual(3);
+            const expectedChatId = renamedChatId(before.chatId);
 
             const mergePointerWrites = [];
             page.on('request', req => {
@@ -212,7 +214,7 @@ test.describe('#30 — replace keeps the active chat pointer', () => {
             await expect.poll(() => {
                 const onDisk = readCardDataFromDisk(charsDir, BRIALLEN_NAME);
                 return onDisk?.meta?.chat || '';
-            }, { timeout: 10_000 }).toBe(before.chatId);
+            }, { timeout: 10_000 }).toBe(expectedChatId);
 
             // ── In-memory pointer must match too.
             const afterReplace = await page.evaluate(() => {
@@ -222,8 +224,8 @@ test.describe('#30 — replace keeps the active chat pointer', () => {
                     pole: document.querySelector('#selected_chat_pole')?.value || '',
                 };
             });
-            expect(afterReplace.chatId, 'in-memory pointer after replace').toBe(before.chatId);
-            expect(afterReplace.pole, 'selected-chat pole after replace').toBe(before.chatId);
+            expect(afterReplace.chatId, 'in-memory pointer after replace').toBe(expectedChatId);
+            expect(afterReplace.pole, 'selected-chat pole after replace').toBe(expectedChatId);
 
             // ── Next open (reload + click) must land on the same chat and
             // render the conversation it had, not a fresh first_mes chat.
@@ -232,22 +234,20 @@ test.describe('#30 — replace keeps the active chat pointer', () => {
             await dismissAnyPopup(page);
 
             const afterReload = await getChatSnapshot(page);
-            expect(afterReload.chatId, 'pointer after reload').toBe(before.chatId);
+            expect(afterReload.chatId, 'pointer after reload').toBe(expectedChatId);
             const rendered = await getRenderedChatTexts(page);
             expect(rendered.join('\n'), 'conversation still rendered after reload').toContain(userLine);
-        } finally {
-            await tearDownServer(server);
         }
     });
 
-    test('a dropped pointer persist write must not cost the open chat on next open', async ({ page }) => {
+    test('a dropped pointer persist write must not cost the open chat on next open', async ({ resources, page }) => {
         test.setTimeout(120_000);
-        const server = await startServer({
+        const server = await startServer({ scope: resources,
             batchKey: 'character',
             scenarioId: 'replace-chat-pointer-drop-persist',
-            extraConfig: { 'performance.lazyLoadCharacters': true },
+            extraConfig: { performance: { lazyLoadCharacters: true } },
         });
-        try {
+        {
             markOnboarded({ dataRoot: server.dataRoot });
             disableTagImportPopup({ dataRoot: server.dataRoot });
             bootstrapCustomBackend({ dataRoot: server.dataRoot, baseURL: mock.baseURL });
@@ -263,6 +263,7 @@ test.describe('#30 — replace keeps the active chat pointer', () => {
             await sendMessageAndAwaitReply(page, userLine);
             const before = await getChatSnapshot(page);
             expect(before.chatId, 'chat file name is set before replace').toBeTruthy();
+            const expectedChatId = renamedChatId(before.chatId);
 
             // Drop exactly one pointer persist write — the observable
             // failure of a congested tunnel during the post-import window.
@@ -292,22 +293,20 @@ test.describe('#30 — replace keeps the active chat pointer', () => {
             await dismissAnyPopup(page);
 
             const afterReload = await getChatSnapshot(page);
-            expect(afterReload.chatId, 'chat reopened after a dropped pointer write').toBe(before.chatId);
+            expect(afterReload.chatId, 'chat reopened after a dropped pointer write').toBe(expectedChatId);
             const rendered = await getRenderedChatTexts(page);
             expect(rendered.join('\n'), 'conversation still rendered after reload').toContain(userLine);
-        } finally {
-            await tearDownServer(server);
         }
     });
 
-    test('the post-replace event refresh must not clobber the live pointer when its direct fetch fails', async ({ page }) => {
+    test('the post-replace event refresh must not clobber the live pointer when its direct fetch fails', async ({ resources, page }) => {
         test.setTimeout(120_000);
-        const server = await startServer({
+        const server = await startServer({ scope: resources,
             batchKey: 'character',
             scenarioId: 'replace-chat-pointer-emit-fallback',
-            extraConfig: { 'performance.lazyLoadCharacters': true },
+            extraConfig: { performance: { lazyLoadCharacters: true } },
         });
-        try {
+        {
             markOnboarded({ dataRoot: server.dataRoot });
             disableTagImportPopup({ dataRoot: server.dataRoot });
             bootstrapCustomBackend({ dataRoot: server.dataRoot, baseURL: mock.baseURL });
@@ -323,6 +322,7 @@ test.describe('#30 — replace keeps the active chat pointer', () => {
             await sendMessageAndAwaitReply(page, userLine);
             const before = await getChatSnapshot(page);
             expect(before.chatId, 'chat file name is set before replace').toBeTruthy();
+            const expectedChatId = renamedChatId(before.chatId);
 
             // Compound failure for the emit fallback: the pointer persist
             // write is dropped (PNG keeps the V1 import's minted stamp,
@@ -346,9 +346,9 @@ test.describe('#30 — replace keeps the active chat pointer', () => {
                 await route.continue();
             });
             let refreshRequests = 0;
-            await page.route('**/api/characters/get', async route => {
+            await page.route('**/api/characters/fields*', async route => {
                 refreshRequests++;
-                if (refreshRequests === 2) {
+                if (refreshRequests === 1) {
                     await route.fulfill({
                         status: 200,
                         contentType: 'application/json',
@@ -364,7 +364,7 @@ test.describe('#30 — replace keeps the active chat pointer', () => {
                 .toBeVisible({ timeout: 20_000 });
             await cancelReplaceChoicePopup(page);
             expect(droppedPointerWrites, 'the pointer persist write was actually dropped once').toBe(1);
-            expect(refreshRequests, 'the refresh sequence ran unshallow -> emit -> fallback').toBeGreaterThanOrEqual(2);
+            expect(refreshRequests, 'the post-replace refresh ran and failed once').toBeGreaterThanOrEqual(1);
 
             const afterReplace = await page.evaluate(() => {
                 const ctx = window.Luker.getContext();
@@ -373,21 +373,19 @@ test.describe('#30 — replace keeps the active chat pointer', () => {
                     pole: document.querySelector('#selected_chat_pole')?.value || '',
                 };
             });
-            expect(afterReplace.chatId, 'in-memory pointer survives the emit fallback refresh').toBe(before.chatId);
-            expect(afterReplace.pole, 'selected-chat pole survives the emit fallback refresh').toBe(before.chatId);
-        } finally {
-            await tearDownServer(server);
+            expect(afterReplace.chatId, 'in-memory pointer survives the emit fallback refresh').toBe(expectedChatId);
+            expect(afterReplace.pole, 'selected-chat pole survives the emit fallback refresh').toBe(expectedChatId);
         }
     });
 
-    test('a fresh import without a chat still starts its first chat on open', async ({ page }) => {
+    test('a fresh import without a chat still starts its first chat on open', async ({ resources, page }) => {
         test.setTimeout(120_000);
-        const server = await startServer({
+        const server = await startServer({ scope: resources,
             batchKey: 'character',
             scenarioId: 'replace-chat-pointer-fresh-import',
-            extraConfig: { 'performance.lazyLoadCharacters': true },
+            extraConfig: { performance: { lazyLoadCharacters: true } },
         });
-        try {
+        {
             markOnboarded({ dataRoot: server.dataRoot });
             disableTagImportPopup({ dataRoot: server.dataRoot });
             bootstrapCustomBackend({ dataRoot: server.dataRoot, baseURL: mock.baseURL });
@@ -408,8 +406,6 @@ test.describe('#30 — replace keeps the active chat pointer', () => {
             expect(snapshot.chatId, 'opening a fresh import starts a chat').toBeTruthy();
             await expect.poll(async () => (await getRenderedChatTexts(page)).join('\n'), { timeout: 20_000 })
                 .toContain('Close the hatch');
-        } finally {
-            await tearDownServer(server);
         }
     });
 });

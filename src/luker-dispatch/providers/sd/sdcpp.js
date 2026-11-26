@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+import { dispatchLog as console } from '../../logging.js';
 // Copyright (C) 2026 FunnyCups (https://github.com/funnycups)
 //
 // Pure dispatch for stable-diffusion.cpp. Extracted from
@@ -86,7 +87,8 @@ export async function dispatchSdCpp(ctx) {
         }
 
         const data = await result.json();
-        ctx.inspection.completeImage();
+        const image = Array.isArray(data?.images) ? data.images[0] : '';
+        ctx.inspection.completeImage({ format: 'png', data: typeof image === 'string' ? image : '' });
 
         const encoder = new TextEncoder();
         ctx.emit.chunk(encoder.encode(JSON.stringify(data)));

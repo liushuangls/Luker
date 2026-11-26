@@ -95,11 +95,12 @@
 * @property {boolean} disabled - Whether the script is disabled
 * @property {boolean} markdownOnly - Whether the script only applies to Markdown
 * @property {boolean} promptOnly - Whether the script only applies to prompts
-* @property {boolean} pluginOnly - Whether the script only applies to plugin-built messages
+* @property {Array<'request' | 'reply'>} pluginLanes - Plugin application points: request for text going into a plugin request, reply for the assistant text a plugin request returns
 * @property {boolean} runOnEdit - Whether the script runs on edit
 * @property {number} substituteRegex - Whether the regex should be substituted
 * @property {number} minDepth - The minimum depth
 * @property {number} maxDepth - The maximum depth
+* @property {boolean} [allowSlow] - Whether the user allowed this script to keep running despite slow execution
 */
 
 /**

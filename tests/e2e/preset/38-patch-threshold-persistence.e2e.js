@@ -19,10 +19,10 @@
 // and doesn't belong in e2e. We assert the predicate inline here as a
 // sanity-check that still uses the same module import.
 
-import { test, expect } from '@playwright/test';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { test, expect } from '../../harness/playwright.js';
+import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { startServer, tearDownServer } from '../_lib/server.js';
+import { startServer } from '../../harness/server.js';
 import { startMockLLM } from '../_lib/mockLLM.js';
 import { bootstrapCustomBackend, appendConnectionProfile, markOnboarded } from '../_lib/fixtures.js';
 import { awaitMainUI, reloadAndAwait } from '../_lib/page.js';
@@ -30,16 +30,13 @@ import { normalizeIterStudioSettings, selectPresetByName, setCounterInput } from
 
 let server, mock;
 
-function normalizeSettings(dataRoot) {
-    normalizeIterStudioSettings(dataRoot);
-}
-
-test.beforeAll(async () => {
+test.beforeAll(async ({ workerResources }, testInfo) => {
+    const scope = await workerResources.scenario(testInfo.file);
     mock = await startMockLLM({});
-    server = await startServer({
+    server = await startServer({ scope,
         batchKey: 'preset',
         scenarioId: 'patch-threshold',
-        extraConfig: { 'storage.mode': 'fs' },
+        extraConfig: { storage: { mode: 'fs' } },
     });
     markOnboarded({ dataRoot: server.dataRoot });
     bootstrapCustomBackend({ dataRoot: server.dataRoot, baseURL: mock.baseURL });
@@ -48,7 +45,7 @@ test.beforeAll(async () => {
 });
 
 test.afterAll(async () => {
-    await tearDownServer(server);
+
     await mock?.stop();
 });
 
@@ -66,7 +63,7 @@ test.describe('#38 — settings patch-threshold persistence (real UI)', () => {
                 const u = String(url);
                 if (u.includes('/api/settings/patch')) {
                     window.__patchProbe.patchCalls++;
-                    try { window.__patchProbe.capturedOps = JSON.parse(String(init?.body || '{}'))?.operations; } catch {}
+                    try { window.__patchProbe.capturedOps = JSON.parse(String(init?.body || '{}'))?.operations; } catch { /* ignore */ }
                 } else if (u.includes('/api/settings/save')) {
                     window.__patchProbe.saveCalls++;
                 }

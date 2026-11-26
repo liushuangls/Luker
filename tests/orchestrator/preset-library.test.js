@@ -4,8 +4,11 @@ import { jest } from '@jest/globals';
 // `Luker.getContext().constants.{promptRoles,wiPosition}` at module
 // load time — added in 571c529c2 after the verbatim mock header in this
 // plan was authored. Provide a minimal shim so module evaluation succeeds.
+const __defaultStateErrors = globalThis.Luker?.getContext?.()?.stateErrors;
+
 globalThis.Luker = {
     getContext: () => ({
+        stateErrors: __defaultStateErrors,
         constants: {
             promptRoles: { SYSTEM: 0, USER: 1, ASSISTANT: 2 },
             wiPosition: { before: 0, after: 1, ANTop: 2, ANBottom: 3, EMTop: 4, EMBottom: 5, atDepth: 6 },
@@ -482,5 +485,15 @@ describe('preset-library — single-scope model (slot empty = global)', () => {
         expect(Object.keys(ext.presetLibraries.spec)).toContain(id);
         // Global scope empty-string is still rejected (never a valid write).
         expect(lib.setActivePresetId(settings, 'spec', 'global', '')).toBe(false);
+    });
+});
+
+describe('preset-library — mode list', () => {
+    test('allModes follows ORCH_PRESET_MODES, which is ORCH_EXECUTION_MODES without single', async () => {
+        const { ORCH_PRESET_MODES } = await import('../../public/scripts/extensions/orchestrator/preset-modes.js');
+        const { ORCH_EXECUTION_MODES } = await import('../../public/scripts/extensions/orchestrator/defaults.js');
+        expect(lib.allModes()).toEqual([...ORCH_PRESET_MODES]);
+        expect(lib.allModes()).not.toBe(lib.allModes());
+        expect(ORCH_EXECUTION_MODES.filter((mode) => mode !== 'single')).toEqual([...ORCH_PRESET_MODES]);
     });
 });

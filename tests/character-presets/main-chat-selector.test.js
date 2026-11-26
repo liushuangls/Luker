@@ -20,13 +20,11 @@
 //      it back into {avatar, name} for origin dispatch.
 //   3. Empty presets → no optgroup at all (avoids empty group flashing).
 
-import { jest } from '@jest/globals';
-
 if (typeof globalThis.structuredClone !== 'function') {
     globalThis.structuredClone = (v) => JSON.parse(JSON.stringify(v));
 }
 
-const { encodeCardBoundOptionValue } = await import('/scripts/character/preset-ref-codec.js');
+const { encodeCardBoundOptionValue } = await import('/scripts/lib/preset-ref-codec.js');
 
 beforeEach(() => {
     document.body.innerHTML = '<select id="settings_preset_openai"></select>';

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+import { dispatchLog as console } from '../../logging.js';
 // Copyright (C) 2026 FunnyCups (https://github.com/funnycups)
 //
 // Pure dispatch for ComfyUI running on RunPod. Extracted from
@@ -136,7 +137,8 @@ export async function dispatchSdComfyRunPod(ctx) {
         }
 
         const format = path.extname(item.filename).slice(1).toLowerCase() || 'png';
-        ctx.inspection.completeImage({ format });
+        const imageData = typeof item.data === 'string' ? item.data : '';
+        ctx.inspection.completeImage({ format, data: imageData });
 
         const payload = { format, data: item.data };
         const encoder = new TextEncoder();

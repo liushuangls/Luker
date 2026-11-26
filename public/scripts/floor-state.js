@@ -38,7 +38,7 @@ import {
     isTransientReason,
 } from './floor-state/core.js';
 import { applyPatch } from './util/fast-json-patch.js';
-import { STATE_ERROR_REASONS, makeStateError, makeStateOk } from './state-errors.js';
+import { STATE_ERROR_REASONS, makeStateError, makeStateOk } from './lib/state-errors.js';
 
 const LOG_SUFFIX = '__floor_log';
 
@@ -67,6 +67,7 @@ async function makeDefaultDeps() {
         deleteChatState: script.deleteChatState,
         buildObjectPatchOperationsAsync: script.buildObjectPatchOperationsAsync,
         getChat: () => script.chat,
+        getCurrentChatId: script.getCurrentChatId,
     };
 }
 
@@ -84,19 +85,26 @@ async function makeDefaultDeps() {
 const allInstances = new Set();
 
 /**
- * Drive every live instance through a MESSAGE_DELETED settle.
- * Call BEFORE `eventSource.emit(MESSAGE_DELETED, ...)` from core.
+ * Drive every live instance through a floor-truncation settle (deleting,
+ * inserting, cloning, or moving messages from `fromFloor` onward).
+ * Call BEFORE `eventSource.emit(MESSAGE_DELETED, ...)` / `reloadCurrentChat()`
+ * from core.
+ *
+ * For tail truncations `fromFloor` equals the new `chat.length`; for mid-chat
+ * structural edits `fromFloor` is the earliest mutated message index so every
+ * commit at `floor >= fromFloor` is dropped while `floor < fromFloor` stays
+ * intact.
  *
  * Serial loop: instances live in independent namespaces and don't depend
  * on each other, but the underlying chat-state writer typically serializes
  * per-chat anyway, so a parallel `Promise.all` would not buy speed.
  *
- * @param {number} newChatLength
+ * @param {number} fromFloor
  * @returns {Promise<void>}
  */
-export async function settleMessageDeleted(newChatLength) {
+export async function settleMessageDeleted(fromFloor) {
     for (const inst of allInstances) {
-        await inst.__handleMessageDeleted(newChatLength);
+        await inst.__handleMessageDeleted(fromFloor);
     }
 }
 
@@ -114,7 +122,7 @@ export async function settleMessageSwiped() {
  * Drive every live instance through a MESSAGE_SWIPE_DELETED settle.
  * Call BEFORE `eventSource.emit(MESSAGE_SWIPE_DELETED, ...)` from core.
  *
- * @param {{messageId: number, swipeId: number}} payload
+ * @param {{messageId: number, swipeId: number, newSwipeId?: number, wasActive?: boolean}} payload
  */
 export async function settleMessageSwipeDeleted(payload) {
     for (const inst of allInstances) {
@@ -155,6 +163,88 @@ export async function settleBranchCreated(payload) {
 export async function createFloorState(options) {
     const deps = await makeDefaultDeps();
     return createFloorStateWithDeps(options, deps);
+}
+
+/**
+ * Pure read-only snapshot of a floor-state namespace.
+ *
+ * Unlike `createFloorState()`, this helper never registers into `allInstances`,
+ * never runs legacy migration, never writes `__orphans` backups or truncates
+ * broken logs, and never calls `updateChatState` / `deleteChatState`.
+ *
+ * @param {{ namespace: string }} options
+ * @param {object|null} [depsOverride=null]
+ * @returns {Promise<{ ok: boolean, state: object|null, reason?: string, hint?: string }>}
+ */
+export async function readFloorStateSnapshot(options, depsOverride = null) {
+    const namespace = String(options?.namespace ?? '').trim().toLowerCase();
+    if (!namespace || namespace.endsWith(LOG_SUFFIX)) {
+        return {
+            ok: false,
+            state: null,
+            reason: STATE_ERROR_REASONS.VALIDATION_ARGS,
+            hint: !namespace
+                ? 'readFloorStateSnapshot requires a non-empty namespace'
+                : `namespace must not end with "${LOG_SUFFIX}"`,
+        };
+    }
+
+    const runtime = depsOverride || await makeDefaultDeps();
+    if (typeof runtime?.getChatState !== 'function') {
+        return { ok: false, state: null, reason: STATE_ERROR_REASONS.VALIDATION_ARGS };
+    }
+
+    if (typeof runtime.getCurrentChatId === 'function') {
+        const chatId = String(runtime.getCurrentChatId() || '').trim();
+        if (!chatId) {
+            return { ok: false, state: null, reason: STATE_ERROR_REASONS.VALIDATION_TARGET };
+        }
+    }
+
+    const chat = typeof runtime.getChat === 'function' ? runtime.getChat() : null;
+    if (!Array.isArray(chat) && typeof runtime.getCurrentChatId !== 'function') {
+        return { ok: false, state: null, reason: STATE_ERROR_REASONS.VALIDATION_TARGET };
+    }
+
+    const logNamespace = `${namespace}${LOG_SUFFIX}`;
+    let logResult;
+    try {
+        logResult = await runtime.getChatState(logNamespace);
+    } catch (error) {
+        return {
+            ok: false,
+            state: null,
+            reason: STATE_ERROR_REASONS.TRANSPORT_ERROR,
+            hint: String(error?.message || error).slice(0, 120),
+        };
+    }
+    if (logResult && logResult.ok === false) {
+        return {
+            ok: false,
+            state: null,
+            reason: logResult.reason || STATE_ERROR_REASONS.HTTP_ERROR,
+            ...(logResult.hint ? { hint: logResult.hint } : {}),
+        };
+    }
+
+    const rawLog = logResult?.ok ? logResult.state : logResult;
+    const log = normalizeLog(rawLog);
+    if (log.commits.length === 0) {
+        return { ok: true, state: null };
+    }
+
+    const swipeMap = buildSwipeMapFromChat(Array.isArray(chat) ? chat : []);
+    try {
+        const state = computeTargetState(log.commits, swipeMap);
+        return { ok: true, state: state === null ? null : structuredClone(state) };
+    } catch (error) {
+        return {
+            ok: false,
+            state: null,
+            reason: STATE_ERROR_REASONS.REPLAY_BROKEN,
+            hint: String(error?.message || error).slice(0, 120),
+        };
+    }
 }
 
 /**
@@ -333,19 +423,19 @@ export function createFloorStateWithDeps(options, deps) {
     }
 
     /**
-     * Truncate commits at floor >= newChatLength, then invalidate the cache.
+     * Truncate commits at floor >= fromFloor, then invalidate the cache.
      *
      * Enqueued through `updateQueue` so it can't observe / clobber an
      * in-flight update/patch/reset — same contract as every other write.
      */
-    async function handleMessageDeleted(newChatLength) {
+    async function handleMessageDeleted(fromFloor) {
         if (destroyed) return;
         return enqueueWrite(async () => {
             if (destroyed) return;
             beginPending();
             try {
                 const log = await readLog();
-                const survivors = truncateCommits(log.commits, Number(newChatLength));
+                const survivors = truncateCommits(log.commits, Number(fromFloor));
                 if (survivors.length !== log.commits.length) {
                     const writeResult = await writeLog({ version: LOG_VERSION, commits: survivors });
                     if (!writeResult.ok) {
@@ -364,6 +454,8 @@ export function createFloorStateWithDeps(options, deps) {
 
     /**
      * Drop deleted swipe and shift higher swipeIds down on that floor.
+     * When the deleted swipe was active, also truncate commits at higher floors
+     * so deleting an active mid-chat swipe cannot leave a gap in the chain.
      *
      * Enqueued through `updateQueue`; see handleMessageDeleted note.
      */
@@ -371,13 +463,14 @@ export function createFloorStateWithDeps(options, deps) {
         if (destroyed) return;
         const messageId = Number(payload?.messageId);
         const swipeId = Number(payload?.swipeId);
+        const truncateAfter = Boolean(payload?.wasActive);
         if (!Number.isInteger(messageId) || !Number.isInteger(swipeId)) return;
         return enqueueWrite(async () => {
             if (destroyed) return;
             beginPending();
             try {
                 const log = await readLog();
-                const next = removeSwipeFromCommits(log.commits, messageId, swipeId);
+                const next = removeSwipeFromCommits(log.commits, messageId, swipeId, { truncateAfter });
                 if (next.length !== log.commits.length || next.some((c, i) => c !== log.commits[i])) {
                     const writeResult = await writeLog({ version: LOG_VERSION, commits: next });
                     if (!writeResult.ok) {
@@ -447,7 +540,7 @@ export function createFloorStateWithDeps(options, deps) {
         if (destroyed) return;
         invalidateCache();
     };
-    const __handleMessageDeleted = (newChatLength) => handleMessageDeleted(newChatLength);
+    const __handleMessageDeleted = (fromFloor) => handleMessageDeleted(fromFloor);
     const __handleSwipeDeleted = (payload) => handleSwipeDeleted(payload);
     const __handleBranchCreated = (payload) => handleBranchCreated(payload);
 
@@ -753,13 +846,12 @@ export function createFloorStateWithDeps(options, deps) {
      * anyway once they noticed the broken state.
      */
     async function recoverByTruncatingBrokenFloor(log, swipeMap, replayError) {
-        const probe = {};
+        let probe = {};
         let brokenIndex = -1;
         for (let i = 0; i < log.commits.length; i++) {
             const commit = log.commits[i];
             if (!shouldKeepCommit(commit, swipeMap)) continue;
-            try { applyPatch(probe, commit.patches, false, true); }
-            catch (_) { brokenIndex = i; break; }
+            try { probe = applyPatch(probe, commit.patches, false, true).newDocument; } catch (_) { brokenIndex = i; break; }
         }
         if (brokenIndex < 0) {
             return { ok: false, state: null,
@@ -837,8 +929,7 @@ export function createFloorStateWithDeps(options, deps) {
                 const log = await readLog();
                 let replay = {};
                 if (log.commits.length > 0) {
-                    try { replay = computeTargetState(log.commits, buildSwipeMapFromChat(runtime.getChat())); }
-                    catch (_) { /* leave replay as {} */ }
+                    try { replay = computeTargetState(log.commits, buildSwipeMapFromChat(runtime.getChat())); } catch (_) { /* leave replay as {} */ }
                 }
                 await captureOrphansAndDeleteData(data, replay);
                 migrationDone = true;

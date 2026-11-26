@@ -34,21 +34,23 @@ console.log(result.assistantText);
 ```ts
 context.generateTask({
     taskMessages: Array<{role, content, ...}>,   // required: system / user / assistant / tool turns
-    includeCharacterCard?: boolean = true,        // include character card in the envelope
+    includeCharacterCard?: boolean = true,        // include character card in the prompt structure
     worldInfoSource?: 'none' | 'task' | 'chat' | 'custom' = 'none',
     customWorldInfoMessages?: Array | null = null, // required when worldInfoSource is 'custom'
     runtimeWorldInfo?: object | null = null,      // pre-resolved snapshot; short-circuits resolution
     forceWorldInfoResimulate?: boolean = false,
     worldInfoType?: string = 'quiet',
+    postActivationHook?: (snapshot: object) => object | null, // transform activated World Info before injection
     apiPresetName?: string = '',                  // connection profile name (e.g. 'claude')
     llmPresetName?: string = '',                  // chat completion preset name (e.g. 'low-temp')
     tools?: Array | null = null,                  // OpenAI-style tool definitions
-    toolChoice?: 'auto' | 'none' | object = 'auto',
+    toolChoice?: 'auto' | 'required' | 'none' | object = 'auto',
     jsonSchema?: object | null = null,            // for structured-output mode (mutually exclusive with tools)
-    functionCallMode?: 'auto' | 'native' | 'prompt_xml' | 'prompt_json' = 'auto',
+    functionCallMode?: 'auto' | 'native' | 'prompt_xml' = 'auto',
     functionCallOptions?: object | null = null,   // e.g. { protocolStyle, requiredFunctionName }
     abortSignal?: AbortSignal | null = null,
     substituteMacros?: boolean = true,            // resolve {{...}} in taskMessages.content; opt out for authoring flows
+    activity?: boolean | object = true,           // ambient global activity lease; pass false to opt out or an object to override
 }): Promise<{
     assistantText: string,
     toolCalls: Array<{ name, args, raw }>,
@@ -60,6 +62,8 @@ context.generateTask({
 }>
 ```
 
+`assistantText` is post-processed before `generateTask` resolves: rules with `pluginLanes: ['reply']` rewrite the returned text in place after normalization. See [Regex Rule Scope](/features/regex-scope).
+
 ### `worldInfoSource` modes
 
 | Value | Meaning |
@@ -70,6 +74,8 @@ context.generateTask({
 | `'custom'` | Activate WI based on `customWorldInfoMessages` you supply explicitly. |
 
 If you already have a resolved WI snapshot (e.g., cached across retries), pass `runtimeWorldInfo` directly with `worldInfoSource: 'none'` to skip re-resolution.
+
+`postActivationHook` runs after World Info activation and before prompt assembly. It receives the normalized snapshot (`worldInfoBeforeEntries`, `worldInfoAfterEntries`, `worldInfoDepth`, and related fields) and returns the version to inject. The hook is skipped when `runtimeWorldInfo` short-circuits resolution.
 
 ### Macro Substitution
 
@@ -138,10 +144,9 @@ functionCallOptions: { requiredFunctionName: 'my_fn' },
 
 | Mode | When to pick it |
 |------|-----------------|
-| `'auto'` (default) | Let the runtime decide based on the active connection profile. |
+| `'auto'` (default) | Follow the resolved connection profile's plain-text function calling setting (honoring `apiPresetName` when provided, otherwise the active connection; `'prompt_xml'` when enabled, otherwise `'native'`). |
 | `'native'` | Force native tool-calling (e.g., OpenAI tools / Anthropic tool_use). |
-| `'prompt_xml'` | Embed tool definitions in the system prompt as XML — useful for models without native tool calling. |
-| `'prompt_json'` | Embed tool definitions as JSON in the prompt. |
+| `'prompt_xml'` | Force plain-text XML tool calling by embedding tool definitions in the system prompt — useful for models without native tool calling. |
 
 ### Structured Output (JSON Schema)
 
@@ -197,6 +202,7 @@ try {
 | `rate_limit` | Rate limited (429). |
 | `invalid_input` | The options object is malformed (e.g., `tools` and `jsonSchema` both set, `worldInfoSource:'custom'` without `customWorldInfoMessages`). |
 | `unsupported_api` | The resolved request API isn't supported by the runtime. |
+| `capability_conflict` | Non-retryable provider or model capability conflict (e.g., an unsupported feature combination for the resolved model, or a `nonRetryable` sender error); sets `error.nonRetryable = true` and preserves `error.status` when present. |
 | `stream_unavailable` | The resolved request API does not support streaming through `generateTaskStream` (kobold / koboldhorde / novel / textgenerationwebui). |
 | `tool_call_parse` | Model returned a tool call whose `arguments` failed `JSON.parse`. |
 | `json_schema_violation` | `jsonSchema` mode failed validation. |
@@ -303,6 +309,16 @@ Breaking out of `for await (const chunk of stream)` does **not** cancel the unde
 #### Not consuming the stream
 
 `await result` works on its own. Increments arriving before any consumer attaches are dropped (not buffered for late delivery); the internal accumulator still builds the complete terminal `result`. Use this when you want the response shape without per-token rendering.
+
+### Background Activity Guard
+
+Both `generateTask` and `generateTaskStream` accept `activity` (default `true`):
+
+- **`true` (default)** — acquires an ambient global activity lease (`source: 'core:generate-task'`, `scope: 'global'`, `ambient: true`, `guardUnload: true`, `keepAlive: true`) so `beforeunload` warnings and mobile background keep-alive protect the request without prompting on in-app chat switches.
+- **`false`** — opts out of creating an automatic lease for this call.
+- **Plain object** — merges over the default lease options (`source`, `label`, `scope`, `guardUnload`, `guardChatSwitch`, `keepAlive`, `ambient`, `onCancel`). Passing `scope: 'chat'` also enables in-app chat-switch confirmation.
+
+For `generateTaskStream`, the lease remains held from invocation until the terminal `result` promise settles. See [Plugin Integration → Background Activity Guard](/development/extension-api/plugin-integration#background-activity-guard).
 
 ## Message Takeover
 
@@ -451,7 +467,7 @@ Utility methods:
 
 ## Low-Level Reference
 
-These primitives back `generateTask`. Use them directly only when `generateTask` doesn't fit — for example, when you need streaming responses, custom retry logic that mutates the request between attempts, or integration with a non-standard pipeline.
+These primitives back `generateTask`. Use them directly only when `generateTask` doesn't fit — for example, when you need custom retry logic that mutates the request between attempts, or integration with a non-standard pipeline.
 
 ### Connection Profile Resolution
 
@@ -469,7 +485,7 @@ With `generateTask`, you pass the profile *name* (`apiPresetName`) and resolutio
 
 ### sendOpenAIRequest
 
-Direct LLM dispatcher. `generateTask` calls this internally for OpenAI-family requests after handling envelope assembly, world-info activation, and profile resolution.
+Direct LLM dispatcher. `generateTask` calls this internally for OpenAI-family requests after handling prompt assembly, world-info activation, and profile resolution.
 
 ```js
 import { sendOpenAIRequest } from '../../../openai.js';
@@ -496,7 +512,7 @@ The first argument `'quiet'` means this is a background request that won't appea
 
 ### buildPresetAwarePromptMessages
 
-Envelope assembly only — no dispatch. Useful when you need to **inspect** the assembled prompt without sending it (e.g., a "show me what would be sent" preview tool).
+Prompt assembly only — no dispatch. Useful when you need to **inspect** the assembled prompt without sending it (e.g., a "show me what would be sent" preview tool).
 
 ```js
 const messages = context.buildPresetAwarePromptMessages({
@@ -532,14 +548,15 @@ generateRaw(params: {
     llmPresetName?: string,
     apiPresetName?: string,
     apiSettingsOverride?: object | null,
+    activity?: boolean | object,
 }): Promise<string>
 ```
 
-Sends a literal `prompt` to the active backend without involving chat history, world info, character card, or extension prompts. Returns the post-processed response text. Use this for utility calls — titling, classification, rewrites — where you want full control over the input.
+Sends a literal `prompt` to the active backend without involving chat history, world info, character card, or extension prompts. Returns the post-processed response text. Use this for utility calls — titling, classification, rewrites — where you want full control over the input. Defaults `activity` to `true` (an ambient global lease with `source: 'core:generate-raw'`); pass `false` to opt out or a lease options object to override.
 
 ### generateRawData
 
-Same parameters as `generateRaw` but returns the raw API response object instead of a post-processed string. Use when you need fields like `reasoning` that `generateRaw` collapses away.
+Same parameters as `generateRaw` (including `activity`) but returns the raw API response object instead of a post-processed string. Use when you need fields like `reasoning` that `generateRaw` collapses away.
 
 ### generateQuietPrompt
 
@@ -622,24 +639,36 @@ Class-as-namespace helpers expose request lifecycles without going through `Gene
 
 ```ts
 ChatCompletionService.createRequestData(custom: object): object
-ChatCompletionService.sendRequest(data: object, extractData?: boolean, signal?: AbortSignal): Promise<{ content, reasoning } | object | AsyncGenerator>
-ChatCompletionService.processRequest(requestData: object, options: object, extractData?: boolean, signal?: AbortSignal): Promise<...>
+ChatCompletionService.sendRequest(
+    data: object,
+    extractData?: boolean,
+    signal?: AbortSignal,
+    requestOptions?: { activity?: boolean | object },
+): Promise<{ content, reasoning } | object | (() => AsyncGenerator)>
+ChatCompletionService.processRequest(
+    requestData: object,
+    options: { presetName?: string, activity?: boolean | object },
+    extractData?: boolean,
+    signal?: AbortSignal,
+): Promise<...>
 ```
 
 Wraps the `/api/backends/chat-completions/generate` endpoint. `processRequest` adds named-preset application via `getPresetManager('openai')`.
 
 Non-stream returns `{ content, reasoning }` (or raw JSON when `extractData: false`). Stream returns an async-generator factory yielding `{ text, swipes, state }`.
 
+Both `sendRequest` (via the 4th `requestOptions` parameter, never serialized into the request body) and `processRequest` (via `options.activity`) default to an ambient global activity lease (`source: 'core:custom-request'`). Pass `false` to opt out or a lease options object to override. Streaming requests use a two-stage lease: the first stage guards opening the SSE connection inside `sendRequest`, and the second stage acquires a lease only when the returned generator factory is invoked and iterated and releases it in `finally`, so an un-invoked stream factory cannot leak a lease.
+
 ### TextCompletionService
 
 ```ts
 TextCompletionService.createRequestData({ stream, prompt, ... }): object
-TextCompletionService.sendRequest(data, extractData?, signal?): Promise<...>
+TextCompletionService.sendRequest(data, extractData?, signal?, requestOptions?): Promise<...>
 TextCompletionService.constructPrompt(prompt: ChatMessage[], instructPreset, instructSettings): string
 TextCompletionService.processRequest(requestData, options, extractData?, signal?): Promise<...>
 ```
 
-Mirror of `ChatCompletionService` for text-completion backends. `constructPrompt` formats a chat-message array into a single instruct-formatted string.
+Mirror of `ChatCompletionService` for text-completion backends, with the same `requestOptions.activity` (4th argument to `sendRequest`, never serialized in the request body), `options.activity` on `processRequest`, and two-stage streaming lease semantics. `constructPrompt` formats a chat-message array into a single instruct-formatted string.
 
 ### ConnectionManagerRequestService
 
@@ -676,7 +705,7 @@ console.log(result.content);
 ```
 
 ::: tip generateTask vs Service classes
-`generateTask` covers profile resolution + envelope assembly + WI activation + family dispatch in a single call. Use a Service class only when you need explicit control over message construction (e.g., raw text-completion strings) or you want to bypass envelope/WI entirely.
+`generateTask` covers profile resolution + prompt assembly + WI activation + family dispatch in a single call. Use a Service class only when you need explicit control over message construction (e.g., raw text-completion strings) or you want to bypass prompt assembly/WI entirely.
 :::
 
 ## Response Helpers

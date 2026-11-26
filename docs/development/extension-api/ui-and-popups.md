@@ -114,6 +114,19 @@ callPopup(text: string, type: string, ...): Promise<any>
 
 Legacy popup helper using string-keyed types (`'text'`, `'confirm'`, `'input'`, etc.). Migrate to `callGenericPopup` with the numeric `POPUP_TYPE` values.
 
+### openRequestInspector
+
+```ts
+openRequestInspector(requestId?: string): Promise<void>
+```
+
+Opens Luker's Request Inspector popup. When a non-empty `requestId` is provided, opens that request's detail view directly; if the record cannot be found or has expired, falls back to the request list view and shows a notification.
+
+```js
+const ctx = Luker.getContext();
+await ctx.openRequestInspector('req_abc123');
+```
+
 ## Loader
 
 ### loader.show / loader.hide
@@ -282,7 +295,7 @@ toastr.error('Import failed: ' + error.message);
 
 ## Shared Components
 
-Reusable HTML-string builders for common extension-drawer / popup UI patterns. Each is exposed on all API layers.
+Reusable HTML-string builders for common extension panel and popup UI patterns. Each is exposed on all API layers.
 
 ### renderLukerTabs
 
@@ -296,7 +309,7 @@ renderLukerTabs(options: {
 }): string
 ```
 
-Renders a tabbed panel for extension drawer or popup UIs. Returns a complete HTML string; visibility is toggled by a delegated click handler installed on module load, so callers only need to insert the returned markup. Tab selection persists to `extension_settings[moduleName].tabState[scope]` — distinct `scope` values get independent persisted selections within the same module.
+Renders a tabbed panel for extension panel or popup UIs. Returns a complete HTML string; visibility is toggled by a delegated click handler installed on module load, so callers only need to insert the returned markup. Tab selection persists to `extension_settings[moduleName].tabState[scope]` — distinct `scope` values get independent persisted selections within the same module.
 
 All layers expose the same function:
 
@@ -344,7 +357,7 @@ renderFieldHelpButton(options: {
 }): string
 ```
 
-Renders a small "?" icon button that opens a title + body popup on click. Use it for generic field explanations attached to labels or headings. For preset-slot help (which needs preset-scoped resolution), use `renderPresetHelpButton` instead.
+Renders a small "?" icon button that opens a title + body popup on click. Use it for generic field explanations attached to labels or headings.
 
 All layers expose the same function:
 

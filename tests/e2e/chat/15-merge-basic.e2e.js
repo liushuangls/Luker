@@ -14,10 +14,10 @@
 //   - Merged file's body lists A's messages first, then B's, in order.
 //   - DOM-rendered chat carries 8 bubbles (4 user/assistant per source).
 
-import { test, expect } from '@playwright/test';
+import { test, expect } from '../../harness/playwright.js';
 import { resolve } from 'node:path';
 import { readdirSync, readFileSync } from 'node:fs';
-import { startServer, tearDownServer } from '../_lib/server.js';
+import { startServer } from '../../harness/server.js';
 import { startMockLLM } from '../_lib/mockLLM.js';
 import { markOnboarded, bootstrapCustomBackend, appendConnectionProfile } from '../_lib/fixtures.js';
 import {
@@ -35,21 +35,22 @@ import {
 
 let server, mock;
 
-test.beforeAll(async () => {
+test.beforeAll(async ({ workerResources }, testInfo) => {
+    const scope = await workerResources.scenario(testInfo.file);
     mock = await startMockLLM({ scriptedReplies: [
         '*Seraphina folds the chart in half.* "Reply A1: I hear the wind shifting south."',
         '*Seraphina trims the lantern wick.* "Reply A2: it will be a long watch tonight."',
         '*Seraphina sets a brass weight on the chart corner.* "Reply B1: the reef is restless again."',
         '*Seraphina taps the spyglass barrel.* "Reply B2: we should mark the second breaker."',
     ] });
-    server = await startServer({ batchKey: 'chat', scenarioId: 'merge-basic' });
+    server = await startServer({ scope, batchKey: 'chat', scenarioId: 'merge-basic' });
     markOnboarded({ dataRoot: server.dataRoot });
     bootstrapCustomBackend({ dataRoot: server.dataRoot, baseURL: mock.baseURL });
     appendConnectionProfile({ dataRoot: server.dataRoot, baseURL: mock.baseURL });
 });
 
 test.afterAll(async () => {
-    await tearDownServer(server);
+
     await mock?.stop();
 });
 
@@ -124,7 +125,7 @@ test.describe('#15 — merge two chats via Past Chats Merge UI', () => {
         // Merged file body has all 10 bubbles in order: A's 5 then B's 5.
         const mergedPath = resolve(chatsDir, `${mergedName}.jsonl`);
         const lines = readFileSync(mergedPath, 'utf-8').trim().split('\n');
-        expect(lines.length, `expected 1 header + 10 messages; got ${lines.length} lines`).toBe(11);
+        expect(lines, `expected 1 header + 10 messages; got ${lines.length} lines`).toHaveLength(11);
         const bodyMessages = lines.slice(1).map(l => JSON.parse(l).mes);
         expect(bodyMessages[1]).toContain('Turn A1');
         expect(bodyMessages[2]).toContain('Reply A1');

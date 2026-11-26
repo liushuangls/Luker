@@ -4,7 +4,7 @@
 
 ## 什麼時候用這個 API
 
-你的擴充提供了一項能力，讓某個編排 agent 自主呼叫會更順手——查資料庫、呼叫第三方 API、跑 Stable Diffusion 出圖，均可。如果使用者裝了編排器擴充，你註冊的工具會出現在他們的編排編輯器「自訂工具 → 擴充（來自其他外掛）」分組裡，由他們按編排粒度決定開還是關。
+你的擴充提供了一項能力，讓某個編排 agent 自主呼叫會更順手——查資料庫、呼叫第三方 API、跑 Stable Diffusion 出圖，均可。如果使用者裝了編排器擴充，你註冊的工具會出現在**工作台 → 編排 → 準備階段 → 自訂工具**中，由他們按編排粒度決定開還是關。
 
 如果使用者沒裝編排器，你的工具也不會丟——註冊呼叫會靜默 no-op。你的擴充獨立使用時仍然完整可用。
 
@@ -59,7 +59,6 @@ import { registerOrchestrationTool } from
 - `ctx.chat`、`ctx.characters`、`ctx.characterId`、`ctx.groups`、`ctx.groupId`、`ctx.name1`、`ctx.name2`
 - `ctx.eventSource`、`ctx.eventTypes` —— 執行時事件總線
 - `ctx.getExtensionApi(name)` —— 其他擴充功能發布的 API
-- `ctx.registerOrchestrationTool`、`ctx.bridgeSillyTavernTool` 等 —— 本文件介紹的整套 API 均掛在 ctx 上
 
 編排執行時掛的（只在編排過程中存在）:
 
@@ -97,53 +96,55 @@ throw Object.assign(new Error('Database is read-only.'), {
 
 ## ST function tool 橋接
 
-如果你的擴充已經在用 SillyTavern 的 `registerFunctionTool` API，使用者可以在編排編輯器裡透過「橋接 SillyTavern 工具……」選擇器把它橋接進來。橋接出來的工具叫 `st_<你的工具名>`，預設 `mode: 'write'`。你這邊不用改任何程式碼。
+如果你的擴充已經在用 SillyTavern 的 `registerFunctionTool` API，使用者可以在**工作台 → 編排 → 準備階段**透過「橋接 SillyTavern 工具……」選擇器把它橋接進來。橋接出來的工具叫 `st_<你的工具名>`，預設 `mode: 'write'`。你這邊不用改任何程式碼。
 
 如果你想精確控制 mode 和 simulate 語意，就用 `registerOrchestrationTool` 包一層；不在意的話橋接是零成本路徑。選擇器的標籤和模式選項透過 `listAvailableSillyTavernTools()` / `bridgeSillyTavernTool(name, { mode })` 暴露，呼叫方想自己驅動橋接也行。
 
+## collectResolvedSkillsForOrchPreset(payload)
+
+接受包含 `mode`、`name` 與 `profile` 的匯出預設資料。返回 `Promise<Map<string, {scope: object, names: string[]}>>`，按來源範圍分組收集預設中 agent 可見的技能，技能名稱去重並排序。不包含角色範圍的技能，無效資料返回空 Map。
+
 ## 角色級 override 存取器
 
-除了工具註冊介面，`'orchestrator'` 這個 extension api 還發布了存取器與寫入 helper，其他擴充用它讀取或寫入角色級編排 override。CardApp 的 `ctx.getOrchestratorOverride` / `setOrchestratorOverride` / `clearOrchestratorOverride`，以及 CardApp Studio 的工具 `character_get_orchestrator` / `character_update_orchestrator` / `character_clear_orchestrator` 均走這同一套介面。
+除了工具註冊介面，`'orchestrator'` 這個 extension api 還發布了存取器與寫入 helper，其他擴充用它讀取或切換角色卡的編排預設。CardApp 的 `ctx.getOrchestratorOverride` / `setOrchestratorOverride` / `clearOrchestratorOverride`，以及 CardApp Studio 的工具 `character_get_orchestrator` / `character_update_orchestrator` / `character_clear_orchestrator` 均走這同一套介面。
 
 ```js
 const orch = ctx.getExtensionApi('orchestrator');
 if (!orch) { /* 編排器未安裝 */ return; }
 
-const override = orch.getCharacterOverrideByAvatar(ctx, avatar);
-const charIndex = orch.getCharacterIndexByAvatar(ctx, avatar);
-const prev = orch.getCharacterExtensionDataByAvatar(ctx, avatar);
-
-const next = orch.normalizeCharacterOverrideMode({ ...override, mode: 'agenda' });
-await orch.persistOrchestratorCharacterExtension(ctx, charIndex, { ...prev, override: next });
-
-// 同步 extension_settings.orchestrator.executionMode，讓 dispatcher 下次生成
-// 時挑到 override 的分支。不做這一步的話，切換 mode 的 override 會被執行期
-// 靜默忽略。
-orch.applyCharacterExecutionModeForAvatar(ctx, ctx.extensionSettings?.orchestrator, avatar);
+const mode = orch.getCharacterSavedExecutionModeByAvatar(ctx, avatar);
+if (mode) {
+    const result = await orch.setCharacterActivePresetForSavedMode(
+        ctx, ctx.extensionSettings?.orchestrator, avatar, 'preset_id_from_the_card_library',
+    );
+    // result: { ok: true, mode } | { ok: false, mode, reason }
+}
 ```
 
 | 方法 | 用途 |
 | --- | --- |
-| `getCharacterOverrideByAvatar(ctx, avatar)` | 讀取 `avatar` 對應角色卡上的 `character.data.extensions.orchestrator.override` 原始 payload；不存在時回傳 `null`。 |
+| `getCharacterSavedExecutionModeByAvatar(ctx, avatar)` | 回傳角色卡釘住的執行 mode：卡上存在該 mode 的預設庫時取 `override.mode`，否則取第一個帶預設庫的 mode；卡上沒有預設庫時回傳 `''`。 |
+| `getRuntimePresetScope(ctx, avatar, mode)` | 角色卡在 `mode` 下的啟用槽指向卡內預設庫中的預設時回傳 `'character'`，否則回傳 `'global'`。 |
+| `getCharacterActivePresetId(ctx, avatar, mode)` | 回傳角色卡在 `mode` 下的啟用預設 id；槽為空或指向不存在的預設時回傳 `''`。 |
+| `setCharacterActivePresetForSavedMode(ctx, settings, avatar, presetId)` | 切換角色卡在已儲存 mode 下的啟用預設，儲存角色卡，並重新對齊 `settings.executionMode`。`presetId` 取卡內該 mode 預設庫中的 id；傳 `''` 則執行全域啟用預設並保留卡內預設庫。回傳 `{ ok: true, mode }` 或 `{ ok: false, mode, reason }`，`reason` 取值為 `character_not_found`、`no_saved_mode`、`preset_not_found`、`set_failed`、`persist_failed`。 |
 | `getCharacterIndexByAvatar(ctx, avatar)` | 解析 `persistOrchestratorCharacterExtension` 需要的角色索引；找不到回傳 `-1`。 |
-| `getCharacterExtensionDataByAvatar(ctx, avatar)` | 讀取完整的 `character.data.extensions.orchestrator` blob（override 及其他兄弟鍵）。寫入前 spread 一下，避免誤刪兄弟子鍵。 |
-| `normalizeCharacterOverrideMode(override)` | 根據存在的子 payload（`spec` / `agenda` / `loop` / `director`）和最新的 `updatedAt` 釘住 `override.mode`。會原地修改 override 並回傳它。 |
+| `getCharacterExtensionDataByAvatar(ctx, avatar)` | 讀取完整的 `character.data.extensions.orchestrator` blob。寫入前 spread 一下，避免誤刪兄弟子鍵。 |
 | `applyCharacterExecutionModeForAvatar(ctx, settings, avatar)` | 把 `settings.executionMode` 重新對齊到該角色已儲存的 mode；變動時回傳 `true`。 |
-| `persistOrchestratorCharacterExtension(ctx, characterIndex, modulePayload)` | 透過 `ctx.writeExtensionField` 持久化整個 `extensions.orchestrator` blob。傳 `null` 作為 `modulePayload` 會把整個 blob 刪除；成功回傳 `true`。 |
+| `persistOrchestratorCharacterExtension(ctx, characterIndex, modulePayload)` | 透過 `ctx.writeExtensionField` 持久化整個 `extensions.orchestrator` blob。傳入 `null` 作為 `modulePayload` 會刪除整個 blob。HTTP 成功時回傳 `true`，角色不存在、HTTP 失敗或網路異常時回傳 `false`。 |
 
-這些存取器只動角色卡，從來不修改全域編排器設定。
+除 `applyCharacterExecutionModeForAvatar` 與 `setCharacterActivePresetForSavedMode` 會重新對齊 `settings.executionMode` 外，這些存取器只修改角色卡。
 
-## Iter-studio 技能工具目錄
+## 共享技能工具目錄
 
-編排器的 iter-studio 彈窗用一組技能管理工具（庫存查詢、創作、策略繫結、遷移 helper），其他 iter-studio 風格的彈窗可以把它們 splice 進自己的工具目錄。Extension api 上的屬性暴露這個目錄：
+`context.iterationLibrary.tools`（`public/scripts/iteration-library/tools/skill-iter-studio.js`）提供了一組共享的技能管理工具（庫存查詢、創作、策略繫結、遷移輔助），供工作台的**編排**與**預設設定檔**迭代目標共同使用：
 
-| 屬性 | 型別 | 用途 |
+| 匯出項 | 型別 | 用途 |
 | --- | --- | --- |
-| `SKILL_ITER_STUDIO_TOOL_DEFS` | `readonly array` | OpenAI 形狀的工具定義（編排器 iter-studio 暴露的 `skill_*` 工具）。按 `function.name` 過濾出彈窗想要的子集。 |
+| `SKILL_ITER_STUDIO_TOOL_DEFS` | `readonly array` | OpenAI 形狀的工具定義（`skill_*` 工具）。按 `function.name` 過濾出目標所需的子集。 |
 | `isSkillIterStudioTool(name)` | `(string) => boolean` | 判斷一個工具呼叫名是否屬於技能工具的判定式。 |
-| `runSkillIterStudioTool(call, mutationCtx)` | `async ({name, args}, {getWorkingProfile}) => result` | 單次技能工具呼叫的分發器。純庫存 / 創作 / 遷移 handler 忽略 `mutationCtx`；策略繫結類 handler（`skill_bind_to_agent` / `skill_unbind_from_agent` / `skill_set_mode_defaults` / `skill_replace_in_systemprompt`）則要求 `getWorkingProfile()` 回傳一個可變的編排器工作 profile。 |
+| `runSkillIterStudioTool(call, mutationCtx)` | `async ({name, args}, {getWorkingProfile}) => result` | 單次技能工具呼叫的分發器。純庫存 / 創作 / 遷移 handler 忽略 `mutationCtx`；策略繫結類 handler（`skill_bind_to_agent` / `skill_unbind_from_agent` / `skill_set_mode_defaults` / `skill_replace_in_systemprompt`）要求 `getWorkingProfile()` 回傳可變的編排工作 profile。 |
 
-CPA 的迭代工作台消費了這套介面，把與 profile 無關的技能工具 splice 進自己的 preset iter-studio（見 `completion-preset-assistant/cpa-iteration/tools.js`）。沒有編排器工作 profile 的兄弟彈窗傳 `{ getWorkingProfile: () => null }`，只暴露與 profile 無關的 handler。
+工作台的 `preset` 目標（`public/scripts/workbench/targets/preset-tools.js`）透過傳入 `{ getWorkingProfile: () => null }` 只暴露與 profile 無關的 handler；`orchestrator/lens/iterate-target.js` 則傳入 `getWorkingProfile: () => live`。
 
 ## 範例 —— memory-graph
 
@@ -166,6 +167,6 @@ export function registerMemoryGraphOrchestrationTools() {
 
 ## 相關頁面
 
-- [自訂工具（使用者文件）](/zh-TW/features/orchestrator/custom-tools) —— 使用者視角下多條通道（擴充 / SillyTavern 橋接 / 手寫）在編排編輯器裡的呈現方式
+- [自訂工具（使用者文件）](/zh-TW/features/orchestrator/custom-tools) —— 使用者視角下多條通道（擴充 / SillyTavern 橋接 / 手寫）在**工作台 → 編排 → 準備階段**的呈現方式
 - [外掛整合](./plugin-integration.md) —— 註冊 `'orchestrator'` 與其他擴充入口的擴充 API 註冊表全貌
 - [記憶圖擴充 API](./memory-graph.md) —— 本 API 的參考消費者

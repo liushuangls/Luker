@@ -116,4 +116,136 @@ describe('installFetchProxy', () => {
         await window.fetch(PROXY_URL, { method: 'POST', headers: {}, body: '{}' });
         expect(capturedOptions.timeoutMs).toBe(0);
     });
+
+    test('defaults content-type to application/json for non-streaming requests when head omits content-type', async () => {
+        const { installFetchProxy } = await import('../public/scripts/ws-delivery.js');
+        installFetchProxy(mockDelivery, { originalFetch });
+        const resp = await window.fetch(PROXY_URL, {
+            method: 'POST',
+            headers: {},
+            body: JSON.stringify({ stream: false }),
+        });
+        expect(resp.headers.get('content-type')).toBe('application/json; charset=utf-8');
+    });
+
+    test('defaults content-type to text/event-stream for streaming requests when head omits content-type', async () => {
+        const { installFetchProxy } = await import('../public/scripts/ws-delivery.js');
+        installFetchProxy(mockDelivery, { originalFetch });
+        const streamResp = await window.fetch(PROXY_URL, {
+            method: 'POST',
+            headers: {},
+            body: JSON.stringify({ stream: true }),
+        });
+        expect(streamResp.headers.get('content-type')).toBe('text/event-stream; charset=utf-8');
+
+        delete window.__lukerFetchProxyDisposer;
+        installFetchProxy(mockDelivery, { originalFetch });
+        const legacyStreamingResp = await window.fetch('/api/backends/kobold/generate', {
+            method: 'POST',
+            headers: {},
+            body: JSON.stringify({ streaming: true }),
+        });
+        expect(legacyStreamingResp.headers.get('content-type')).toBe('text/event-stream; charset=utf-8');
+    });
+
+    test('preserves explicit content-type supplied by head headers', async () => {
+        const { installFetchProxy } = await import('../public/scripts/ws-delivery.js');
+        mockDelivery.subscribe.mockImplementation(() => ({
+            stream: new ReadableStream({ start(c) { c.close(); } }),
+            headPromise: Promise.resolve({ status: 200, headers: { 'content-type': 'image/png' } }),
+            unsubscribe: jest.fn(),
+        }));
+        installFetchProxy(mockDelivery, { originalFetch });
+        const resp = await window.fetch('/api/sd/generate', {
+            method: 'POST',
+            headers: {},
+            body: JSON.stringify({ prompt: 'scenic landscape' }),
+        });
+        expect(resp.headers.get('content-type')).toBe('image/png');
+    });
+
+    test('surfaces WS meta frames via getLukerResponseMeta and onLukerResponseMeta without mutating response.body', async () => {
+        const {
+            installFetchProxy,
+            getLukerResponseMeta,
+            onLukerResponseMeta,
+        } = await import('../public/scripts/ws-delivery.js');
+        let capturedOnMeta = null;
+        let closeStream = null;
+        mockDelivery.subscribe.mockImplementation((_id, _headers, opts) => {
+            capturedOnMeta = opts.onMeta;
+            const encoder = new TextEncoder();
+            return {
+                stream: new ReadableStream({
+                    start(c) {
+                        c.enqueue(encoder.encode('{"candidates":[{"content":{"parts":[{"text":"hi"}]}}]}'));
+                        closeStream = () => c.close();
+                    },
+                }),
+                headPromise: Promise.resolve({ status: 200, headers: { 'content-type': 'application/json' } }),
+                unsubscribe: jest.fn(),
+            };
+        });
+        installFetchProxy(mockDelivery, { originalFetch });
+        const resp = await window.fetch(PROXY_URL, {
+            method: 'POST',
+            headers: {},
+            body: JSON.stringify({ stream: false }),
+        });
+        const observed = [];
+        onLukerResponseMeta(resp, (m) => observed.push(m));
+        capturedOnMeta({ generation_id: 'test-uuid-fixed', persisted: true, status: 'completed' });
+        closeStream();
+
+        const rawText = await resp.text();
+        expect(rawText).toBe('{"candidates":[{"content":{"parts":[{"text":"hi"}]}}]}');
+        expect(rawText).not.toContain('"luker"');
+        expect(getLukerResponseMeta(resp)).toEqual({
+            generation_id: 'test-uuid-fixed',
+            persisted: true,
+            status: 'completed',
+        });
+        expect(observed).toEqual([
+            { generation_id: 'test-uuid-fixed', persisted: true, status: 'completed' },
+        ]);
+    });
+
+    test('resolves WS metadata via forwarded response headers when an outer fetch wrapper constructs a new Response', async () => {
+        const {
+            installFetchProxy,
+            getLukerResponseMeta,
+            onLukerResponseMeta,
+        } = await import('../public/scripts/ws-delivery.js');
+        let capturedOnMeta = null;
+        mockDelivery.subscribe.mockImplementation((_id, _headers, opts) => {
+            capturedOnMeta = opts.onMeta;
+            return {
+                stream: new ReadableStream({ start(c) { c.close(); } }),
+                headPromise: Promise.resolve({ status: 200, headers: { 'content-type': 'application/json' } }),
+                unsubscribe: jest.fn(),
+            };
+        });
+        installFetchProxy(mockDelivery, { originalFetch });
+        const innerResp = await window.fetch(PROXY_URL, {
+            method: 'POST',
+            headers: {},
+            body: JSON.stringify({ stream: false }),
+        });
+        const wrappedResp = new Response('{"wrapped":true}', {
+            status: innerResp.status,
+            headers: innerResp.headers,
+        });
+        const observed = [];
+        onLukerResponseMeta(wrappedResp, (m) => observed.push(m));
+        capturedOnMeta({ generation_id: 'test-uuid-fixed', persisted: true, status: 'completed' });
+
+        expect(getLukerResponseMeta(wrappedResp)).toEqual({
+            generation_id: 'test-uuid-fixed',
+            persisted: true,
+            status: 'completed',
+        });
+        expect(observed).toEqual([
+            { generation_id: 'test-uuid-fixed', persisted: true, status: 'completed' },
+        ]);
+    });
 });

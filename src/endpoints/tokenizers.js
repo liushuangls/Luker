@@ -10,11 +10,11 @@ import { sync as writeFileAtomicSync } from 'write-file-atomic';
 
 import { Tokenizer } from '@agnai/web-tokenizers';
 import { SentencePieceProcessor } from '@agnai/sentencepiece-js';
-import tiktoken from 'tiktoken';
 
 import { TEXTGEN_TYPES } from '../constants.js';
 import { setAdditionalHeaders } from '../additional-headers.js';
 import { getConfigValue, isValidUrl, trimV1 } from '../util.js';
+import { createTiktokenTokenizer } from '../tiktoken-adapter.js';
 
 /**
  * @typedef { (req: import('express').Request, res: import('express').Response) => Promise<any> } TokenizationHandler
@@ -443,7 +443,7 @@ export function getTokenizerModel(requestModel) {
         return 'o1';
     }
 
-    if (requestModel.includes('gpt-5') || requestModel.includes('gpt-6-astra') || requestModel.includes('o3') || requestModel.includes('o4-mini')) {
+    if (requestModel.includes('gpt-5') || requestModel.includes('gpt-6') || requestModel.includes('o3') || requestModel.includes('o4-mini')) {
         return 'o1';
     }
 
@@ -544,7 +544,7 @@ export function getTiktokenTokenizer(model) {
         return tokenizersCache[model];
     }
 
-    const tokenizer = tiktoken.encoding_for_model(model);
+    const tokenizer = createTiktokenTokenizer(model);
     console.info('Instantiated the tokenizer for', model);
     tokenizersCache[model] = tokenizer;
     return tokenizer;
@@ -1031,7 +1031,7 @@ router.post('/openai/count', async function (req, res) {
     } catch (error) {
         console.error('An error counting tokens, using fallback estimation method', error);
         const jsonBody = JSON.stringify(req.body);
-        const numTokens = Math.ceil(jsonBody.length / CHARS_PER_TOKEN);
+        const numTokens = guesstimate(jsonBody);
         res.send({ 'token_count': numTokens });
     }
 });
@@ -1045,7 +1045,7 @@ router.post('/openai/count-batch', async function (req, res) {
         res.send({ 'token_count': tokenCount, 'token_counts': tokenCounts });
     } catch (error) {
         console.error('An error counting batched tokens, using fallback estimation method', error);
-        const tokenCounts = req.body.map(message => Math.ceil(JSON.stringify([message]).length / CHARS_PER_TOKEN));
+        const tokenCounts = req.body.map(message => guesstimate(JSON.stringify([message])));
         const tokenCount = tokenCounts.reduce((sum, count) => sum + Number(count || 0), 0);
         res.send({ 'token_count': tokenCount, 'token_counts': tokenCounts });
     }

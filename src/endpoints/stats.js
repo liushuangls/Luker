@@ -1,5 +1,4 @@
 import fs from 'node:fs';
-import path from 'node:path';
 import crypto from 'node:crypto';
 
 import express from 'express';
@@ -8,22 +7,10 @@ import sanitize from 'sanitize-filename';
 const readdir = fs.promises.readdir;
 
 import { getAllUserHandles, getUserDirectories } from '../users.js';
+import { runGatedWrite } from '../sync/in-progress-gate.js';
+import { registerSyncHooks } from '../sync/pipeline/sync-hooks.js';
+import { mergeStatsDocuments } from '../sync/pipeline/stats-merge.js';
 import { getStatsRepo, getChatRepo } from '../storage/index.js';
-
-const monthNames = [
-    'January',
-    'February',
-    'March',
-    'April',
-    'May',
-    'June',
-    'July',
-    'August',
-    'September',
-    'October',
-    'November',
-    'December',
-];
 
 /**
  * @type {Map<string, Object>} The stats object for each user.
@@ -35,83 +22,17 @@ const STATS = new Map();
 const TIMESTAMPS = new Map();
 
 /**
- * Convert a timestamp to an integer timestamp.
- * This function can handle several different timestamp formats:
- * 1. Date.now timestamps (the number of milliseconds since the Unix Epoch)
- * 2. ST "humanized" timestamps, formatted like `YYYY-MM-DD@HHhMMmSSsMSms`
- * 3. Date strings in the format `Month DD, YYYY H:MMam/pm`
- * 4. ISO 8601 formatted strings
- * 5. Date objects
- *
- * The function returns the timestamp as the number of milliseconds since
- * the Unix Epoch, which can be converted to a JavaScript Date object with new Date().
- *
- * @param {string|number|Date} timestamp - The timestamp to convert.
- * @returns {number} The timestamp in milliseconds since the Unix Epoch, or 0 if the input cannot be parsed.
- *
- * @example
- * // Unix timestamp
- * parseTimestamp(1609459200);
- * // ST humanized timestamp
- * parseTimestamp("2021-01-01 \@00h 00m 00s 000ms");
- * // Date string
- * parseTimestamp("January 1, 2021 12:00am");
+ * @type {Map<string, Object>} The stats each user last saved or loaded, the
+ * base of a merge with a synced `stats.json`.
  */
-function parseTimestamp(timestamp) {
-    if (!timestamp) {
-        return 0;
-    }
+const SAVED = new Map();
 
-    // Date object
-    if (timestamp instanceof Date) {
-        return timestamp.getTime();
-    }
-
-    // Unix time
-    if (typeof timestamp === 'number' || /^\d+$/.test(timestamp)) {
-        const unixTime = Number(timestamp);
-        const isValid = Number.isFinite(unixTime) && !Number.isNaN(unixTime) && unixTime >= 0;
-        if (!isValid) return 0;
-        return new Date(unixTime).getTime();
-    }
-
-    // ISO 8601 format
-    const isoPattern = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/;
-    if (isoPattern.test(timestamp)) {
-        return new Date(timestamp).getTime();
-    }
-
-    let dateFormats = [];
-
-    // meridiem-based format
-    const convertFromMeridiemBased = (_, month, day, year, hour, minute, meridiem) => {
-        const monthNum = monthNames.indexOf(month) + 1;
-        const hour24 = meridiem.toLowerCase() === 'pm' ? (parseInt(hour, 10) % 12) + 12 : parseInt(hour, 10) % 12;
-        return `${year}-${monthNum}-${day.padStart(2, '0')}T${hour24.toString().padStart(2, '0')}:${minute.padStart(2, '0')}:00`;
-    };
-    // June 19, 2023 2:20pm
-    dateFormats.push({ callback: convertFromMeridiemBased, pattern: /(\w+)\s(\d{1,2}),\s(\d{4})\s(\d{1,2}):(\d{1,2})(am|pm)/i });
-
-    // ST "humanized" format patterns
-    const convertFromHumanized = (_, year, month, day, hour, min, sec, ms) => {
-        ms = typeof ms !== 'undefined' ? `.${ms.padStart(3, '0')}` : '';
-        return `${year.padStart(4, '0')}-${month.padStart(2, '0')}-${day.padStart(2, '0')}T${hour.padStart(2, '0')}:${min.padStart(2, '0')}:${sec.padStart(2, '0')}${ms}Z`;
-    };
-    // 2024-07-12@01h31m37s123ms
-    dateFormats.push({ callback: convertFromHumanized, pattern: /(\d{4})-(\d{1,2})-(\d{1,2})@(\d{1,2})h(\d{1,2})m(\d{1,2})s(\d{1,3})ms/ });
-    // 2024-7-12@01h31m37s
-    dateFormats.push({ callback: convertFromHumanized, pattern: /(\d{4})-(\d{1,2})-(\d{1,2})@(\d{1,2})h(\d{1,2})m(\d{1,2})s/ });
-    // 2024-6-5 @14h 56m 50s 682ms
-    dateFormats.push({ callback: convertFromHumanized, pattern: /(\d{4})-(\d{1,2})-(\d{1,2}) @(\d{1,2})h (\d{1,2})m (\d{1,2})s (\d{1,3})ms/ });
-
-    for (const x of dateFormats) {
-        const rgxMatch = timestamp.match(x.pattern);
-        if (!rgxMatch) continue;
-        const isoTimestamp = x.callback(...rgxMatch);
-        return new Date(isoTimestamp).getTime();
-    }
-
-    return 0;
+/**
+ * @param {string} handle
+ * @returns {boolean} whether the in-memory stats changed since the last save
+ */
+function hasUnsavedStats(handle) {
+    return STATS.has(handle) && STATS.get(handle).timestamp > (TIMESTAMPS.get(handle) || 0);
 }
 
 /**
@@ -161,6 +82,7 @@ export async function recreateStats(handle, _chatsPath, charactersPath) {
     // saveStatsToFile does, and which needs node-persist initialized).
     await getStatsRepo().save(handle, stats);
     TIMESTAMPS.set(handle, stats.timestamp || Date.now());
+    SAVED.set(handle, structuredClone(stats));
 }
 
 /**
@@ -178,6 +100,7 @@ export async function init() {
                     await recreateStats(handle, directories.chats, directories.characters);
                 } else {
                     STATS.set(handle, stats);
+                    SAVED.set(handle, structuredClone(stats));
                 }
             } catch (err) {
                 console.error(`Failed to initialize stats for user ${handle}:`, err);
@@ -186,27 +109,76 @@ export async function init() {
     } catch (err) {
         console.error('Failed to initialize stats:', err);
     }
+    registerStatsSyncHooks();
+
     // Save stats every 5 minutes
     setInterval(saveStatsToFile, 5 * 60 * 1000);
 }
+
+/**
+ * Save the in-memory stats of one user when they changed since the last
+ * save. The check is repeated inside the gate, because a sync that held
+ * the gate meanwhile may have reloaded the stats from its `stats.json`.
+ *
+ * @param {{ handle: string, userRoot: string }} owner
+ * @param {{ dirty?: boolean }} [options] `dirty: false` when the save is part of a sync
+ */
+export async function flushStatsForHandle({ handle, userRoot }, { dirty = true } = {}) {
+    if (!hasUnsavedStats(handle)) return;
+    await runGatedWrite({ handle, userRoot }, async () => {
+        if (!hasUnsavedStats(handle)) return;
+        const stats = STATS.get(handle);
+        await getStatsRepo().save(handle, stats);
+        TIMESTAMPS.set(handle, Date.now());
+        SAVED.set(handle, structuredClone(stats));
+    }, { dirty });
+}
+
+/**
+ * Replace the in-memory stats of one user with the saved ones, so a
+ * pending save does not overwrite what a sync wrote. Stats updated since
+ * the last save are merged over the saved ones and stay unsaved, so the
+ * next flush saves the merge.
+ *
+ * @param {string} handle
+ */
+export async function reloadStatsForHandle(handle) {
+    const stats = await getStatsRepo().get(handle);
+    if (stats == null) return;
+    if (hasUnsavedStats(handle)) {
+        STATS.set(handle, mergeStatsDocuments(SAVED.get(handle), STATS.get(handle), stats));
+    } else {
+        STATS.set(handle, stats);
+        TIMESTAMPS.set(handle, Math.max(Date.now(), Number(stats.timestamp) || 0));
+    }
+    SAVED.set(handle, structuredClone(stats));
+}
+
+/**
+ * Save the in-memory stats before a sync snapshots them, and reload them
+ * after a sync changed `stats.json`.
+ *
+ * @returns {() => void} unregisters the hooks
+ */
+export function registerStatsSyncHooks() {
+    return registerSyncHooks({
+        beforeSnapshot: owner => flushStatsForHandle(owner, { dirty: false }),
+        afterReconcile: (owner, report) => (report.written.includes('stats.json') || report.deleted.includes('stats.json'))
+            ? reloadStatsForHandle(owner.handle)
+            : undefined,
+    });
+}
+
 /**
  * Saves the current state of charStats to a file, only if the data has changed since the last save.
  */
 async function saveStatsToFile() {
     const userHandles = await getAllUserHandles();
     for (const handle of userHandles) {
-        if (!STATS.has(handle)) {
-            continue;
-        }
-        const charStats = STATS.get(handle);
-        const lastSaveTimestamp = TIMESTAMPS.get(handle) || 0;
-        if (charStats.timestamp > lastSaveTimestamp) {
-            try {
-                await getStatsRepo().save(handle, charStats);
-                TIMESTAMPS.set(handle, Date.now());
-            } catch (error) {
-                console.error('Failed to save stats to file.', error);
-            }
+        try {
+            await flushStatsForHandle({ handle, userRoot: getUserDirectories(handle).root });
+        } catch (error) {
+            console.error('Failed to save stats to file.', error);
         }
     }
 }
@@ -220,24 +192,6 @@ export async function onExit() {
         await saveStatsToFile();
     } catch (err) {
         console.error('Failed to write stats to file:', err);
-    }
-}
-
-/**
- * Reads the contents of a file and returns the lines in the file as an array.
- *
- * @param {string} filepath - The path of the file to be read.
- * @returns {Array<string>} - The lines in the file.
- * @throws Will throw an error if the file cannot be read.
- */
-function readAndParseFile(filepath) {
-    try {
-        let file = fs.readFileSync(filepath, 'utf8');
-        let lines = file.split('\n');
-        return lines;
-    } catch (error) {
-        console.error(`Error reading file at ${filepath}: ${error}`);
-        return [];
     }
 }
 
@@ -338,9 +292,9 @@ const calculateStats = async (handle, item) => {
 };
 
 /**
- * In-memory equivalent of calculateTotalGenTimeAndWordCount that accepts the
- * full body array directly. Keep behavior byte-for-byte identical to the
- * jsonl-streaming version above so stats stay stable across the migration.
+ * In-memory equivalent of the legacy jsonl-streaming calculation that accepts
+ * the full body array directly. Keep behavior byte-for-byte identical to the
+ * streaming version so stats stay stable across the migration.
  */
 function calculateTotalGenTimeAndWordCountFromBody(body, uniqueGenStartTimes) {
     let totalGenTime = 0;
@@ -397,116 +351,6 @@ function calculateTotalGenTimeAndWordCountFromBody(body, uniqueGenStartTimes) {
 function setCharStats(handle, stats) {
     stats.timestamp = Date.now();
     STATS.set(handle, stats);
-}
-
-/**
- * Calculates the total generation time and word count for a chat with a character.
- *
- * @param {string} chatDir - The directory path where character chat files are stored.
- * @param {string} chat - The name of the chat file.
- * @returns {Object} - An object containing the total generation time, user word count, and non-user word count.
- * @throws Will throw an error if the file cannot be read or parsed.
- */
-function calculateTotalGenTimeAndWordCount(
-    chatDir,
-    chat,
-    uniqueGenStartTimes,
-) {
-    let filepath = path.join(chatDir, chat);
-    let lines = readAndParseFile(filepath);
-
-    let totalGenTime = 0;
-    let userWordCount = 0;
-    let nonUserWordCount = 0;
-    let nonUserMsgCount = 0;
-    let userMsgCount = 0;
-    let totalSwipeCount = 0;
-    let firstChatTime = new Date('9999-12-31T23:59:59.999Z').getTime();
-
-    for (let line of lines) {
-        if (line.length) {
-            try {
-                let json = JSON.parse(line);
-                if (json.mes) {
-                    let hash = crypto
-                        .createHash('sha256')
-                        .update(json.mes)
-                        .digest('hex');
-                    if (uniqueGenStartTimes.has(hash)) {
-                        continue;
-                    }
-                    if (hash) {
-                        uniqueGenStartTimes.add(hash);
-                    }
-                }
-
-                if (json.gen_started && json.gen_finished) {
-                    let genTime = calculateGenTime(
-                        json.gen_started,
-                        json.gen_finished,
-                    );
-                    totalGenTime += genTime;
-
-                    if (json.swipes && !json.swipe_info) {
-                        // If there are swipes but no swipe_info, estimate the genTime
-                        totalGenTime += genTime * json.swipes.length;
-                    }
-                }
-
-                if (json.mes) {
-                    let wordCount = countWordsInString(json.mes);
-                    json.is_user
-                        ? (userWordCount += wordCount)
-                        : (nonUserWordCount += wordCount);
-                    json.is_user ? userMsgCount++ : nonUserMsgCount++;
-                }
-
-                if (json.swipes && json.swipes.length > 1) {
-                    totalSwipeCount += json.swipes.length - 1; // Subtract 1 to not count the first swipe
-                    for (let i = 1; i < json.swipes.length; i++) {
-                        // Start from the second swipe
-                        let swipeText = json.swipes[i];
-
-                        let wordCount = countWordsInString(swipeText);
-                        json.is_user
-                            ? (userWordCount += wordCount)
-                            : (nonUserWordCount += wordCount);
-                        json.is_user ? userMsgCount++ : nonUserMsgCount++;
-                    }
-                }
-
-                if (json.swipe_info && json.swipe_info.length > 1) {
-                    for (let i = 1; i < json.swipe_info.length; i++) {
-                        // Start from the second swipe
-                        let swipe = json.swipe_info[i];
-                        if (swipe.gen_started && swipe.gen_finished) {
-                            totalGenTime += calculateGenTime(
-                                swipe.gen_started,
-                                swipe.gen_finished,
-                            );
-                        }
-                    }
-                }
-
-                // If this is the first user message, set the first chat time
-                if (json.is_user) {
-                    //get min between firstChatTime and timestampToMoment(json.send_date)
-                    firstChatTime = Math.min(parseTimestamp(json.send_date), firstChatTime);
-                }
-            } catch (error) {
-                console.error(`Error parsing line ${line}: ${error}`);
-            }
-        }
-    }
-    return {
-        totalGenTime,
-        userWordCount,
-        nonUserWordCount,
-        userMsgCount,
-        nonUserMsgCount,
-        totalSwipeCount,
-        firstChatTime,
-    };
 }
 
 export const router = express.Router();

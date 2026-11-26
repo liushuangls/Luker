@@ -7,12 +7,12 @@ import { randomUUID } from 'node:crypto';
 
 import express from 'express';
 import sanitize from 'sanitize-filename';
-import { sync as writeFileAtomicSync } from 'write-file-atomic';
 import _ from 'lodash';
 
 import validateAvatarUrlMiddleware from '../middleware/validateFileName.js';
 import { acknowledgeGenerationJobsForPersistTarget, acknowledgeGenerationJobsForRequest } from './backends/luker-generation.js';
 import {
+    createDrainingThrottle,
     getConfigValue,
     humanizedDateTime,
     tryParse,
@@ -27,13 +27,26 @@ import {
 } from '../util.js';
 import { applyPatch as applyJsonPatch } from '../../public/scripts/util/fast-json-patch.js';
 import { getChatRepo, getGroupRepo, getStorageEngine } from '../storage/index.js';
-import { ConflictError, InvalidArgumentError, NotFoundError } from '../storage/errors.js';
+import { ConflictError, InvalidArgumentError, NotFoundError, StorageReadOnlyError } from '../storage/errors.js';
 import { assertSafeRepoName, stripJsonlExt } from '../storage/name-validation.js';
+import { sendJsonResource, sendResourceReadError } from '../http-resource-cache.js';
 
-const isBackupEnabled = !!getConfigValue('backups.chat.enabled', true, 'boolean');
-const maxTotalChatBackups = Number(getConfigValue('backups.chat.maxTotalBackups', -1, 'number'));
-const throttleInterval = Number(getConfigValue('backups.chat.throttleInterval', 10_000, 'number'));
-const checkIntegrity = !!getConfigValue('backups.chat.checkIntegrity', true, 'boolean');
+function isChatBackupEnabled() {
+    return !!getConfigValue('backups.chat.enabled', true, 'boolean');
+}
+
+function getMaxTotalChatBackups() {
+    return Number(getConfigValue('backups.chat.maxTotalBackups', -1, 'number'));
+}
+
+function getChatBackupThrottleInterval() {
+    const value = Number(getConfigValue('backups.chat.throttleInterval', 10_000, 'number'));
+    return Number.isFinite(value) && value >= 0 ? value : 10_000;
+}
+
+function isChatIntegrityCheckEnabled() {
+    return !!getConfigValue('backups.chat.checkIntegrity', true, 'boolean');
+}
 
 export const CHAT_BACKUPS_PREFIX = 'chat_';
 const CHAT_STATE_FILE_PREFIX = '.luker-state.';
@@ -81,7 +94,7 @@ export function getBackupKey(name) {
  */
 function backupChat(directory, name, data, backupPrefix = CHAT_BACKUPS_PREFIX) {
     try {
-        if (!isBackupEnabled) { return; }
+        if (!isChatBackupEnabled()) { return; }
         if (!fs.existsSync(directory)) {
             console.error(`The chat couldn't be backed up because no directory exists at ${directory}!`);
         }
@@ -91,6 +104,7 @@ function backupChat(directory, name, data, backupPrefix = CHAT_BACKUPS_PREFIX) {
 
         tryWriteFileSync(backupFile, data);
         removeOldBackups(directory, `${backupPrefix}${name}_`);
+        const maxTotalChatBackups = getMaxTotalChatBackups();
         if (isNaN(maxTotalChatBackups) || maxTotalChatBackups < 0) {
             return;
         }
@@ -101,24 +115,57 @@ function backupChat(directory, name, data, backupPrefix = CHAT_BACKUPS_PREFIX) {
 }
 
 /**
- * @type {Map<string, import('lodash').DebouncedFunc<typeof backupChat>>}
+ * @type {Map<string, Map<string, { run: typeof backupChat, flush: () => void, cancel: () => void, interval: number }>>}
  */
 const backupFunctions = new Map();
 
 /**
- * Gets a backup function for a user and chat.
- * Throttling is keyed per user and chat so that rapid saves in one chat cannot
- * swallow the throttled backup of another chat saved in the same window.
+ * Gets a backup function belonging to a backup directory, user and chat.
+ * Throttling is keyed per backup directory, user and chat so that rapid saves in
+ * one chat cannot swallow the throttled backup of another chat saved in the same
+ * window. Rebuilds the wrapper when `backups.chat.throttleInterval` changes at runtime.
  * @param {string} handle User handle
  * @param {string} name The name of the chat, as passed to backupChat
+ * @param {string} directory The user's backup directory
  * @returns {typeof backupChat} Backup function
  */
-function getBackupFunction(handle, name) {
-    const key = `${handle} ${name}`;
-    if (!backupFunctions.has(key)) {
-        backupFunctions.set(key, _.throttle(backupChat, throttleInterval, { leading: true, trailing: true }));
+function getBackupFunction(handle, name, directory) {
+    let functions = backupFunctions.get(directory);
+    if (!functions) {
+        functions = new Map();
+        backupFunctions.set(directory, functions);
     }
-    return backupFunctions.get(key) || (() => { });
+    const key = JSON.stringify([handle, name]);
+    const existing = functions.get(key);
+    if (!isChatBackupEnabled()) {
+        existing?.cancel();
+        functions.delete(key);
+        return () => { };
+    }
+    const currentInterval = getChatBackupThrottleInterval();
+    if (!existing || existing.interval !== currentInterval) {
+        existing?.cancel();
+        const entry = currentInterval === 0
+            ? { run: backupChat, flush: () => { }, cancel: () => { }, interval: 0 }
+            : { ...createDrainingThrottle(backupChat, currentInterval), interval: currentInterval };
+        functions.set(key, entry);
+        return entry.run;
+    }
+    return existing.run;
+}
+
+/**
+ * Writes pending chat backups and releases the directory's throttle timers.
+ * @param {string} directory The backup directory being closed
+ */
+export function flushChatBackups(directory) {
+    const functions = backupFunctions.get(directory);
+    if (!functions) return;
+    for (const [key, entry] of functions) {
+        entry.flush();
+        functions.delete(key);
+    }
+    backupFunctions.delete(directory);
 }
 
 /**
@@ -446,7 +493,7 @@ export async function refreshRecentChatIndexEntry(request, filePath, overrides =
     const name = parsed.name;
     const info = await getChatRepo().getInfo(handle, charDir, name, {
         isGroup,
-        groupId: isGroup ? (descriptor.group || name) : undefined,
+        groupId: isGroup ? name : undefined,
     });
 
     if (!info) {
@@ -538,8 +585,8 @@ export function isPathUnderDirectory(candidatePath, directoryPath) {
 }
 
 process.on('exit', () => {
-    for (const func of backupFunctions.values()) {
-        func.flush();
+    for (const directory of backupFunctions.keys()) {
+        flushChatBackups(directory);
     }
 });
 
@@ -552,8 +599,10 @@ process.on('exit', () => {
  * dir. Exported for tests in tests/storage/endpoints/.
  */
 export function _resetChatBackupThrottlesForTests() {
-    for (const func of backupFunctions.values()) {
-        try { func.cancel(); } catch { /* best-effort */ }
+    for (const functions of backupFunctions.values()) {
+        for (const entry of functions.values()) {
+            entry.cancel();
+        }
     }
     backupFunctions.clear();
 }
@@ -1340,27 +1389,6 @@ function normalizeChatStateNamespace(namespace) {
 }
 
 /**
- * Resolves a file path constrained to a base directory.
- * @param {string} baseDirectory Base directory path.
- * @param {string} requestedFileName Requested file name (possibly unsafe).
- * @returns {string} Safe resolved file path or empty string.
- */
-function resolvePathInsideDirectory(baseDirectory, requestedFileName) {
-    const base = path.resolve(String(baseDirectory || ''));
-    const safeName = sanitize(path.basename(String(requestedFileName || '').trim()));
-    if (!base || !safeName) {
-        return '';
-    }
-
-    const resolved = path.resolve(base, safeName);
-    const baseWithSep = base.endsWith(path.sep) ? base : `${base}${path.sep}`;
-    if (resolved !== base && !resolved.startsWith(baseWithSep)) {
-        return '';
-    }
-    return resolved;
-}
-
-/**
  * Gets chat state sidecar path for a chat jsonl file path and namespace.
  * @param {string} chatFilePath Chat jsonl file path.
  * @param {string} namespace State namespace.
@@ -1392,34 +1420,6 @@ function getAllChatStateSidecarPaths(chatFilePath) {
         .map(entry => entry.name)
         .filter(fileName => fileName.startsWith(prefix) && fileName.endsWith(CHAT_STATE_FILE_SUFFIX))
         .map(fileName => path.join(parsed.dir, fileName));
-}
-
-/**
- * Renames all state sidecars from one chat base name to another.
- * @param {string} sourceChatFilePath Source chat file path.
- * @param {string} targetChatFilePath Target chat file path.
- */
-function renameAllChatStateSidecars(sourceChatFilePath, targetChatFilePath) {
-    const sourceParsed = path.parse(sourceChatFilePath);
-    const targetParsed = path.parse(targetChatFilePath);
-    const sourcePrefix = `${sourceParsed.name}${CHAT_STATE_FILE_PREFIX}`;
-    const targetPrefix = `${targetParsed.name}${CHAT_STATE_FILE_PREFIX}`;
-    const sourceFiles = getAllChatStateSidecarPaths(sourceChatFilePath);
-    if (sourceFiles.length === 0) {
-        return;
-    }
-
-    for (const sourceFilePath of sourceFiles) {
-        const sourceName = path.basename(sourceFilePath);
-        const namespaceWithSuffix = sourceName.slice(sourcePrefix.length);
-        const targetName = `${targetPrefix}${namespaceWithSuffix}`;
-        const targetFilePath = path.join(targetParsed.dir, targetName);
-        if (fs.existsSync(targetFilePath)) {
-            throw new Error(`Chat state sidecar rename collision: ${targetFilePath}`);
-        }
-        fs.copyFileSync(sourceFilePath, targetFilePath);
-        fs.unlinkSync(sourceFilePath);
-    }
 }
 
 /**
@@ -2120,49 +2120,6 @@ export async function patchChatMetadataInFile({ filePath, operations = [], integ
 }
 
 /**
- * Reads chat file delta by message index.
- * @param {string} chatFilePath Full path to chat file.
- * @param {number} fromIndex Zero-based message index excluding header.
- * @param {number} limit Number of messages to return, <=0 means no limit.
- * @returns {{chat: object[], chat_metadata: object, from_index: number, next_index: number, total_messages: number, has_more: boolean}}
- */
-function getChatDataDelta(chatFilePath, fromIndex = 0, limit = 0) {
-    const chatData = getChatData(chatFilePath);
-    // getChatData may return { new_chat: true } or { corrupted: true } — coerce to array
-    if (!Array.isArray(chatData) || chatData.length === 0) {
-        return {
-            chat: [],
-            chat_metadata: {},
-            from_index: 0,
-            next_index: 0,
-            total_messages: 0,
-            has_more: false,
-        };
-    }
-
-    const safeLimit = Number(limit) || 0;
-    const header = chatData[0];
-    const messages = chatData.slice(1);
-    const numericFromIndex = Number(fromIndex) || 0;
-    const normalizedFromIndex = numericFromIndex < 0
-        ? Math.max(messages.length + numericFromIndex, 0)
-        : numericFromIndex;
-    const safeFromIndex = Math.min(Math.max(0, normalizedFromIndex), messages.length);
-    const sliced = safeLimit > 0
-        ? messages.slice(safeFromIndex, safeFromIndex + safeLimit)
-        : messages.slice(safeFromIndex);
-
-    return {
-        chat: sliced,
-        chat_metadata: header?.chat_metadata ?? {},
-        from_index: safeFromIndex,
-        next_index: safeFromIndex + sliced.length,
-        total_messages: messages.length,
-        has_more: (safeFromIndex + sliced.length) < messages.length,
-    };
-}
-
-/**
  * Tries to save the chat data to a file, performing an integrity check if required.
  * @param {Array} chatData The chat array to save.
  * @param {string} filePath Target file path for the data.
@@ -2177,7 +2134,7 @@ export async function trySaveChat(chatData, filePath, skipIntegrityCheck = false
         throw new Error('Cannot save empty chat payload.');
     }
 
-    const doIntegrityCheck = (checkIntegrity && !skipIntegrityCheck);
+    const doIntegrityCheck = (isChatIntegrityCheckEnabled() && !skipIntegrityCheck);
     const chatIntegritySlug = doIntegrityCheck ? chatData?.[0]?.chat_metadata?.integrity : undefined;
 
     if (chatIntegritySlug && !await checkChatIntegrity(filePath, chatIntegritySlug)) {
@@ -2192,7 +2149,7 @@ export async function trySaveChat(chatData, filePath, skipIntegrityCheck = false
 
     tryWriteFileSync(filePath, jsonlData);
     writeChatSyncState(filePath, { integrity: nextIntegrity, updated_at: Date.now() });
-    getBackupFunction(handle, cardName)(backupDirectory, cardName, jsonlData);
+    getBackupFunction(handle, cardName, backupDirectory)(backupDirectory, cardName, jsonlData);
     return nextIntegrity;
 }
 
@@ -2220,7 +2177,7 @@ router.post('/save', validateAvatarUrlMiddleware, async function (request, respo
         const headerInput = _.isObjectLike(chatData[0]) ? chatData[0] : createChatHeader({});
         const body = chatData.slice(1);
 
-        const doIntegrityCheck = (checkIntegrity && !force);
+        const doIntegrityCheck = (isChatIntegrityCheckEnabled() && !force);
         const slugFromHeader = doIntegrityCheck
             ? String(headerInput?.chat_metadata?.integrity ?? '').trim()
             : '';
@@ -2247,7 +2204,7 @@ router.post('/save', validateAvatarUrlMiddleware, async function (request, respo
                 chat_metadata: applyIntegrityToMetadata(headerInput.chat_metadata, integrity),
             };
             const jsonlData = [headerWithIntegrity, ...body].map(m => JSON.stringify(m)).join('\n');
-            getBackupFunction(handle, cardName)(request.user.directories.backups, cardName, jsonlData);
+            getBackupFunction(handle, cardName, request.user.directories.backups)(request.user.directories.backups, cardName, jsonlData);
         } catch (backupErr) {
             console.error('Chat backup after save failed', backupErr);
         }
@@ -2400,7 +2357,7 @@ router.post('/append', validateAvatarUrlMiddleware, async function (request, res
                     chat_metadata: applyIntegrityToMetadata(header.chat_metadata, newIntegrity),
                 };
                 const jsonlData = [headerWithIntegrity, ...cleanedMessages].map(m => JSON.stringify(m)).join('\n');
-                getBackupFunction(handle, cardName)(request.user.directories.backups, cardName, jsonlData);
+                getBackupFunction(handle, cardName, request.user.directories.backups)(request.user.directories.backups, cardName, jsonlData);
             } catch (backupErr) {
                 console.error('Chat backup after append failed', backupErr);
             }
@@ -2463,7 +2420,7 @@ router.post('/append', validateAvatarUrlMiddleware, async function (request, res
                 chat_metadata: applyIntegrityToMetadata(existing.header?.chat_metadata, newIntegrity),
             };
             const jsonlData = [headerWithIntegrity, ...mergedBody].map(m => JSON.stringify(m)).join('\n');
-            getBackupFunction(handle, cardName)(request.user.directories.backups, cardName, jsonlData);
+            getBackupFunction(handle, cardName, request.user.directories.backups)(request.user.directories.backups, cardName, jsonlData);
         } catch (backupErr) {
             console.error('Chat backup after append failed', backupErr);
         }
@@ -2582,7 +2539,7 @@ router.post('/patch', validateAvatarUrlMiddleware, async function (request, resp
                 chat_metadata: applyIntegrityToMetadata(mergedHeader.chat_metadata, newIntegrity),
             };
             const jsonlData = [headerWithIntegrity, ...patchedMessages].map(m => JSON.stringify(m)).join('\n');
-            getBackupFunction(handle, cardName)(request.user.directories.backups, cardName, jsonlData);
+            getBackupFunction(handle, cardName, request.user.directories.backups)(request.user.directories.backups, cardName, jsonlData);
         } catch (backupErr) {
             console.error('Chat backup after patch failed', backupErr);
         }
@@ -2717,7 +2674,7 @@ router.post('/meta/patch', validateAvatarUrlMiddleware, async function (request,
                     chat_metadata: applyIntegrityToMetadata(newHeader.chat_metadata, saved.integrity),
                 };
                 const jsonlData = [headerWithIntegrity].map(m => JSON.stringify(m)).join('\n');
-                getBackupFunction(handle, cardName)(request.user.directories.backups, cardName, jsonlData);
+                getBackupFunction(handle, cardName, request.user.directories.backups)(request.user.directories.backups, cardName, jsonlData);
             } catch (backupErr) {
                 console.error('Chat backup after meta/patch failed', backupErr);
             }
@@ -2751,7 +2708,7 @@ router.post('/meta/patch', validateAvatarUrlMiddleware, async function (request,
                 chat_metadata: applyIntegrityToMetadata(newHeader.chat_metadata, result.integrity),
             };
             const jsonlData = [headerWithIntegrity, ...(existing.body ?? [])].map(m => JSON.stringify(m)).join('\n');
-            getBackupFunction(handle, cardName)(request.user.directories.backups, cardName, jsonlData);
+            getBackupFunction(handle, cardName, request.user.directories.backups)(request.user.directories.backups, cardName, jsonlData);
         } catch (backupErr) {
             console.error('Chat backup after meta/patch failed', backupErr);
         }
@@ -2847,57 +2804,60 @@ router.post('/get', validateAvatarUrlMiddleware, async function (request, respon
     }
 });
 
-router.post('/get-delta', validateAvatarUrlMiddleware, async function (request, response) {
+function chatStateTargetFromQuery(query) {
+    const isGroupValue = String(query?.is_group ?? '');
+    if (isGroupValue !== 'true' && isGroupValue !== 'false') {
+        return null;
+    }
+    return {
+        is_group: isGroupValue === 'true',
+        id: query?.id,
+        avatar_url: query?.avatar_url,
+        file_name: query?.file_name,
+        char_name: query?.char_name,
+    };
+}
+
+router.get('/state/get', async function (request, response) {
+    const target = chatStateTargetFromQuery(request.query);
+    const repoKey = target ? resolveChatStateRepoKey(request, target) : null;
+    const namespace = normalizeChatStateNamespace(request.query?.namespace);
+    const resource = `chat-state:${target?.is_group ? 'group' : 'chat'}:${target?.is_group ? target?.id : `${target?.avatar_url}:${target?.file_name}`}:${namespace}`;
+    if (!repoKey) {
+        return sendResourceReadError(response, {
+            code: 'invalid_args',
+            resource,
+            detail: 'Expected a valid chat state target.',
+            status: 400,
+        });
+    }
+    if (!namespace) {
+        return sendResourceReadError(response, {
+            code: 'invalid_args',
+            resource,
+            detail: 'Expected a state namespace.',
+            status: 400,
+        });
+    }
     try {
-        const dirName = String(request.body.avatar_url).replace('.png', '');
-        if (!request.body.file_name) {
-            return response.send({
-                chat: [],
-                chat_metadata: {},
-                from_index: 0,
-                next_index: 0,
-                total_messages: 0,
-                has_more: false,
-            });
-        }
-
-        const fromIndex = Number(request.body.from_index) || 0;
-        const limit = Number(request.body.limit) || 0;
-        const handle = request.user.profile.handle;
-        const chat = await getChatRepo().get(handle, dirName, stripJsonlExt(request.body.file_name));
-        if (chat == null) {
-            return response.send({
-                chat: [],
-                chat_metadata: {},
-                from_index: 0,
-                next_index: 0,
-                total_messages: 0,
-                has_more: false,
-            });
-        }
-
-        const body = Array.isArray(chat.body) ? chat.body : [];
-        const total = body.length;
-        const start = Math.max(0, Math.min(fromIndex, total));
-        const end = limit > 0 ? Math.min(start + limit, total) : total;
-        const slice = body.slice(start, end);
-        return response.send({
-            chat: slice,
-            chat_metadata: chat.header?.chat_metadata ?? {},
-            from_index: start,
-            next_index: end,
-            total_messages: total,
-            has_more: end < total,
+        const data = await getChatRepo().getState(
+            repoKey.handle,
+            repoKey.charDir,
+            repoKey.name,
+            namespace,
+            { isGroup: repoKey.isGroup, groupId: repoKey.groupId },
+        );
+        return sendJsonResource(request, response, {
+            resource,
+            value: { ok: true, data },
         });
     } catch (error) {
-        console.error(error);
-        return response.send({
-            chat: [],
-            chat_metadata: {},
-            from_index: 0,
-            next_index: 0,
-            total_messages: 0,
-            has_more: false,
+        console.error('Error reading chat state sidecar:', error);
+        return sendResourceReadError(response, {
+            code: 'read_failed',
+            resource,
+            detail: 'Failed to read chat state.',
+            status: 500,
         });
     }
 });
@@ -3015,7 +2975,7 @@ router.post('/state/patch', async function (request, response) {
                 const backupName = repoKey.isGroup ? repoKey.groupId : (repoKey.charDir ?? '');
                 if (backupName) {
                     const jsonlData = [headerWithIntegrity, ...(chatDoc.body ?? [])].map(m => JSON.stringify(m)).join('\n');
-                    getBackupFunction(repoKey.handle, backupName)(request.user.directories.backups, backupName, jsonlData);
+                    getBackupFunction(repoKey.handle, backupName, request.user.directories.backups)(request.user.directories.backups, backupName, jsonlData);
                 }
             }
         } catch (backupErr) {
@@ -3062,10 +3022,28 @@ router.post('/state/delete', async function (request, response) {
     }
 });
 
+// Reasons the rename route reports to the client. The frontend turns them into
+// a visible explanation instead of a blanket "not renamed" popup, so each
+// refusal at this route must name its cause.
+const RENAME_CONFLICT_REASONS = {
+    rename_target_exists: 'target_name_exists',
+    rename_source_changed: 'source_changed',
+};
+
+/**
+ * Maps a storage ConflictError code onto the rename reason vocabulary.
+ * Unknown codes pass through so the client can still print them verbatim.
+ * @param {string} code
+ * @returns {string}
+ */
+function chatRenameConflictReason(code) {
+    return RENAME_CONFLICT_REASONS[code] || String(code || 'conflict');
+}
+
 router.post('/rename', validateAvatarUrlMiddleware, async function (request, response) {
     try {
         if (!request.body || !request.body.original_file || !request.body.renamed_file) {
-            return response.sendStatus(400);
+            return response.status(400).send({ error: 'invalid_request' });
         }
 
         const handle = request.user.profile.handle;
@@ -3075,12 +3053,12 @@ router.post('/rename', validateAvatarUrlMiddleware, async function (request, res
             ? request.user.directories.groupChats
             : path.join(request.user.directories.chats, charDir);
         if (!isGroup && !isPathUnderParent(request.user.directories.chats, pathToFolder)) {
-            return response.sendStatus(400);
+            return response.status(400).send({ error: 'invalid_request' });
         }
         const originalBase = stripJsonlExt(String(request.body.original_file));
         const renamedBase = stripJsonlExt(String(request.body.renamed_file));
         if (!originalBase || !renamedBase) {
-            return response.sendStatus(400);
+            return response.status(400).send({ error: 'invalid_name' });
         }
         const safeOriginal = sanitize(`${originalBase}.jsonl`);
         const safeRenamed = sanitize(`${renamedBase}.jsonl`);
@@ -3103,30 +3081,29 @@ router.post('/rename', validateAvatarUrlMiddleware, async function (request, res
         // chats only the (charDir, name) pair matters.
         const repo = getChatRepo();
         const groupId = isGroup ? oldName : undefined;
-        const existing = await repo.get(handle, charDir, oldName, { isGroup, groupId });
-        if (existing == null) {
+        const existing = await repo.exists(handle, charDir, oldName, { isGroup, groupId });
+        if (!existing) {
             console.error(`/rename: chat not found in Repo: charDir=${charDir} name=${oldName} isGroup=${isGroup}`);
-            return response.status(400).send({ error: true });
+            return response.status(400).send({ error: 'chat_not_found' });
         }
         const newGroupId = isGroup ? newName : undefined;
-        const collision = await repo.get(handle, charDir, newName, { isGroup, groupId: newGroupId });
-        if (collision != null) {
+        const collision = await repo.exists(handle, charDir, newName, { isGroup, groupId: newGroupId });
+        if (collision) {
             console.error(`/rename: destination already exists: charDir=${charDir} name=${newName}`);
-            return response.status(400).send({ error: true });
+            return response.status(400).send({ error: 'target_name_exists' });
         }
 
         try {
             await repo.rename(handle, charDir, oldName, newName, { isGroup, groupId });
         } catch (err) {
             if (err instanceof NotFoundError) {
-                return response.status(400).send({ error: true });
+                return response.status(400).send({ error: 'chat_not_found' });
             }
             if (err instanceof ConflictError) {
-                return response.status(409).send({ error: err.code });
+                return response.status(409).send({ error: chatRenameConflictReason(err.code) });
             }
             throw err;
         }
-        renameAllChatStateSidecars(pathToOriginalFile, pathToRenamedFile);
         await deleteRecentChatIndexEntry(request, pathToOriginalFile);
         await refreshRecentChatIndexEntry(request, pathToRenamedFile, {
             avatar: isGroup ? '' : String(request.body.avatar_url || ''),
@@ -3137,7 +3114,10 @@ router.post('/rename', validateAvatarUrlMiddleware, async function (request, res
         return response.send({ ok: true, sanitizedFileName });
     } catch (error) {
         console.error('Error renaming chat file:', error);
-        return response.status(500).send({ error: true });
+        if (error instanceof StorageReadOnlyError) {
+            return response.status(503).send({ error: 'storage_read_only', message: error.message });
+        }
+        return response.status(500).send({ error: 'write_failed', detail: String(error?.message || error || '') });
     }
 });
 
@@ -3411,60 +3391,31 @@ router.post('/import', validateAvatarUrlMiddleware, async function (request, res
 });
 
 router.post('/group/get', async (request, response) => {
-    if (!request.body || !request.body.id) {
-        return response.sendStatus(400);
-    }
+    try {
+        if (!request.body || !request.body.id) {
+            return response.sendStatus(400);
+        }
 
-    const id = stripJsonlExt(String(request.body.id));
-    const handle = request.user.profile.handle;
-    const chat = await getChatRepo().get(handle, '', id, { isGroup: true, groupId: id });
-    if (chat == null) {
-        // Match legacy /group/get behavior: return empty array for missing chats.
-        return response.send([]);
+        const id = stripJsonlExt(String(request.body.id));
+        const handle = request.user.profile.handle;
+        const chat = await getChatRepo().get(handle, '', id, { isGroup: true, groupId: id });
+        if (chat == null) {
+            // Match legacy /group/get behavior: return empty array for missing chats.
+            return response.send([]);
+        }
+        // Reconstruct the legacy "header + messages" array shape from the Repo.
+        const headerWithIntegrity = {
+            ...(chat.header ?? {}),
+            chat_metadata: {
+                ...(chat.header?.chat_metadata ?? {}),
+                integrity: chat.integrity,
+            },
+        };
+        return response.send([headerWithIntegrity, ...(chat.body ?? [])]);
+    } catch (error) {
+        console.error(error);
+        return response.status(500).send({ corrupted: true });
     }
-    // Reconstruct the legacy "header + messages" array shape from the Repo.
-    const headerWithIntegrity = {
-        ...(chat.header ?? {}),
-        chat_metadata: {
-            ...(chat.header?.chat_metadata ?? {}),
-            integrity: chat.integrity,
-        },
-    };
-    return response.send([headerWithIntegrity, ...(chat.body ?? [])]);
-});
-
-router.post('/group/get-delta', async (request, response) => {
-    if (!request.body || !request.body.id) {
-        return response.sendStatus(400);
-    }
-
-    const id = stripJsonlExt(String(request.body.id));
-    const fromIndex = Number(request.body.from_index) || 0;
-    const limit = Number(request.body.limit) || 0;
-    const handle = request.user.profile.handle;
-    const chat = await getChatRepo().get(handle, '', id, { isGroup: true, groupId: id });
-    if (chat == null) {
-        return response.send({
-            chat: [],
-            chat_metadata: {},
-            from_index: 0,
-            next_index: 0,
-            total_messages: 0,
-            has_more: false,
-        });
-    }
-    const body = Array.isArray(chat.body) ? chat.body : [];
-    const total = body.length;
-    const start = Math.max(0, Math.min(fromIndex, total));
-    const end = limit > 0 ? Math.min(start + limit, total) : total;
-    return response.send({
-        chat: body.slice(start, end),
-        chat_metadata: chat.header?.chat_metadata ?? {},
-        from_index: start,
-        next_index: end,
-        total_messages: total,
-        has_more: end < total,
-    });
 });
 
 router.post('/group/info', async (request, response) => {
@@ -3704,8 +3655,7 @@ router.post('/group/split', async (request, response) => {
         // no-op. Partial writes that made it onto disk above still need to
         // appear in the group definition.
         if (partialWrites.length > 0) {
-            try { await appendChatNamesToGroup(handle, id, partialWrites); }
-            catch (e) { console.error('POST /group/split appendChatNamesToGroup', e); }
+            try { await appendChatNamesToGroup(handle, id, partialWrites); } catch (e) { console.error('POST /group/split appendChatNamesToGroup', e); }
         }
         return response.send({ ok: true, new_chats: newChats });
     } catch (err) {
@@ -3760,7 +3710,7 @@ router.post('/group/append', async function (request, response) {
                         chat_metadata: applyIntegrityToMetadata(chatDoc.header?.chat_metadata, chatDoc.integrity),
                     };
                     const jsonlData = [headerWithIntegrity, ...(chatDoc.body ?? [])].map(m => JSON.stringify(m)).join('\n');
-                    getBackupFunction(handle, id)(request.user.directories.backups, id, jsonlData);
+                    getBackupFunction(handle, id, request.user.directories.backups)(request.user.directories.backups, id, jsonlData);
                 }
             } catch (backupErr) {
                 console.error('Chat backup after group/append failed', backupErr);
@@ -3825,7 +3775,15 @@ router.post('/group/patch', async function (request, response) {
                 ...(docSeed.header.chat_metadata ?? {}),
                 ...chatMetadata,
             };
-            const patched = applyJsonPatch(docSeed, operations, true, false).newDocument;
+            // The group editor sends message-array-relative pointers, like the
+            // character editor. Keep accepting the older document-relative
+            // /body and /header pointers used by existing API clients.
+            const messagePatch = operations.every(operation => typeof operation?.path === 'string'
+                && (operation.path === '' || /^\/(?:0|[1-9]\d*|-)(?:\/|$)/.test(operation.path)));
+            const patched = messagePatch
+                ? { ...docSeed, body: applyJsonPatch(docSeed.body, buildIdempotentMessagePatchOperations(docSeed.body, operations), true, false).newDocument }
+                : applyJsonPatch(docSeed, operations, true, false).newDocument;
+            if (!Array.isArray(patched.body)) throw new Error('Message patch must produce an array root.');
             const saved = await repo.save(handle, '', id, patched.header, patched.body, existing.integrity,
                 { isGroup: true, groupId: id });
 
@@ -3835,7 +3793,7 @@ router.post('/group/patch', async function (request, response) {
                     chat_metadata: applyIntegrityToMetadata(patched.header?.chat_metadata, saved.integrity),
                 };
                 const jsonlData = [headerWithIntegrity, ...(patched.body ?? [])].map(m => JSON.stringify(m)).join('\n');
-                getBackupFunction(handle, id)(request.user.directories.backups, id, jsonlData);
+                getBackupFunction(handle, id, request.user.directories.backups)(request.user.directories.backups, id, jsonlData);
             } catch (backupErr) {
                 console.error('Chat backup after group/patch failed', backupErr);
             }
@@ -3970,7 +3928,7 @@ router.post('/group/meta/patch', async function (request, response) {
                     chat_metadata: applyIntegrityToMetadata(newHeader.chat_metadata, saved.integrity),
                 };
                 const jsonlData = [headerWithIntegrity].map(m => JSON.stringify(m)).join('\n');
-                getBackupFunction(handle, id)(request.user.directories.backups, id, jsonlData);
+                getBackupFunction(handle, id, request.user.directories.backups)(request.user.directories.backups, id, jsonlData);
             } catch (backupErr) {
                 console.error('Chat backup after group/meta/patch failed', backupErr);
             }
@@ -3996,7 +3954,7 @@ router.post('/group/meta/patch', async function (request, response) {
                 chat_metadata: applyIntegrityToMetadata(newHeader.chat_metadata, result.integrity),
             };
             const jsonlData = [headerWithIntegrity, ...(existing.body ?? [])].map(m => JSON.stringify(m)).join('\n');
-            getBackupFunction(handle, id)(request.user.directories.backups, id, jsonlData);
+            getBackupFunction(handle, id, request.user.directories.backups)(request.user.directories.backups, id, jsonlData);
         } catch (backupErr) {
             console.error('Chat backup after group/meta/patch failed', backupErr);
         }

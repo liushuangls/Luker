@@ -34,21 +34,23 @@ console.log(result.assistantText);
 ```ts
 context.generateTask({
     taskMessages: Array<{role, content, ...}>,   // 必填:system / user / assistant / tool 消息
-    includeCharacterCard?: boolean = true,        // 是否在 envelope 中带上角色卡
+    includeCharacterCard?: boolean = true,        // 是否在提示词结构中带上角色卡
     worldInfoSource?: 'none' | 'task' | 'chat' | 'custom' = 'none',
     customWorldInfoMessages?: Array | null = null, // worldInfoSource 为 'custom' 时必填
     runtimeWorldInfo?: object | null = null,      // 已预解析的快照,会跳过激活流程
     forceWorldInfoResimulate?: boolean = false,
     worldInfoType?: string = 'quiet',
+    postActivationHook?: (snapshot: object) => object | null, // 注入前修改激活后的世界书快照
     apiPresetName?: string = '',                  // 连接配置名(例如 'claude')
     llmPresetName?: string = '',                  // chat completion preset 名(例如 'low-temp')
     tools?: Array | null = null,                  // OpenAI 风格的工具定义
-    toolChoice?: 'auto' | 'none' | object = 'auto',
+    toolChoice?: 'auto' | 'required' | 'none' | object = 'auto',
     jsonSchema?: object | null = null,            // 结构化输出模式(与 tools 互斥)
-    functionCallMode?: 'auto' | 'native' | 'prompt_xml' | 'prompt_json' = 'auto',
+    functionCallMode?: 'auto' | 'native' | 'prompt_xml' = 'auto',
     functionCallOptions?: object | null = null,   // 例如 { protocolStyle, requiredFunctionName }
     abortSignal?: AbortSignal | null = null,
     substituteMacros?: boolean = true,            // 解析 taskMessages.content 中的 {{...}};编辑器类流程需关闭
+    activity?: boolean | object = true,           // 默认附带全局隐式活动租约;传 false 退出或传对象覆盖配置
 }): Promise<{
     assistantText: string,
     toolCalls: Array<{ name, args, raw }>,
@@ -60,6 +62,8 @@ context.generateTask({
 }>
 ```
 
+`assistantText` 在 `generateTask` resolve 之前会经过正则处理：带 `pluginLanes: ['reply']` 的规则会在归一化之后就改写返回的文本。详见[正则规则作用范围](/zh-CN/features/regex-scope)。
+
 ### `worldInfoSource` 模式
 
 | 取值 | 含义 |
@@ -70,6 +74,8 @@ context.generateTask({
 | `'custom'` | 基于你显式提供的 `customWorldInfoMessages` 激活。 |
 
 如果已经有解析好的 WI 快照（例如重试循环中缓存了一份），直接传 `runtimeWorldInfo` 并把 `worldInfoSource` 设成 `'none'`，可以跳过重复激活。
+
+`postActivationHook` 在世界书激活后、提示词组装前执行。它接收归一化后的快照（`worldInfoBeforeEntries`、`worldInfoAfterEntries`、`worldInfoDepth` 等字段），返回要注入的版本。`runtimeWorldInfo` 短路解析时不会执行该钩子。
 
 ### 宏替换
 
@@ -138,10 +144,9 @@ functionCallOptions: { requiredFunctionName: 'my_fn' },
 
 | 模式 | 何时选用 |
 |------|----------|
-| `'auto'`（默认） | 由运行时根据当前连接配置自动决定。 |
+| `'auto'`（默认） | 遵循解析后连接配置的纯文本函数调用设置（提供 `apiPresetName` 时按对应配置，否则遵循当前连接；开启时使用 `'prompt_xml'`，否则使用 `'native'`）。 |
 | `'native'` | 强制使用原生工具调用（例如 OpenAI tools / Anthropic tool_use）。 |
-| `'prompt_xml'` | 把工具定义嵌入 system prompt 作为 XML —— 适合不支持原生工具调用的模型。 |
-| `'prompt_json'` | 把工具定义作为 JSON 嵌入 prompt。 |
+| `'prompt_xml'` | 强制使用纯文本 XML 工具调用，将工具定义嵌入 system prompt —— 适合不支持原生工具调用的模型。 |
 
 ### 结构化输出 （JSON Schema）
 
@@ -197,6 +202,7 @@ try {
 | `rate_limit` | 触发限流（429）。 |
 | `invalid_input` | 选项不合法（例如同时传了 `tools` 和 `jsonSchema`，或 `worldInfoSource:'custom'` 但未传 `customWorldInfoMessages`）。 |
 | `unsupported_api` | 解析出的请求 API 在运行时不支持。 |
+| `capability_conflict` | 不可重试的服务商或模型能力冲突（例如所解析模型不支持当前参数或功能组合，或发送方返回了 `nonRetryable` 错误）；同时设置 `error.nonRetryable = true`，并在存在时保留 `error.status`。 |
 | `stream_unavailable` | 解析后的请求 API 不支持通过 `generateTaskStream` 流式输出（kobold / koboldhorde / novel / textgenerationwebui）。 |
 | `tool_call_parse` | 模型返回的 tool call `arguments` 无法 `JSON.parse`。 |
 | `json_schema_violation` | `jsonSchema` 模式校验失败。 |
@@ -249,7 +255,7 @@ return {
 
 ### 流式响应
 
-`generateTask` 不管走哪种传输均返回终态结果。如果交互式场景需要在模型生成过程中实时渲染 token，请使用 `context.generateTaskStream`——它返回一对 split-stream：一个用于消费 delta 增量的 `AsyncIterable`，以及一个 `Promise` 拿到与 `generateTask` 相同形态的终态结果。它始终走 OpenAI 族的流式 sender，不再读预设的 `stream_openai` 字段，因为"消费 chunk"本身就是调用方明确表达的诉求。
+`generateTask` 不管走哪种传输均返回终态结果。如果交互式场景需要在模型生成过程中实时渲染 token，请使用 `context.generateTaskStream`——它返回一对 split-stream：一个用于消费 delta 增量的 `AsyncIterable`，以及一个 `Promise` 拿到与 `generateTask` 相同形态的终态结果。它始终走 OpenAI 族的流式 sender，不读取预设的 `stream_openai` 字段，因为「消费 chunk」本身就是调用方明确表达的诉求。
 
 ```js
 const { stream, result } = context.generateTaskStream({
@@ -303,6 +309,16 @@ type StreamChunk =
 #### 不消费 stream 的情况
 
 直接 `await result` 也是合法的。在任何消费方挂接之前到达的增量会被丢弃（不为延迟消费缓存），但内部累加器仍会构造出完整的终态 `result`。当你只想拿响应形态、不需要逐 token 渲染时使用这种模式。
+
+### 后台活动保护
+
+`generateTask` 与 `generateTaskStream` 均接受 `activity` 选项，默认为 `true`：
+
+- **`true`（默认）** —— 自动申请一条全局隐式活动租约，字段为 `source: 'core:generate-task'`、`scope: 'global'`、`ambient: true`、`guardUnload: true`、`keepAlive: true`，在请求进行期间维持浏览器离开页面提醒与移动端后台保活，但不触发应用内切换聊天确认。
+- **`false`** —— 本次调用不自动申请活动租约。
+- **纯对象** —— 覆盖默认租约选项中的任意字段：`source`、`label`、`scope`、`guardUnload`、`guardChatSwitch`、`keepAlive`、`ambient`、`onCancel`。若传入 `scope: 'chat'`，同时会纳入应用内切换聊天确认保护。
+
+对于 `generateTaskStream`，租约从调用开始持续持有，直至终态 `result` 解决或拒绝为止。详见[插件集成 → 后台活动保护](/zh-CN/development/extension-api/plugin-integration#后台活动保护)。
 
 ## 消息接管
 
@@ -451,7 +467,7 @@ context.unregisterFunctionTool('my_plugin_tool');
 
 ## 底层参考
 
-下面这些是 `generateTask` 背后的底层原语。除非你的场景 `generateTask` 真的覆盖不了 —— 例如需要流式响应、需要在重试间改写请求、要接非标准管道 —— 否则不建议直接调用。
+下面这些是 `generateTask` 背后的底层原语。除非你的场景 `generateTask` 真的覆盖不了 —— 例如需要在重试间改写请求或接入非标准管道 —— 否则不建议直接调用。
 
 ### 连接配置 （Connection Profile） 解析
 
@@ -469,7 +485,7 @@ context.connectionProfiles.list(): ConnectionProfile[]
 
 ### sendOpenAIRequest
 
-底层 LLM dispatcher。`generateTask` 内部对 OpenAI 家族的请求会调用它，前提是 envelope 组装、世界书激活、profile 解析已经在外层完成。
+底层 LLM dispatcher。`generateTask` 内部对 OpenAI 家族的请求会调用它，前提是 提示词组装、世界书激活、profile 解析已经在外层完成。
 
 ```js
 import { sendOpenAIRequest } from '../../../openai.js';
@@ -496,7 +512,7 @@ const result = await sendOpenAIRequest('quiet', messages, signal, {
 
 ### buildPresetAwarePromptMessages
 
-只做 envelope 组装，不发请求。适合需要**预览**组装结果但不实际发送的场景（例如「展示将要发送的 prompt」工具）。
+只做 提示词组装，不发请求。适合需要**预览**组装结果但不实际发送的场景（例如「展示将要发送的 prompt」工具）。
 
 ```js
 const messages = context.buildPresetAwarePromptMessages({
@@ -532,14 +548,15 @@ generateRaw(params: {
     llmPresetName?: string,
     apiPresetName?: string,
     apiSettingsOverride?: object | null,
+    activity?: boolean | object,
 }): Promise<string>
 ```
 
-把字面量 `prompt` 直接发给当前后端，不涉及聊天历史、世界书、角色卡或扩展 prompt。返回经过后处理的响应文本。适合工具类调用——拟标题、分类、改写——这种你想完全控制输入的场景。
+把字面量 `prompt` 直接发给当前后端，不涉及聊天历史、世界书、角色卡或扩展 prompt。返回经过后处理的响应文本。适合工具类调用——拟标题、分类、改写——这种你想完全控制输入的场景。`activity` 默认为 `true`，即 `source: 'core:generate-raw'` 的全局隐式租约；传 `false` 可退出，或传入租约选项对象覆盖配置。
 
 ### generateRawData
 
-参数与 `generateRaw` 相同，但返回原始 API 响应对象而非后处理后的字符串。当你需要 `generateRaw` 折叠掉的 `reasoning` 之类字段时用。
+参数与 `generateRaw` 相同且同样支持 `activity`，但返回原始 API 响应对象而非后处理后的字符串。当你需要 `generateRaw` 折叠掉的 `reasoning` 之类字段时使用。
 
 ### generateQuietPrompt
 
@@ -622,24 +639,36 @@ context.streamingProcessor: StreamingProcessor | null
 
 ```ts
 ChatCompletionService.createRequestData(custom: object): object
-ChatCompletionService.sendRequest(data: object, extractData?: boolean, signal?: AbortSignal): Promise<{ content, reasoning } | object | AsyncGenerator>
-ChatCompletionService.processRequest(requestData: object, options: object, extractData?: boolean, signal?: AbortSignal): Promise<...>
+ChatCompletionService.sendRequest(
+    data: object,
+    extractData?: boolean,
+    signal?: AbortSignal,
+    requestOptions?: { activity?: boolean | object },
+): Promise<{ content, reasoning } | object | (() => AsyncGenerator)>
+ChatCompletionService.processRequest(
+    requestData: object,
+    options: { presetName?: string, activity?: boolean | object },
+    extractData?: boolean,
+    signal?: AbortSignal,
+): Promise<...>
 ```
 
 封装 `/api/backends/chat-completions/generate` 端点。`processRequest` 通过 `getPresetManager('openai')` 增加了具名预设的应用。
 
 非流式返回 `{ content, reasoning }`（`extractData: false` 时返回原始 JSON）。流式返回一个产出 `{ text, swipes, state }` 的异步 generator 工厂。
 
+`sendRequest` 通过第 4 个参数 `requestOptions`、`processRequest` 通过 `options.activity` 均默认附带 `source: 'core:custom-request'` 的全局隐式租约，且该参数绝不会序列化进请求体；传入 `false` 可退出，传入对象可覆盖租约字段。流式请求采用两阶段租约：第一阶段在 `sendRequest` 建立 SSE 连接期间持有租约；第二阶段仅在调用并迭代返回的异步 generator 工厂时才申请租约并在 `finally` 中释放，未调用的流式工厂不会泄漏租约。
+
 ### TextCompletionService
 
 ```ts
 TextCompletionService.createRequestData({ stream, prompt, ... }): object
-TextCompletionService.sendRequest(data, extractData?, signal?): Promise<...>
+TextCompletionService.sendRequest(data, extractData?, signal?, requestOptions?): Promise<...>
 TextCompletionService.constructPrompt(prompt: ChatMessage[], instructPreset, instructSettings): string
 TextCompletionService.processRequest(requestData, options, extractData?, signal?): Promise<...>
 ```
 
-`ChatCompletionService` 的 text-completion 后端版本。`constructPrompt` 把消息数组格式化成单一的 instruct 格式字符串。
+`ChatCompletionService` 的 text-completion 后端版本，具备相同的第 4 参数 `requestOptions.activity`（不进入请求体）、`processRequest` 的 `options.activity` 以及两阶段流式租约行为。`constructPrompt` 把消息数组格式化成单一的 instruct 格式字符串。
 
 ### ConnectionManagerRequestService
 
@@ -676,7 +705,7 @@ console.log(result.content);
 ```
 
 ::: tip generateTask vs Service 类
-`generateTask` 一次调用涵盖 profile 解析 + envelope 组装 + WI 激活 + 家族分发。只有当你需要显式控制消息构建（例如裸 text-completion 字符串）或想完全绕开 envelope / WI 时才用 Service 类。
+`generateTask` 一次调用涵盖 profile 解析 + 提示词组装 + WI 激活 + 家族分发。只有当你需要显式控制消息构建（例如裸 text-completion 字符串）或想完全绕开提示词结构 / WI 时才用 Service 类。
 :::
 
 ## 响应辅助函数

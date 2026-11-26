@@ -169,4 +169,58 @@ describe('dispatchXai', () => {
         const errs = ctx._emitted.filter(e => e.kind === 'error');
         expect(errs.length).toBeGreaterThan(0);
     });
+
+    describe('reasoning_effort mapping', () => {
+        function wireBody(ctx) {
+            return JSON.parse(ctx.fetch.mock.calls[0][1].body);
+        }
+
+        test('off and auto omit reasoning_effort', async () => {
+            for (const effort of ['off', 'auto']) {
+                const ctx = fakeCtx({ body: { model: 'grok-3-mini', reasoning_effort: effort } });
+                await dispatchXai(ctx);
+                expect(wireBody(ctx).reasoning_effort).toBeUndefined();
+            }
+        });
+
+        test('omits reasoning_effort on models that reject it (grok-2, grok-3, grok-4)', async () => {
+            for (const model of ['grok-2-latest', 'grok-3', 'grok-4', 'grok-4-fast']) {
+                const ctx = fakeCtx({ body: { model, reasoning_effort: 'high' } });
+                await dispatchXai(ctx);
+                expect(wireBody(ctx).reasoning_effort).toBeUndefined();
+            }
+        });
+
+        test('low maps to low on supported reasoning models', async () => {
+            const ctx = fakeCtx({ body: { model: 'grok-3-mini', reasoning_effort: 'low' } });
+            await dispatchXai(ctx);
+            expect(wireBody(ctx).reasoning_effort).toBe('low');
+        });
+
+        test('high and xhigh pass through on supported reasoning models', async () => {
+            for (const effort of ['high', 'xhigh']) {
+                const ctx = fakeCtx({ body: { model: 'grok-4.5', reasoning_effort: effort } });
+                await dispatchXai(ctx);
+                expect(wireBody(ctx).reasoning_effort).toBe(effort);
+            }
+        });
+
+        test('medium passes through on supported reasoning models', async () => {
+            const ctx = fakeCtx({ body: { model: 'grok-4.5', reasoning_effort: 'medium' } });
+            await dispatchXai(ctx);
+            expect(wireBody(ctx).reasoning_effort).toBe('medium');
+        });
+
+        test('minimal falls back to low on supported reasoning models', async () => {
+            const ctx = fakeCtx({ body: { model: 'grok-3-mini', reasoning_effort: 'minimal' } });
+            await dispatchXai(ctx);
+            expect(wireBody(ctx).reasoning_effort).toBe('low');
+        });
+
+        test('max falls back to xhigh on supported reasoning models', async () => {
+            const ctx = fakeCtx({ body: { model: 'grok-4.5', reasoning_effort: 'max' } });
+            await dispatchXai(ctx);
+            expect(wireBody(ctx).reasoning_effort).toBe('xhigh');
+        });
+    });
 });

@@ -24,13 +24,13 @@ describe('applyJsonPatch', () => {
         expect(applyJsonPatch({ xs: [10, 20, 30] }, [{ op: 'remove', path: '/xs/1' }]))
             .toEqual({ xs: [10, 30] });
     });
-    test('test op succeeds when value matches', () => {
+    test('op succeeds when value matches', () => {
         expect(applyJsonPatch({ a: 1 }, [
             { op: 'test', path: '/a', value: 1 },
             { op: 'replace', path: '/a', value: 2 },
         ])).toEqual({ a: 2 });
     });
-    test('test op throws when value mismatches', () => {
+    test('op throws when value mismatches', () => {
         expect(() => applyJsonPatch({ a: 1 }, [{ op: 'test', path: '/a', value: 99 }]))
             .toThrow(/json patch test failed/);
     });
@@ -44,6 +44,19 @@ describe('applyJsonPatch', () => {
             { op: 'replace', path: '/c~0d', value: 8 },
         ])).toEqual({ 'a/b': 9, 'c~d': 8 });
     });
+    test('allows replacing an existing own property named prototype', () => {
+        expect(applyJsonPatch({ data: { prototype: 'old' } }, [
+            { op: 'replace', path: '/data/prototype', value: 'new' },
+        ])).toEqual({ data: { prototype: 'new' } });
+    });
+
+    test('rejects prototype-polluting path segments', () => {
+        expect(() => applyJsonPatch({ data: {} }, [
+            { op: 'add', path: '/data/__proto__/polluted', value: true },
+        ])).toThrow(/unsupported json patch op/);
+        expect({}.polluted).toBeUndefined();
+    });
+
     test('unsupported op throws', () => {
         expect(() => applyJsonPatch({}, [{ op: 'move', path: '/a', from: '/b' }]))
             .toThrow(/unsupported json patch op/);
@@ -70,7 +83,7 @@ describe('applyJsonPatch', () => {
         expect(input).toEqual({ a: { b: 1 } });
     });
 
-    test('test failure throws PatchTestFailedError', () => {
+    test('failure throws PatchTestFailedError', () => {
         expect(() => applyJsonPatch({ a: 1 }, [{ op: 'test', path: '/a', value: 99 }]))
             .toThrow(PatchTestFailedError);
     });
@@ -105,5 +118,57 @@ describe('applyJsonPatch', () => {
             expect(err).toBeInstanceOf(UnsupportedPatchOpError);
             expect(err.op).toBe('move');
         }
+    });
+
+    test('root pointer replace and add replace the whole document with a deep clone', () => {
+        const nextReplace = { whole: { nested: 1 } };
+        const replaced = applyJsonPatch({ a: 1 }, [{ op: 'replace', path: '', value: nextReplace }]);
+        expect(replaced).toEqual({ whole: { nested: 1 } });
+        nextReplace.whole.nested = 99;
+        expect(replaced).toEqual({ whole: { nested: 1 } });
+
+        const added = applyJsonPatch({ a: 1 }, [
+            { op: 'add', path: '', value: { fresh: true } },
+            { op: 'add', path: '/extra', value: 2 },
+        ]);
+        expect(added).toEqual({ fresh: true, extra: 2 });
+    });
+
+    test('root pointer test verifies the whole document', () => {
+        expect(applyJsonPatch({ a: 1, b: 2 }, [
+            { op: 'test', path: '', value: { a: 1, b: 2 } },
+            { op: 'replace', path: '/a', value: 3 },
+        ])).toEqual({ a: 3, b: 2 });
+
+        expect(() => applyJsonPatch({ a: 1 }, [
+            { op: 'test', path: '', value: { a: 2 } },
+        ])).toThrow(PatchTestFailedError);
+    });
+
+    test('root pointer remove throws UnsupportedPatchOpError', () => {
+        let caught;
+        try {
+            applyJsonPatch({ a: 1 }, [{ op: 'remove', path: '' }]);
+        } catch (err) {
+            caught = err;
+        }
+        expect(caught).toBeInstanceOf(UnsupportedPatchOpError);
+        expect(caught.op).toBe('remove');
+    });
+
+    test('root pointer replace or add with non-plain-object value throws UnsupportedPatchOpError immediately', () => {
+        for (const badValue of [null, [1, 2, 3], 'scalar', 42, undefined]) {
+            expect(() => applyJsonPatch({ a: 1 }, [{ op: 'replace', path: '', value: badValue }]))
+                .toThrow(UnsupportedPatchOpError);
+            expect(() => applyJsonPatch({ a: 1 }, [
+                { op: 'add', path: '', value: badValue },
+                { op: 'add', path: '/x', value: 1 },
+            ])).toThrow(UnsupportedPatchOpError);
+        }
+    });
+
+    test('non-empty path without leading slash throws UnsupportedPatchOpError', () => {
+        expect(() => applyJsonPatch({ a: 1 }, [{ op: 'replace', path: 'a', value: 2 }]))
+            .toThrow(UnsupportedPatchOpError);
     });
 });

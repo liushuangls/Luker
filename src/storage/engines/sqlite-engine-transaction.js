@@ -1,6 +1,10 @@
-import { NotFoundError } from '../errors.js';
+import { ConflictError, NotFoundError } from '../errors.js';
 import { assertSafeRepoNameShape } from '../name-validation.js';
-import { normalizeLookupText } from '../../util.js';
+import { chatHeaderWithIntegrity, chatLocation, parseChatDocument, parseChatJson } from './chat-record.js';
+import { registerSqlChatMove } from './chat-move.js';
+import { toSqlJsonPath } from './json-field-path.js';
+import { randomUUID } from 'node:crypto';
+import { findNameMatch } from '../../util.js';
 
 export class SqliteTransaction {
     constructor({ db, handle, directoriesByHandle }) {
@@ -24,11 +28,15 @@ export class SqliteTransaction {
     }
 
     async getResource(key)       { return this._h(key.kind, 'getResource').get(key); }
+    async readResource(key)      { return this._h(key.kind, 'readResource').read(key); }
     async putResource(key, rec)  { return this._h(key.kind, 'putResource').put(key, rec); }
-    async deleteResource(key)    { return this._h(key.kind, 'deleteResource').delete(key); }
+    async deleteResource(key, options) { return this._h(key.kind, 'deleteResource').delete(key, options); }
     async listResources(filter)  { return this._h(filter.kind, 'listResources').list(filter); }
 
     async putResourceIfMatch(key, expectedIntegrity, record) {
+        if (key.kind === 'chat' && expectedIntegrity === null) {
+            return { updated: this._h('chat', 'putResourceIfMatch').put(key, record, { ifAbsent: true }) };
+        }
         const existing = await this.getResource(key);
         if (expectedIntegrity === null) {
             if (existing !== null) return { updated: false };
@@ -69,11 +77,10 @@ export function registerChatHandler(tx) {
                             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                             ON CONFLICT(handle, char_dir, name, is_group, group_id) DO UPDATE SET
                                 doc = excluded.doc, updated_at = excluded.updated_at`),
-        del: db.prepare(`DELETE FROM chats WHERE handle=? AND char_dir=? AND name=? AND is_group=? AND group_id=?`),
-        listByUpdated: db.prepare(`SELECT char_dir, name, is_group, group_id, updated_at, created_at
-                                   FROM chats WHERE handle=? ORDER BY updated_at DESC`),
-        listByName: db.prepare(`SELECT char_dir, name, is_group, group_id, updated_at, created_at
-                                FROM chats WHERE handle=? ORDER BY name ASC`),
+        insert: db.prepare(`INSERT INTO chats (handle, char_dir, name, is_group, group_id, doc, updated_at, created_at)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                            ON CONFLICT(handle, char_dir, name, is_group, group_id) DO NOTHING`),
+        del: db.prepare('DELETE FROM chats WHERE handle=? AND char_dir=? AND name=? AND is_group=? AND group_id=?'),
         countMatchingParent: db.prepare(`SELECT 1 FROM chats
                                          WHERE handle=? AND char_dir=? AND name=? AND is_group=? AND group_id=?`),
         getSidecar: db.prepare(`SELECT doc FROM chat_states
@@ -82,6 +89,9 @@ export function registerChatHandler(tx) {
                                     VALUES (?, ?, ?, ?, ?, ?, ?)
                                     ON CONFLICT(handle, char_dir, name, is_group, group_id, namespace)
                                         DO UPDATE SET doc = excluded.doc`),
+        insertSidecar: db.prepare(`INSERT INTO chat_states (handle, char_dir, name, is_group, group_id, namespace, doc)
+                                   VALUES (?, ?, ?, ?, ?, ?, ?)
+                                   ON CONFLICT(handle, char_dir, name, is_group, group_id, namespace) DO NOTHING`),
         delSidecar: db.prepare(`DELETE FROM chat_states
                                 WHERE handle=? AND char_dir=? AND name=? AND is_group=? AND group_id=? AND namespace=?`),
         listSidecars: db.prepare(`SELECT namespace FROM chat_states
@@ -93,11 +103,7 @@ export function registerChatHandler(tx) {
             const p = chatKeyToParams(key);
             const row = stmt.get.get(p.handle, p.char_dir, p.name, p.is_group, p.group_id);
             if (!row) return null;
-            let parsed;
-            try { parsed = JSON.parse(row.doc); } catch { return null; }
-            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
-            if (!parsed.header || typeof parsed.header !== 'object' || Array.isArray(parsed.header)) return null;
-            if (!Array.isArray(parsed.body)) return null;
+            const parsed = parseChatDocument(row.doc, key);
             return {
                 key,
                 header: parsed.header,
@@ -107,7 +113,7 @@ export function registerChatHandler(tx) {
                 createdAt: row.created_at,
             };
         },
-        put(key, record) {
+        put(key, record, { ifAbsent = false } = {}) {
             if (key.isGroup) {
                 assertSafeRepoNameShape(key.groupId ?? key.name, { field: 'chat.groupId' });
             } else {
@@ -115,19 +121,14 @@ export function registerChatHandler(tx) {
                 assertSafeRepoNameShape(key.name, { field: 'chat.name' });
             }
             const p = chatKeyToParams(key);
-            const headerWithIntegrity = {
-                ...record.header,
-                chat_metadata: {
-                    ...(record.header.chat_metadata ?? {}),
-                    integrity: record.integrity,
-                },
-            };
+            const headerWithIntegrity = chatHeaderWithIntegrity(record);
             const doc = JSON.stringify({ header: headerWithIntegrity, body: record.body });
             // Preserve existing created_at on upsert; only set fresh on first insert.
             const existing = stmt.get.get(p.handle, p.char_dir, p.name, p.is_group, p.group_id);
             const now = Date.now();
             const updatedAt = record.updatedAt ?? now;
             const createdAt = record.createdAt ?? existing?.created_at ?? now;
+            if (ifAbsent) return stmt.insert.run(p.handle, p.char_dir, p.name, p.is_group, p.group_id, doc, updatedAt, createdAt).changes > 0;
             stmt.upsert.run(p.handle, p.char_dir, p.name, p.is_group, p.group_id, doc, updatedAt, createdAt);
         },
         delete(key) {
@@ -181,14 +182,22 @@ export function registerChatHandler(tx) {
     });
 
     // Sidecar tx methods — direct on tx, matching FsTransaction surface.
-    tx.getChatState = (chatKey, namespace) => {
+    tx.hasChatResource = chatKey => {
         const p = chatKeyToParams(chatKey);
-        const row = stmt.getSidecar.get(p.handle, p.char_dir, p.name, p.is_group, p.group_id, namespace);
-        if (!row) return null;
-        try { return JSON.parse(row.doc); } catch { return null; }
+        return !!stmt.countMatchingParent.get(p.handle, p.char_dir, p.name, p.is_group, p.group_id);
     };
 
-    tx.putChatState = (chatKey, namespace, doc) => {
+    tx.getChatState = (chatKey, namespace, { required = false } = {}) => {
+        const p = chatKeyToParams(chatKey);
+        const row = stmt.getSidecar.get(p.handle, p.char_dir, p.name, p.is_group, p.group_id, namespace);
+        if (!row) {
+            if (required) throw new Error(`Cannot read enumerated chat state at ${chatLocation(chatKey, namespace)}: row is missing`);
+            return null;
+        }
+        return parseChatJson(row.doc, chatLocation(chatKey, namespace));
+    };
+
+    tx.putChatState = (chatKey, namespace, doc, { ifAbsent = false } = {}) => {
         const p = chatKeyToParams(chatKey);
         // Precheck parent exists so we raise a typed NotFoundError instead of
         // bubbling SQLite's raw "FOREIGN KEY constraint failed".
@@ -200,7 +209,8 @@ export function registerChatHandler(tx) {
                 name: chatKey.name,
             });
         }
-        stmt.upsertSidecar.run(p.handle, p.char_dir, p.name, p.is_group, p.group_id, namespace, JSON.stringify(doc));
+        const result = (ifAbsent ? stmt.insertSidecar : stmt.upsertSidecar).run(p.handle, p.char_dir, p.name, p.is_group, p.group_id, namespace, JSON.stringify(doc));
+        if (ifAbsent && result.changes === 0) throw new ConflictError('rename_target_exists', { ...chatKey, namespace });
     };
 
     tx.deleteChatState = (chatKey, namespace) => {
@@ -213,12 +223,24 @@ export function registerChatHandler(tx) {
         const p = chatKeyToParams(chatKey);
         return stmt.listSidecars.all(p.handle, p.char_dir, p.name, p.is_group, p.group_id).map((r) => r.namespace);
     };
+
+    const params = key => { const p = chatKeyToParams(key); return [p.handle, p.char_dir, p.name, p.is_group, p.group_id]; };
+    const moveStates = db.prepare('SELECT namespace, doc FROM chat_states WHERE handle=? AND char_dir=? AND name=? AND is_group=? AND group_id=?');
+    registerSqlChatMove(tx, {
+        readParent: key => stmt.get.get(...params(key)) ?? null,
+        readStates: key => moveStates.all(...params(key)),
+        insertParent: (key, row) => stmt.insert.run(...params(key), row.doc, row.updated_at, row.created_at).changes > 0,
+        insertState: (key, state) => stmt.insertSidecar.run(...params(key), state.namespace, state.doc).changes > 0,
+        deleteParent: key => stmt.del.run(...params(key)),
+    });
 }
 
 export function registerSettingsHandler(tx) {
     const db = tx._db;
     const stmt = {
         get: db.prepare('SELECT doc FROM settings WHERE handle = ?'),
+        field: db.prepare('SELECT json_type(doc, ?) AS type, json_extract(doc, ?) AS value FROM settings WHERE handle = ?'),
+        fieldType: db.prepare('SELECT json_type(doc, ?) AS type FROM settings WHERE handle = ?'),
         upsert: db.prepare(`INSERT INTO settings (handle, doc, updated_at) VALUES (?, ?, ?)
                             ON CONFLICT(handle) DO UPDATE SET doc = excluded.doc, updated_at = excluded.updated_at`),
         del: db.prepare('DELETE FROM settings WHERE handle = ?'),
@@ -227,7 +249,47 @@ export function registerSettingsHandler(tx) {
         get(key) {
             const row = stmt.get.get(key.handle);
             if (!row) return null;
-            try { return JSON.parse(row.doc); } catch { return null; }
+            try {
+                return JSON.parse(row.doc);
+            } catch (err) {
+                throw new SyntaxError(`Corrupt settings JSON for handle "${key.handle}": ${err.message}`, { cause: err });
+            }
+        },
+        read(key) {
+            const row = stmt.get.get(key.handle);
+            if (!row) return { exists: false };
+            try {
+                return { exists: true, valid: true, value: JSON.parse(row.doc) };
+            } catch (err) {
+                throw new SyntaxError(`Corrupt settings JSON for handle "${key.handle}": ${err.message}`, { cause: err });
+            }
+        },
+        getResourceField(key, segments) {
+            const path = toSqlJsonPath(segments);
+            const row = stmt.field.get(path, path, key.handle);
+            if (!row || row.type == null) return { exists: false };
+            let value = row.value;
+            if (row.type === 'null') value = null;
+            else if (row.type === 'true') value = true;
+            else if (row.type === 'false') value = false;
+            else if (row.type === 'object' || row.type === 'array') value = JSON.parse(value);
+            const type = row.type === 'true' || row.type === 'false'
+                ? 'boolean'
+                : (row.type === 'integer' || row.type === 'real'
+                    ? 'number'
+                    : (row.type === 'text' ? 'string' : row.type));
+            return { exists: true, value, type };
+        },
+        getResourceFieldType(key, segments) {
+            const path = toSqlJsonPath(segments);
+            const row = stmt.fieldType.get(path, key.handle);
+            if (!row || row.type == null) return { exists: false };
+            const type = row.type === 'true' || row.type === 'false'
+                ? 'boolean'
+                : (row.type === 'integer' || row.type === 'real'
+                    ? 'number'
+                    : (row.type === 'text' ? 'string' : row.type));
+            return { exists: true, type };
         },
         put(key, record) {
             stmt.upsert.run(key.handle, JSON.stringify(record.doc), Date.now());
@@ -238,6 +300,8 @@ export function registerSettingsHandler(tx) {
         },
         list() { throw new Error('SqliteTransaction.list: settings is a singleton'); },
     });
+    tx.getResourceField = (key, segments) => tx._h('settings', 'getResourceField').getResourceField(key, segments);
+    tx.getResourceFieldType = (key, segments) => tx._h('settings', 'getResourceFieldType').getResourceFieldType(key, segments);
 }
 
 function presetKeyToParams(key) {
@@ -270,6 +334,20 @@ export function registerPresetHandler(tx) {
                 if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
                 return null;
             } catch { return null; }
+        },
+        read(key) {
+            const p = presetKeyToParams(key);
+            const row = stmt.get.get(p.handle, p.dir_key, p.name);
+            if (!row) return { exists: false };
+            try {
+                const parsed = JSON.parse(row.doc);
+                if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                    return { exists: true, valid: true, value: parsed };
+                }
+                return { exists: true, valid: false, detail: 'Preset document is not valid JSON.' };
+            } catch {
+                return { exists: true, valid: false, detail: 'Preset document is not valid JSON.' };
+            }
         },
         put(key, record) {
             assertSafeRepoNameShape(key.name, { field: 'preset.name' });
@@ -318,30 +396,24 @@ export function registerPresetHandler(tx) {
         const p = presetKeyToParams(key);
         return stmt.listSidecars.all(p.handle, p.dir_key, p.name).map((r) => r.namespace);
     };
+    tx.listPresetStateRecords = ({ handle, dirKey }) => db.prepare('SELECT name, namespace FROM preset_states WHERE handle=? AND dir_key=? ORDER BY name, namespace').all(handle, dirKey);
 }
 
 export function registerWorldInfoHandler(tx) {
     const db = tx._db;
     const stmt = {
         get: db.prepare('SELECT doc FROM worlds WHERE handle=? AND name=?'),
-        upsert: db.prepare(`INSERT INTO worlds (handle, name, doc, updated_at) VALUES (?, ?, ?, ?)
-                            ON CONFLICT(handle, name) DO UPDATE SET doc = excluded.doc, updated_at = excluded.updated_at`),
+        upsert: db.prepare(`INSERT INTO worlds (handle, name, doc, updated_at, revision) VALUES (?, ?, ?, ?, ?)
+                            ON CONFLICT(handle, name) DO UPDATE SET doc = excluded.doc, updated_at = excluded.updated_at, revision = excluded.revision`),
         del: db.prepare('DELETE FROM worlds WHERE handle=? AND name=?'),
+        delIfMatch: db.prepare('DELETE FROM worlds WHERE handle=? AND name=? AND revision=?'),
+        version: db.prepare('SELECT revision FROM worlds WHERE handle=? AND name=?'),
         listNames: db.prepare('SELECT name FROM worlds WHERE handle=? ORDER BY name ASC'),
         listAll: db.prepare('SELECT name, doc FROM worlds WHERE handle=? ORDER BY name ASC'),
     };
 
-    function resolveCanonical(handle, requested) {
-        const trimmed = String(requested || '').trim();
-        if (!trimmed) return null;
-        // Exact match first.
-        const exact = stmt.listNames.all(handle).find((r) => r.name === trimmed);
-        if (exact) return exact.name;
-        // Tolerant fallback via normalizeLookupText (NFC + variation-selector strip).
-        const normalizedRequested = normalizeLookupText(trimmed);
-        if (!normalizedRequested) return null;
-        const tolerant = stmt.listNames.all(handle).find((r) => normalizeLookupText(r.name) === normalizedRequested);
-        return tolerant ? tolerant.name : null;
+    function resolveCanonical(handle, requested, catalog = stmt.listNames.all(handle).map(row => row.name)) {
+        return findNameMatch(catalog, requested) || null;
     }
 
     tx._handlers.set('world', {
@@ -362,12 +434,20 @@ export function registerWorldInfoHandler(tx) {
             const canonical = resolveCanonical(key.handle, key.name);
             const targetName = canonical ?? String(key.name || '').trim();
             if (!targetName) throw new Error(`world put: invalid name ${key.name}`);
-            stmt.upsert.run(key.handle, targetName, JSON.stringify(record.doc), Date.now());
+            const revision = randomUUID();
+            stmt.upsert.run(key.handle, targetName, JSON.stringify(record.doc), Date.now(), revision);
+            return revision;
         },
-        delete(key) {
-            const canonical = resolveCanonical(key.handle, key.name);
-            if (canonical == null) return false;
-            const result = stmt.del.run(key.handle, canonical);
+        delete(key, { expectedVersion, resolvedTarget } = {}) {
+            const canonical = resolvedTarget === undefined ? resolveCanonical(key.handle, key.name) : resolvedTarget?.locator ?? null;
+            if (canonical == null) {
+                if (expectedVersion !== undefined) throw new ConflictError('world_changed');
+                return false;
+            }
+            const result = expectedVersion === undefined
+                ? stmt.del.run(key.handle, canonical)
+                : stmt.delIfMatch.run(key.handle, canonical, expectedVersion);
+            if (expectedVersion !== undefined && !result.changes) throw new ConflictError('world_changed');
             return result.changes > 0;
         },
         list(filter) {
@@ -392,8 +472,24 @@ export function registerWorldInfoHandler(tx) {
         },
     });
 
+    tx.listWorldNames = (handle) => stmt.listNames.all(handle).map((row) => row.name);
+
     // Returns the canonical world name (no extension) — what WorldInfoRepo.get/save expect.
     tx.resolveWorldName = (key) => resolveCanonical(key.handle, key.name);
+    tx.captureWorldInfoIdentity = handle => {
+        const names = stmt.listNames.all(handle).map(row => row.name);
+        return {
+            resolve: requested => {
+                const name = resolveCanonical(handle, requested, names);
+                return name === null ? null : { name, locator: name };
+            },
+            has: locator => names.includes(locator),
+        };
+    };
+    tx.getWorldInfoVersion = (key) => {
+        const canonical = resolveCanonical(key.handle, key.name);
+        return canonical == null ? null : stmt.version.get(key.handle, canonical)?.revision ?? null;
+    };
 }
 
 export function registerNamedDocHandler(tx) {
@@ -414,6 +510,19 @@ export function registerNamedDocHandler(tx) {
                 if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
                 return parsed;
             } catch { return null; }
+        },
+        read(key) {
+            const row = stmt.get.get(key.handle, key.bucket, key.name);
+            if (!row) return { exists: false };
+            try {
+                const parsed = JSON.parse(row.doc);
+                if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                    return { exists: true, valid: true, value: parsed };
+                }
+                return { exists: true, valid: false, detail: 'Document is not valid JSON.' };
+            } catch {
+                return { exists: true, valid: false, detail: 'Document is not valid JSON.' };
+            }
         },
         put(key, record) {
             assertSafeRepoNameShape(key.name, { field: 'named-doc.name' });

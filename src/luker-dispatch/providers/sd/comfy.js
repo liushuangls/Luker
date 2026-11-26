@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+import { dispatchLog as console } from '../../logging.js';
 // Copyright (C) 2026 FunnyCups (https://github.com/funnycups)
 //
 // Pure dispatch for ComfyUI. Extracted from
@@ -21,9 +22,12 @@
 //     base64-encode, and emit `{format, data}` JSON.
 
 import crypto from 'node:crypto';
+import FormData from 'form-data';
+import mime from 'mime-types';
 import urlJoin from 'url-join';
 import WebSocketLib from 'ws';
 import { delay, getBasicAuthHeader, tryParse } from '../../../util.js';
+import { loadReferenceInputs } from '../../../media-input-loader.js';
 import { extractImageMeta } from '../../../request-inspector.js';
 import path from 'node:path';
 
@@ -35,6 +39,58 @@ let WebSocket = WebSocketLib;
 export function __setWebSocketForTest(ctor) { WebSocket = ctor || WebSocketLib; }
 export function __resetWebSocketForTest() { WebSocket = WebSocketLib; }
 
+export async function uploadComfyReferences({ directories, baseUrl, auth, references, fetchFn, signal }) {
+    const loadedRefs = await loadReferenceInputs(directories, references);
+    if (loadedRefs.length === 0) {
+        return [];
+    }
+    const cleanBase = String(baseUrl || '').trim();
+    if (!cleanBase) {
+        throw new Error('ComfyUI server URL is required to upload reference images.');
+    }
+    const uploadUrl = new URL(urlJoin(cleanBase, '/upload/image'));
+    const authHeader = auth ? getBasicAuthHeader(auth) : '';
+    const filenames = [];
+
+    for (let i = 0; i < loadedRefs.length; i++) {
+        const ref = loadedRefs[i];
+        const ext = mime.extension(ref.mimeType) || 'png';
+        const safeExt = ext === 'jpeg' ? 'jpg' : ext;
+        const hashPrefix = String(ref.sha256 || i).slice(0, 12);
+        const form = new FormData();
+        form.append('overwrite', 'true');
+        form.append('image', ref.buffer, {
+            filename: `luker_ref_${hashPrefix}.${safeExt}`,
+            contentType: ref.mimeType,
+        });
+
+        const headers = { ...form.getHeaders() };
+        if (authHeader) {
+            headers['Authorization'] = authHeader;
+        }
+
+        const resp = await fetchFn(uploadUrl, {
+            method: 'POST',
+            headers,
+            body: form.getBuffer(),
+            signal,
+        });
+        if (!resp.ok) {
+            const errText = await resp.text().catch(() => '');
+            throw new Error(`ComfyUI /upload/image failed (${resp.status}): ${errText}`);
+        }
+        const data = await resp.json();
+        const remoteName = String(data?.name || '').trim();
+        if (!remoteName) {
+            throw new Error('ComfyUI /upload/image did not return a filename.');
+        }
+        const subfolder = String(data?.subfolder || '').trim().replace(/^\/+|\/+$/g, '');
+        filenames.push(subfolder ? `${subfolder}/${remoteName}` : remoteName);
+    }
+
+    return filenames;
+}
+
 const TIMEOUT_MS = 10 * 60 * 1000;
 const POLL_INTERVAL_MS = 2000;
 const POLL_RETRY_MAX = 3;
@@ -43,9 +99,7 @@ const WS_RETRY_DELAY_MS = 2000;
 const WS_OPEN_TIMEOUT_MS = 5000;
 
 /**
- * Wait for ComfyUI prompt completion via WebSocket (preferred) or
- * polling fallback. Behaviour identical to the legacy helper at
- * src/endpoints/stable-diffusion.js:576-701.
+ * Wait for prompt completion using execution events or history polling.
  */
 async function waitForComfyCompletion(baseUrl, promptId, clientId, signal, ctxFetch) {
     const parsedBase = new URL(baseUrl);
@@ -60,33 +114,40 @@ async function waitForComfyCompletion(baseUrl, promptId, clientId, signal, ctxFe
         try {
             const ws = new WebSocket(wsUrl);
 
-            await new Promise((resolve, reject) => {
+            const result = await new Promise((resolve, reject) => {
+                let timeout;
+                function cleanup() {
+                    clearTimeout(openTimeout);
+                    clearTimeout(timeout);
+                    signal?.removeEventListener('abort', onAbort);
+                }
+                function fail(error) {
+                    cleanup();
+                    ws.close();
+                    reject(error);
+                }
+                function onAbort() {
+                    fail(new Error('Aborted'));
+                }
                 const openTimeout = setTimeout(() => {
+                    cleanup();
                     ws.terminate();
                     reject(new Error('WS open timeout'));
                 }, WS_OPEN_TIMEOUT_MS);
-                ws.on('open', () => { clearTimeout(openTimeout); resolve(); });
-                ws.on('error', (err) => { clearTimeout(openTimeout); reject(err); });
-            });
-
-            if (attempt > 0) {
-                console.debug(`[ComfyUI] WebSocket reconnected (attempt ${attempt + 1})`);
-            } else {
-                console.debug('[ComfyUI] WebSocket connected, waiting for completion...');
-            }
-
-            const result = await new Promise((resolve, reject) => {
-                const timeout = setTimeout(() => {
-                    ws.close();
-                    reject(new Error('ComfyUI generation timed out'));
-                }, Math.max(deadline - Date.now(), 1000));
+                ws.on('open', () => {
+                    clearTimeout(openTimeout);
+                    if (attempt > 0) {
+                        console.debug(`[ComfyUI] WebSocket reconnected (attempt ${attempt + 1})`);
+                    } else {
+                        console.debug('[ComfyUI] WebSocket connected, waiting for completion...');
+                    }
+                    timeout = setTimeout(() => {
+                        fail(new Error('ComfyUI generation timed out'));
+                    }, Math.max(deadline - Date.now(), 1000));
+                });
 
                 if (signal) {
-                    signal.addEventListener('abort', () => {
-                        clearTimeout(timeout);
-                        ws.close();
-                        reject(new Error('Aborted'));
-                    }, { once: true });
+                    signal.addEventListener('abort', onAbort, { once: true });
                 }
 
                 ws.on('message', (rawData) => {
@@ -95,20 +156,18 @@ async function waitForComfyCompletion(baseUrl, promptId, clientId, signal, ctxFe
                     try { msg = JSON.parse(rawData.toString()); } catch { return; }
 
                     if (msg.type === 'executing' && msg.data?.prompt_id === promptId && msg.data?.node === null) {
-                        clearTimeout(timeout);
+                        cleanup();
                         ws.close();
                         resolve('done');
                     } else if (msg.type === 'execution_error' && msg.data?.prompt_id === promptId) {
-                        clearTimeout(timeout);
-                        ws.close();
                         const d = msg.data;
-                        reject(new Error(`ComfyUI generation failed.\n\n${d.node_type || 'Unknown'} [${d.node_id || '?'}] ${d.exception_type || 'Error'}: ${d.exception_message || 'Unknown error'}`));
+                        fail(new Error(`ComfyUI generation failed.\n\n${d.node_type || 'Unknown'} [${d.node_id || '?'}] ${d.exception_type || 'Error'}: ${d.exception_message || 'Unknown error'}`));
                     }
                 });
 
-                ws.on('error', (err) => { clearTimeout(timeout); ws.close(); reject(err); });
+                ws.on('error', fail);
                 ws.on('close', (code) => {
-                    clearTimeout(timeout);
+                    cleanup();
                     reject(new Error(`ComfyUI WebSocket closed (code: ${code})`));
                 });
             });
@@ -303,9 +362,10 @@ export async function dispatchSdComfy(ctx) {
         }
         const format = path.extname(imgInfo.filename).slice(1).toLowerCase() || 'png';
         const imgBuffer = await imgResponse.arrayBuffer();
-        ctx.inspection.completeImage({ format, sizeBytes: imgBuffer.byteLength });
+        const imageData = Buffer.from(imgBuffer).toString('base64');
+        ctx.inspection.completeImage({ format, sizeBytes: imgBuffer.byteLength, data: imageData });
 
-        const payload = { format, data: Buffer.from(imgBuffer).toString('base64') };
+        const payload = { format, data: imageData };
         const encoder = new TextEncoder();
         ctx.emit.chunk(encoder.encode(JSON.stringify(payload)));
         ctx.emit.end();

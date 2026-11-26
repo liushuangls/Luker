@@ -7,44 +7,24 @@ function cloneJsonValue(value) {
         try {
             return structuredClone(value);
         } catch {
-            // Fallback below.
+            // Normalize non-cloneable values as JSON below.
         }
     }
 
-    const seen = new WeakSet();
-    const serialized = JSON.stringify(value, (_, nextValue) => {
-        if (typeof nextValue === 'function' || typeof nextValue === 'symbol') {
-            return undefined;
-        }
-        if (typeof nextValue === 'bigint') {
-            return String(nextValue);
-        }
-        if (nextValue && typeof nextValue === 'object') {
-            if (seen.has(nextValue)) {
-                return undefined;
-            }
-            seen.add(nextValue);
-        }
-        return nextValue;
-    });
-
-    return serialized === undefined ? undefined : JSON.parse(serialized);
+    return cloneComparableJsonValue(value);
 }
 
 function cloneComparableJsonValue(value) {
-    const seen = new WeakSet();
-    const serialized = JSON.stringify(value, (_, nextValue) => {
+    // Two siblings may legitimately share one object (the runtime character
+    // aliases root `tags` to `data.tags`); JSON transport serializes that
+    // value at both positions, while native `JSON.stringify` rejects a true
+    // ancestor cycle with `TypeError`.
+    const serialized = JSON.stringify(value, function replacer(key, nextValue) {
         if (typeof nextValue === 'function' || typeof nextValue === 'symbol') {
             return undefined;
         }
         if (typeof nextValue === 'bigint') {
             return String(nextValue);
-        }
-        if (nextValue && typeof nextValue === 'object') {
-            if (seen.has(nextValue)) {
-                return undefined;
-            }
-            seen.add(nextValue);
         }
         return nextValue;
     });
@@ -246,12 +226,15 @@ function applyRemove(document, segments) {
  * fast-json-patch compatible compare operation subset.
  * Generates RFC6902 operations using add/remove/replace.
  */
-export function compare(documentA, documentB) {
+export function compare(documentA, documentB, options = {}) {
     const operations = [];
     // Compare against strict JSON clones so `undefined` object fields are ignored
     // exactly like JSON transport, preventing invalid ops without `value`.
-    const leftRoot = cloneComparableJsonValue(documentA);
-    const rightRoot = cloneComparableJsonValue(documentB);
+    // Callers whose inputs already come directly from JSON.parse pass
+    // `alreadyNormalized: true` to skip two full replacer-driven JSON round-trips.
+    const alreadyNormalized = options?.alreadyNormalized === true;
+    const leftRoot = alreadyNormalized ? documentA : cloneComparableJsonValue(documentA);
+    const rightRoot = alreadyNormalized ? documentB : cloneComparableJsonValue(documentB);
 
     const walk = (left, right, path = '') => {
         if (isSameJsonValue(left, right)) {
@@ -369,4 +352,20 @@ export function applyPatch(document, patch, validateOperation = true, mutateDocu
 
     results.newDocument = nextDocument;
     return results;
+}
+
+export function applyCommittedSnapshotOperations(baseState, operations) {
+    if (!isObjectLike(baseState) || !Array.isArray(operations) || operations.length === 0) {
+        return baseState;
+    }
+    const mutationOperations = operations.filter((op) => {
+        if (!op || typeof op !== 'object') {
+            return false;
+        }
+        return String(op.op || '').trim().toLowerCase() !== 'test';
+    });
+    if (mutationOperations.length === 0) {
+        return baseState;
+    }
+    return applyPatch(baseState, mutationOperations, false, true).newDocument;
 }

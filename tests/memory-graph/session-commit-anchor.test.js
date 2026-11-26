@@ -14,27 +14,11 @@
  * shapes are enough signal to prove which branch was taken.
  */
 
-import { describe, test, expect, jest, beforeAll } from '@jest/globals';
+import { describe, test, expect, jest, beforeAll, afterAll } from '@jest/globals';
+import { installBrowserModuleContext, installDomReadyJQuery } from '../util/browser-module-context.js';
 
 // ---- Browser / jQuery shims ----
-// Chainable jQuery stub so top-level init like
-// `jQuery(document).off('click.foo').on('click.foo', fn)` in
-// public/scripts/extensions/luker-tabs.js (transitively imported via
-// memory-graph/ui-templates.js) doesn't blow up at module-load time.
-globalThis.jQuery = (cb) => {
-    if (typeof cb === 'function') { /* swallow DOM-ready callback */ }
-    const chain = new Proxy(function () {}, {
-        get(_t, prop) {
-            if (prop === 'then') return undefined;
-            if (prop === 'length') return 0;
-            return () => chain;
-        },
-        apply() { return chain; },
-    });
-    return chain;
-};
-globalThis.jQuery.escapeSelector = (s) => String(s);
-globalThis.$ = globalThis.jQuery;
+const jqueryEnv = installDomReadyJQuery();
 globalThis.window = globalThis.window || globalThis;
 globalThis.document = globalThis.document || {
     addEventListener: () => {}, removeEventListener: () => {},
@@ -43,6 +27,39 @@ globalThis.document = globalThis.document || {
 
 // ---- Module mocks (same stack as write-api.test.js) ----
 const extensionSettingsMock = { memory_graph: {} };
+const browserEnv = installBrowserModuleContext({
+    extensionSettings: extensionSettingsMock,
+    constants: {
+        promptRoles: { SYSTEM: 0, USER: 1, ASSISTANT: 2 },
+        promptTypes: { NONE: 0, IN_PROMPT: 1, IN_CHAT: 2 },
+        wiPosition: { before: 0, after: 1, ANTop: 2, ANBottom: 3, EMTop: 4, EMBottom: 5, atDepth: 6 },
+        unset: Symbol('UNSET_VALUE'),
+    },
+    resolveChatStateTarget: () => ({ is_group: false, avatar_url: 'avatar.png', file_name: 'chat' }),
+    saveSettings: () => Promise.resolve({ ok: true, status: 'saved' }),
+    saveSettingsDebounced: () => {},
+    download: () => {},
+    getFileText: () => Promise.resolve(''),
+    getStringHash: () => '',
+    escapeHtml: (s) => String(s || ''),
+    worldInfoEntry: { template: () => ({}), setGlobalSelection: () => {} },
+    addLocaleData: () => {},
+    translate: (k) => String(k ?? ''),
+    getCurrentLocale: () => 'en-US',
+    registerExtensionApi: () => {},
+    getExtensionApi: () => null,
+    eventSource: { on: () => {}, off: () => {}, emit: () => {} },
+    eventTypes: {},
+    lib: {
+        showdown: { Converter: class { makeHtml(t) { return String(t || ''); } } },
+        DOMPurify: { sanitize: (h) => h },
+    },
+});
+
+afterAll(() => {
+    browserEnv.restore();
+    jqueryEnv.restore();
+});
 
 jest.unstable_mockModule('../../public/lib.js', async () => {
     const { default: lodash } = await import('lodash');
@@ -54,9 +71,6 @@ jest.unstable_mockModule('../../public/lib.js', async () => {
 });
 jest.unstable_mockModule('../../public/scripts/request-compression.js', () => ({
     compressRequest: async (r) => r,
-}));
-jest.unstable_mockModule('../../public/scripts/extensions/preset-help.js', () => ({
-    renderPresetHelpButton: () => '',
 }));
 jest.unstable_mockModule('../../public/scripts/popup.js', () => ({
     Popup: class { constructor() {} show() { return Promise.resolve(); } },
@@ -83,12 +97,6 @@ jest.unstable_mockModule('../../public/scripts/extensions.js', () => ({
     registerExtensionApi: () => {},
     UNSET_VALUE: Symbol('UNSET_VALUE'),
 }));
-jest.unstable_mockModule('../../public/scripts/extensions/memory-graph/schema-iteration/studio.js', () => ({
-    openSchemaIterationStudio: () => Promise.resolve(),
-}));
-jest.unstable_mockModule('../../public/scripts/extensions/memory-graph/graph-iteration/studio.js', () => ({
-    openGraphIterationStudio: () => Promise.resolve(),
-}));
 jest.unstable_mockModule('../../public/scripts/power-user.js', () => ({
     performFuzzySearch: () => [],
 }));
@@ -104,10 +112,6 @@ jest.unstable_mockModule('../../public/scripts/world-info.js', () => ({
 jest.unstable_mockModule('../../public/scripts/i18n.js', () => ({
     addLocaleData: () => {}, translate: (k) => k,
     getCurrentLocale: () => 'en-US', t: (k) => k,
-}));
-jest.unstable_mockModule('../../public/scripts/extensions/regex/engine.js', () => ({
-    registerManagedRegexProvider: () => ({ dispose: () => {} }),
-    regex_placement: {}, substitute_find_regex: () => '',
 }));
 jest.unstable_mockModule(
     '../../public/scripts/extensions/connection-manager/profile-resolver.js',
@@ -177,5 +181,22 @@ describe('graph-iteration commit surface', () => {
         expect(typeof mod.commitGraphUiMutation).toBe('function');
         await expect(mod.commitGraphUiMutation({}, 'chat', {})).rejects.toThrow();
         await expect(mod.commitGraphUiMutation({}, '', { afterStore: { nodes: {} } })).rejects.toThrow();
+    });
+
+    test('openMemoryConfigStudio and openMemoryGraphStudio navigate to Workbench AI iteration', async () => {
+        const mod = await import(
+            '../../public/scripts/extensions/memory-graph/main.js'
+        );
+        const open = jest.fn(async () => {});
+        const globalCtx = { workbench: { open }, characters: [], characterId: -1 };
+        await mod.openMemoryConfigStudio(globalCtx);
+        expect(open).toHaveBeenCalledWith({ page: 'ai', ws: 'memory', scope: 'global' });
+
+        const charCtx = { workbench: { open }, characters: [{ avatar: 'alice.png', name: 'Alice' }], characterId: 0 };
+        await mod.openMemoryConfigStudio(charCtx);
+        expect(open).toHaveBeenCalledWith({ page: 'ai', ws: 'memory', scope: 'character' });
+
+        await mod.openMemoryGraphStudio(charCtx);
+        expect(open).toHaveBeenCalledWith({ page: 'ai', ws: 'memory_graph', scope: 'chat' });
     });
 });

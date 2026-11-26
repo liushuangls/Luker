@@ -68,7 +68,7 @@ node recover.js default-user
 enableDiscreetLogin: true
 ```
 
-启用后，登录页面不会显示明显的 Luker 标识，适用于需要低调部署的场景。
+启用后，登录页不再列出已有账户，用户手动输入账号与密码，账户名不会暴露给访客。
 
 ## 自助注册
 
@@ -94,7 +94,7 @@ Luker 支持通过 GitHub 账号登录。用户点击登录后会被重定向到
 
 你需要先在 GitHub 上创建一个 OAuth App，将回调地址设置为 `https://your-domain/api/users/oauth/callback/github`。
 
-通过 OAuth 创建的账户没有本地密码，密码登录通道对这类账户是关闭的——它们始终通过提供方登录。如果用户（或管理员通过修改密码流程）之后设置了本地密码，两种凭据均可使用：密码登录会被接受，OAuth 登录也继续有效。
+通过 OAuth 创建的账户没有本地密码，密码登录方式对这类账户关闭，它们始终通过提供方登录。如果用户（或管理员通过修改密码流程）之后设置了本地密码，两种凭据均可使用：密码登录会被接受，OAuth 登录也继续有效。
 
 ## Discord OAuth 登录
 
@@ -108,11 +108,29 @@ Luker 同样支持 Discord OAuth 登录，并提供更细粒度的访问控制�
 如果不需要 OAuth 登录，无需在管理面板中启用 OAuth。Luker 仍然支持上述的 Basic Auth 和多用户账户认证方式。
 :::
 
+## SSO 单点登录
+
+启用多用户账户后，Luker 可以自动登录由反向代理完成认证的用户：
+
+```yaml
+sso:
+  autheliaAuth: true
+  authentikAuth: false
+  trustedProxies:
+    - 127.0.0.1
+    - ::1
+```
+
+- Authelia 通过 `Remote-User` 请求头传入用户名。
+- Authentik 通过 `X-Authentik-Username` 请求头传入用户名。
+
+请求头的值必须与已有且已启用账户的 handle 一致，Luker 不会通过 SSO 创建账户。`sso.trustedProxies` 列出允许传入用户身份的代理地址，来自其他地址的请求会忽略该请求头。设为 `['*']` 会信任所有客户端，仅在代理是唯一入口时使用。
+
 ## 存储配额管理
 
 在多用户部署中，管理员可以为每个用户设置存储空间配额，防止个别用户占用过多磁盘空间：
 
-- **配额上限** — 用户可使用的最大存储空间
+- **配额上限** —— 用户可使用的最大存储空间
 
 当用户的存储使用量超过配额时，相关的文件上传和保存操作会被拒绝，直到用户清理数据或管理员调整配额。
 
@@ -122,13 +140,13 @@ Luker 同样支持 Discord OAuth 登录，并提供更细粒度的访问控制�
 
 Luker 默认启用 IP 白名单模式，且 `listen` 默认为 `false`（仅监听本机回环地址），局域网无法直接访问。如需局域网访问，需要同时做两件事：
 
-1. **开启监听** — 将 `listen` 设为 `true`，使 Luker 监听所有网络接口：
+1. **开启监听** —— 将 `listen` 设为 `true`，使 Luker 监听所有网络接口：
 
 ```yaml
 listen: true
 ```
 
-2. **配置白名单** — 将对应 IP 加入 `whitelist` 列表，或关闭 `whitelistMode`：
+2. **配置白名单** —— 将对应 IP 加入 `whitelist` 列表，或关闭 `whitelistMode`：
 
 ```yaml
 whitelistMode: true
@@ -144,11 +162,11 @@ whitelist:
 
 如果你需要将 Luker 暴露到公网，请务必做好以下安全防护：
 
-1. **使用反向代理 + HTTPS** — 通过 Nginx、Caddy 等反向代理提供 HTTPS 加密，防止数据在传输过程中被窃听
-2. **启用登录机制** — 开启 Basic Auth 或多用户账户系统，防止未授权访问
-3. **配置白名单** — 如果只需要特定 IP 访问，保持白名单模式开启
-4. **保护配置文件** — `config.yaml` 中包含 OAuth 密钥等敏感信息，请勿提交到公开仓库
-5. **定期更新** — 及时更新 Luker 以获取最新的安全修复
+1. **使用反向代理 + HTTPS** —— 通过 Nginx、Caddy 等反向代理提供 HTTPS 加密，防止数据在传输过程中被窃听
+2. **启用登录机制** —— 开启 Basic Auth 或多用户账户系统，防止未授权访问
+3. **配置白名单** —— 如果只需要特定 IP 访问，保持白名单模式开启
+4. **保护配置文件** —— `config.yaml` 中包含 OAuth 密钥等敏感信息，请勿提交到公开仓库
+5. **定期更新** —— 及时更新 Luker 以获取最新的安全修复
 
 ::: warning
 不要在没有任何认证机制的情况下将 Luker 暴露到公网。即使是内网部署，也建议至少启用 Basic Auth 保护。
@@ -156,5 +174,5 @@ whitelist:
 
 ## 相关页面
 
-- [基础配置](/zh-CN/guide/configuration) — 完整的配置项说明
-- [认证与配额](/zh-CN/improvements/auth-and-quota) — 认证系统的技术细节
+- [基础配置](/zh-CN/guide/configuration) —— 完整的配置项说明
+- [认证与配额](/zh-CN/improvements/auth-and-quota) —— 认证系统的技术细节

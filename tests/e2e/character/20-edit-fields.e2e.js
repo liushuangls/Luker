@@ -10,31 +10,32 @@
 //   4. click #create_button_label (save = same submit handler)
 //   5. restart + reload + re-click + re-read fields
 
-import { test, expect } from '@playwright/test';
-import { startServer, tearDownServer } from '../_lib/server.js';
+import { test, expect } from '../../harness/playwright.js';
+import { startServer } from '../../harness/server.js';
 import { startMockLLM } from '../_lib/mockLLM.js';
 import { bootstrapCustomBackend, appendConnectionProfile, markOnboarded } from '../_lib/fixtures.js';
 import { disableTagImportPopup, dismissAnyPopup, openCharacterEditPanel, clickCharacterCard, writeEmbeddedCharacter } from './_helpers.js';
 import { awaitMainUI, reloadAndAwait } from '../_lib/page.js';
 
-let server, mock, avatar;
+let server, mock;
 
 const ASH_NAME = 'Ash the Cartographer';
 const NEW_DESC = 'Updated: Ash now carries a second brass spyglass calibrated to the shifting reef. Her sleeves are still ink-stained.';
 const NEW_FIRST_MES = '*Ash looks up from the new chart, ink on her thumb.* "The reef changed again last night. Sit. Tell me what you saw."';
 
-test.beforeAll(async () => {
+test.beforeAll(async ({ workerResources }, testInfo) => {
+    const scope = await workerResources.scenario(testInfo.file);
     mock = await startMockLLM({});
-    server = await startServer({ batchKey: 'character', scenarioId: 'edit-fields' });
+    server = await startServer({ scope, batchKey: 'character', scenarioId: 'edit-fields' });
     markOnboarded({ dataRoot: server.dataRoot });
     disableTagImportPopup({ dataRoot: server.dataRoot });
     bootstrapCustomBackend({ dataRoot: server.dataRoot, baseURL: mock.baseURL });
     appendConnectionProfile({ dataRoot: server.dataRoot, baseURL: mock.baseURL });
-    avatar = writeEmbeddedCharacter({ dataRoot: server.dataRoot });
+    writeEmbeddedCharacter({ dataRoot: server.dataRoot });
 });
 
 test.afterAll(async () => {
-    await tearDownServer(server);
+
     await mock?.stop();
 });
 
@@ -63,7 +64,7 @@ test.describe('#20 — Edit existing character fields via UI', () => {
             const t = setTimeout(() => reject(new Error('character edit timeout')), 30_000);
             const off = ctx.eventSource.on(ctx.eventTypes.CHARACTER_EDITED, () => {
                 clearTimeout(t);
-                try { ctx.eventSource.removeListener(ctx.eventTypes.CHARACTER_EDITED, off); } catch {}
+                try { ctx.eventSource.removeListener(ctx.eventTypes.CHARACTER_EDITED, off); } catch { /* ignore */ }
                 resolve(true);
             });
         }));
@@ -80,7 +81,7 @@ test.describe('#20 — Edit existing character fields via UI', () => {
         await dismissAnyPopup(page);
         await openCharacterEditPanel(page);
 
-        expect(await page.locator('#description_textarea').inputValue()).toBe(NEW_DESC);
-        expect(await page.locator('#firstmessage_textarea').inputValue()).toBe(NEW_FIRST_MES);
+        await expect(page.locator('#description_textarea')).toHaveValue(NEW_DESC);
+        await expect(page.locator('#firstmessage_textarea')).toHaveValue(NEW_FIRST_MES);
     });
 });

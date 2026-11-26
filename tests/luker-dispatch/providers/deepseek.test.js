@@ -12,6 +12,7 @@ function fakeCtx({ body = {}, onFetch, secret = 'deepseek-fake-key', signal } = 
     const emitted = [];
     const ac = new AbortController();
     const attachedInspections = [];
+    const attachCalls = [];
     return {
         body: {
             model: 'deepseek-chat',
@@ -49,7 +50,10 @@ function fakeCtx({ body = {}, onFetch, secret = 'deepseek-fake-key', signal } = 
         },
         inspection: {
             start: jest.fn(),
-            attach: jest.fn((url) => attachedInspections.push(url)),
+            attach: jest.fn((...args) => {
+                attachedInspections.push(args[0]);
+                attachCalls.push(args);
+            }),
             fail: jest.fn(),
         },
         emit: {
@@ -61,6 +65,7 @@ function fakeCtx({ body = {}, onFetch, secret = 'deepseek-fake-key', signal } = 
         _emitted: emitted,
         _abortController: ac,
         _attachedInspections: attachedInspections,
+        _attachCalls: attachCalls,
     };
 }
 
@@ -170,5 +175,85 @@ describe('dispatchDeepSeek', () => {
         expect(chunks).toHaveLength(0);
         const errs = ctx._emitted.filter(e => e.kind === 'error');
         expect(errs.length).toBeGreaterThan(0);
+    });
+
+    test('inspector fingerprint reflects Authorization overridden by custom_include_headers', async () => {
+        const ctx = fakeCtx({
+            secret: 'deepseek-stored-key',
+            body: {
+                custom_include_headers: 'Authorization: Bearer plugin-proxy-key\n',
+            },
+        });
+        await dispatchDeepSeek(ctx);
+
+        const [, init] = ctx.fetch.mock.calls[0];
+        expect(init.headers['Authorization']).toBe('Bearer plugin-proxy-key');
+
+        expect(ctx._attachCalls).toHaveLength(1);
+        const [, attachedKey] = ctx._attachCalls[0];
+        expect(attachedKey).toBe('plugin-proxy-key');
+    });
+
+    test('reasoning_effort off disables thinking and omits the effort field', async () => {
+        const ctx = fakeCtx({ body: { reasoning_effort: 'off' } });
+        await dispatchDeepSeek(ctx);
+
+        const [, init] = ctx.fetch.mock.calls[0];
+        const body = JSON.parse(init.body);
+        expect(body.thinking).toEqual({ type: 'disabled' });
+        expect(body.reasoning_effort).toBeUndefined();
+    });
+
+    test('reasoning_effort high enables thinking and forwards the effort', async () => {
+        const ctx = fakeCtx({ body: { reasoning_effort: 'high' } });
+        await dispatchDeepSeek(ctx);
+
+        const [, init] = ctx.fetch.mock.calls[0];
+        const body = JSON.parse(init.body);
+        expect(body.thinking).toEqual({ type: 'enabled' });
+        expect(body.reasoning_effort).toBe('high');
+    });
+
+    test('reasoning_effort auto omits all reasoning params', async () => {
+        const ctx = fakeCtx({ body: { reasoning_effort: 'auto' } });
+        await dispatchDeepSeek(ctx);
+
+        const [, init] = ctx.fetch.mock.calls[0];
+        const body = JSON.parse(init.body);
+        expect(body.thinking).toBeUndefined();
+        expect(body.reasoning_effort).toBeUndefined();
+    });
+
+    test('strips foreign replay fields before post-processing consecutive assistant messages', async () => {
+        const ctx = fakeCtx({
+            body: {
+                messages: [
+                    { role: 'user', content: 'start' },
+                    {
+                        role: 'assistant',
+                        content: 'first part',
+                        native_content_blocks: [{ type: 'text', text: 'first part' }],
+                        reasoning_blocks: [{ type: 'thinking', thinking: 't1', signature: 's1' }],
+                    },
+                    {
+                        role: 'assistant',
+                        content: 'second part',
+                        native_parts: [{ text: 'second part' }],
+                        responses_output_items: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'second part' }] }],
+                    },
+                ],
+            },
+        });
+        await dispatchDeepSeek(ctx);
+
+        const wireBody = JSON.parse(ctx.fetch.mock.calls[0][1].body);
+        expect(wireBody.messages).toHaveLength(2);
+        expect(wireBody.messages[0]).toEqual({ role: 'user', content: 'start' });
+        expect(wireBody.messages[1]).toEqual({
+            role: 'assistant',
+            content: 'first part\n\nsecond part',
+            prefix: true,
+            reasoning_content: ' ',
+        });
     });
 });

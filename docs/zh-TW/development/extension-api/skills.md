@@ -2,7 +2,7 @@
 
 `context.skills.*` 是用於安裝、讀取、編輯、打包 Skills 的 JavaScript 介面。擴充透過 `Luker.getContext()` 拿到它；CardApp 在自己的 `ctx.skills` 上拿到同樣的形狀。
 
-Skill 是編排器使用的[知識包](/zh-TW/features/skills/)；這套 API 是支撐 Skill 管理子面板、內嵌編輯器、迭代工作台 Skill 工具的讀寫傳輸層。
+Skill 是編排器使用的[知識包](/zh-TW/features/skills/)；這套 API 是支撐 Skill 管理子面板、內嵌編輯器與工作台 AI 迭代 Skill 工具的讀寫傳輸層。
 
 ::: tip 請先讀使用者文件
 關於概念模型 —— 作用域、可見性策略、嵌入生命週期 —— 從 [Skills 概覽](/zh-TW/features/skills/) 開始。本頁是 API 參考。
@@ -100,13 +100,13 @@ readFile(opts: {
 }): Promise<{
   content: string,
   totalLines: number,
-  truncated: boolean,
+  sha256: string,
 }>
 ```
 
 - `path` 預設 `SKILL.md`。傳 `references/checklist.md` 等子路徑以讀其它檔案。
 - `offset` 和 `limit` 按行操作（1-based）。
-- 伺服器強制 50 KB 響應上限。被截斷時 `truncated: true` —— 再呼叫一次帶 `offset` 繼續。
+- `sha256` 是整個檔案的雜湊，`offset` / `limit` 只回傳部分內容時同樣如此。將其作為 `expectedSha256` 傳給 `writeFile`，檔案在讀取後發生變更時寫入失敗。
 
 ### `listFiles(opts)`
 
@@ -166,10 +166,15 @@ writeFile(opts: {
   path: string,
   content: string,
   expectedSha256?: string,  // 樂觀並發控制
+  expectAbsent?: boolean,   // 僅新建
 }): Promise<{ sha256: string }>
 ```
 
-如果傳了 `expectedSha256` 且與當前檔案雜湊不匹配，寫入以 `409` 衝突失敗 —— 適合編輯器式的並發編輯偵測。
+如果傳了 `expectedSha256` 且與當前檔案雜湊不匹配，寫入以 `400` 錯誤失敗 —— 適合編輯器式的並發編輯偵測。
+
+傳入 `expectAbsent: true` 時，檔案已存在則寫入以 `409` 錯誤失敗。
+
+上述拒絕寫入的錯誤將 `err.body.code` 設為 `sha256_mismatch` 或 `file_exists`。
 
 返回的 `sha256` 是新檔案的內容雜湊。
 
@@ -250,11 +255,15 @@ install(opts: {
 - 內容相同（雜湊匹配）→ 靜默 no-op。
 - 內容不同 → 拋錯，除非 `conflictStrategy: 'replace'`。`'skip'` 在衝突時 no-op。
 
-### `delete(scope, name)`
+### `delete(scope, name, opts?)`
 
 ```ts
-delete(scope: SkillScope, name: string): Promise<void>
+delete(scope: SkillScope, name: string, opts?: {
+  expectedInstalledHash?: string,
+}): Promise<void>
 ```
+
+如果傳了 `expectedInstalledHash` 且與磁碟上 Skill 檔案的雜湊不匹配，刪除以 `400` 錯誤失敗，`err.body.code` 為 `installed_hash_mismatch`，Skill 保持不變。
 
 原子移除 Skill 目錄。參照該 Skill 的編排器 profile 仍保留 `skills.visible` 裡的舊名 —— 派遣時參照軟失敗。
 
@@ -307,6 +316,28 @@ listBundledManifest(): Promise<Array<{
   description: string,
 }>>
 ```
+
+## 編排器可見性策略
+
+編排設定用 `skills` 區塊控制每個 agent 能讀到哪些 Skill。模式級區塊位於設定根部，每個 agent 可以覆寫。
+
+| 模式 | 模式級區塊 | 每 agent 覆寫 |
+|---|---|---|
+| director | `skills` | `mainAgent.skills`、`subAgents[].skills` |
+| loop | `skills` | `loopAgent.skills` |
+| spec | `skills` | `nodes[].skills` |
+| agenda | `skills` | `planner.skills`、`workers[].skills` |
+| single | `skills` | `node.skills` |
+
+`visible` 與 `deny` 都是純名字列表，不帶作用域前綴。派遣時執行時按以下規則解析：
+
+- 沒有 `visible`，或為空：繼承模式級 `visible`。
+- `visible` 以 `"+"` 開頭：模式級列表加上其餘項。
+- 其他情況：agent 的列表替換模式級列表。
+- `deny` 取兩層並集，並且優先於 `visible`。
+- `visible` 裡的 `"*"` 表示所有已安裝 Skill。
+
+名字按 character > preset > global 的優先級在物理作用域間匹配。
 
 ## 傳輸
 

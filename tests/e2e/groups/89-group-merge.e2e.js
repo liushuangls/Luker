@@ -22,10 +22,10 @@
 // (tests/e2e/chat/23-merge-db-mode.e2e.js) exercises the character path
 // against the SQLite backend.
 
-import { test, expect } from '@playwright/test';
+import { test, expect } from '../../harness/playwright.js';
 import { resolve } from 'node:path';
 import { readdirSync, readFileSync } from 'node:fs';
-import { startServer, tearDownServer } from '../_lib/server.js';
+import { startServer } from '../../harness/server.js';
 import { startMockLLM } from '../_lib/mockLLM.js';
 import { markOnboarded, bootstrapCustomBackend, appendConnectionProfile } from '../_lib/fixtures.js';
 import { awaitMainUI, createNewChatViaUI } from '../_lib/page.js';
@@ -62,9 +62,10 @@ const REPLIES = [
     '*Rhonin folds the ledger and tucks it under the coat.* "Reply B2-Rhonin: hold the watch through the fifth bell."',
 ];
 
-test.beforeAll(async () => {
+test.beforeAll(async ({ workerResources }, testInfo) => {
+    const scope = await workerResources.scenario(testInfo.file);
     mock = await startMockLLM({ scriptedReplies: REPLIES });
-    server = await startServer({ batchKey: 'groups', scenarioId: 'group-merge' });
+    server = await startServer({ scope, batchKey: 'groups', scenarioId: 'group-merge' });
     markOnboarded({ dataRoot: server.dataRoot });
     bootstrapCustomBackend({ dataRoot: server.dataRoot, baseURL: mock.baseURL });
     appendConnectionProfile({ dataRoot: server.dataRoot, baseURL: mock.baseURL });
@@ -102,7 +103,7 @@ test.beforeAll(async () => {
 });
 
 test.afterAll(async () => {
-    await tearDownServer(server);
+
     await mock?.stop();
 });
 
@@ -164,8 +165,8 @@ test.describe('#89 — group chats merge in chosen order', () => {
         // introduce on the group path.
         const aDisk = readGroupChatOnDisk(server.dataRoot, chatAId);
         const bDisk = readGroupChatOnDisk(server.dataRoot, chatBId);
-        expect(aDisk.messages.length, `disk A should have ${aLen} messages`).toBe(aLen);
-        expect(bDisk.messages.length, `disk B should have ${bLen} messages`).toBe(bLen);
+        expect(aDisk.messages, `disk A should have ${aLen} messages`).toHaveLength(aLen);
+        expect(bDisk.messages, `disk B should have ${bLen} messages`).toHaveLength(bLen);
 
         // Listen for CHAT_MERGED instead of CHAT_CHANGED — the merge
         // module always emits CHAT_MERGED right after the server write
@@ -177,7 +178,7 @@ test.describe('#89 — group chats merge in chosen order', () => {
             const ctx = window.Luker.getContext();
             window.__mergedSignal = { resolved: false, payload: null };
             const handler = (data) => {
-                try { ctx.eventSource.removeListener(ctx.eventTypes.CHAT_MERGED, handler); } catch {}
+                try { ctx.eventSource.removeListener(ctx.eventTypes.CHAT_MERGED, handler); } catch { /* ignore */ }
                 window.__mergedSignal.resolved = true;
                 window.__mergedSignal.payload = data || null;
             };
@@ -220,9 +221,9 @@ test.describe('#89 — group chats merge in chosen order', () => {
         const mergedRaw = readFileSync(resolve(groupChatsDir, `${mergedName}.jsonl`), 'utf-8');
         const mergedLines = mergedRaw.trim().split('\n');
         expect(
-            mergedLines.length,
+            mergedLines,
             `expected 1 header + ${aLen + bLen} messages; got ${mergedLines.length}`,
-        ).toBe(1 + aLen + bLen);
+        ).toHaveLength(1 + aLen + bLen);
         const mergedBody = mergedLines.slice(1).map(l => JSON.parse(l));
 
         // A's whole slice lives at [0..aLen); B's whole slice at [aLen..end).

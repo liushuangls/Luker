@@ -23,6 +23,8 @@ import { LOG_LEVELS, CHAT_COMPLETION_SOURCES, MEDIA_REQUEST_TYPE } from './const
 import { serverDirectory } from './server-directory.js';
 import { sync as writeFileAtomicSync } from 'write-file-atomic';
 import { isFirefox } from './express-common.js';
+import { fetchLatestRelease } from './updater.js';
+import { compareSemver } from './semver.js';
 
 /**
  * Parsed config object.
@@ -37,6 +39,40 @@ let CONFIG_PATH = null;
  * @example keyToEnv('extensions.models.speechToText') // 'SILLYTAVERN_EXTENSIONS_MODELS_SPEECHTOTEXT'
  */
 export const keyToEnv = (key) => 'SILLYTAVERN_' + String(key).toUpperCase().replace(/\./g, '_');
+
+/**
+ * Converts a configuration key to a Luker-prefixed environment variable key.
+ * @param {string} key Configuration key
+ * @returns {string} Environment variable key
+ * @example keyToLukerEnv('disableUpdateCheck') // 'LUKER_DISABLEUPDATECHECK'
+ */
+export const keyToLukerEnv = (key) => 'LUKER_' + String(key).toUpperCase().replace(/\./g, '_');
+
+/**
+ * Upper-cases a key and splits camelCase word boundaries into underscores.
+ * @param {string} key Configuration key
+ * @returns {string} Snake-case environment variable suffix
+ */
+const toSnakeCaseEnv = (key) => String(key).replace(/([a-z0-9])([A-Z])/g, '$1_$2').toUpperCase().replace(/\./g, '_');
+
+/**
+ * Returns every environment variable name accepted for a configuration key,
+ * in precedence order. Both the compact spelling and a snake_case spelling
+ * that splits camelCase word boundaries are accepted, under the LUKER_ and
+ * SILLYTAVERN_ prefixes; the LUKER_ forms win when more than one name is set.
+ * @param {string} key Configuration key
+ * @returns {string[]} Accepted environment variable names
+ * @example getConfigEnvKeys('disableUpdateCheck')
+ * // ['LUKER_DISABLEUPDATECHECK', 'LUKER_DISABLE_UPDATE_CHECK', 'SILLYTAVERN_DISABLEUPDATECHECK', 'SILLYTAVERN_DISABLE_UPDATE_CHECK']
+ */
+export function getConfigEnvKeys(key) {
+    return [...new Set([
+        keyToLukerEnv(key),
+        `LUKER_${toSnakeCaseEnv(key)}`,
+        keyToEnv(key),
+        `SILLYTAVERN_${toSnakeCaseEnv(key)}`,
+    ])];
+}
 
 /**
  * Set the config file path.
@@ -89,6 +125,11 @@ export function getConfig() {
 
 /**
  * Returns the value for the given key from the config object.
+ * Environment variables are checked first, under both the SILLYTAVERN_ and
+ * LUKER_ prefixes; the LUKER_ forms win when more than one is set. Both the
+ * compact spelling and a snake_case spelling that splits camelCase word
+ * boundaries are accepted, so `disableUpdateCheck` can be set as
+ * LUKER_DISABLEUPDATECHECK or LUKER_DISABLE_UPDATE_CHECK.
  * @param {string} key - Key to get from the config object
  * @param {any} defaultValue - Default value to return if the key is not found
  * @param {'number'|'boolean'|null} typeConverter - Type to convert the value to
@@ -96,11 +137,12 @@ export function getConfig() {
  */
 export function getConfigValue(key, defaultValue = null, typeConverter = null) {
     function _getValue() {
-        const envKey = keyToEnv(key);
-        if (envKey in process.env) {
-            const needsJsonParse = defaultValue && typeof defaultValue === 'object';
-            const envValue = process.env[envKey];
-            return needsJsonParse ? (tryParse(envValue) ?? defaultValue) : envValue;
+        for (const envKey of getConfigEnvKeys(key)) {
+            if (envKey in process.env) {
+                const needsJsonParse = defaultValue && typeof defaultValue === 'object';
+                const envValue = process.env[envKey];
+                return needsJsonParse ? (tryParse(envValue) ?? defaultValue) : envValue;
+            }
         }
         const config = getConfig();
         return _.get(config, key, defaultValue);
@@ -127,14 +169,38 @@ export function getBasicAuthHeader(auth) {
     return `Basic ${encoded}`;
 }
 
+export function isUpdateCheckDisabled() {
+    return getConfigValue('disableUpdateCheck', false, 'boolean');
+}
+
+/**
+ * Reads optional git metadata injected at container build time via environment
+ * variables when `.git` is unavailable. Full 40-char SHAs are normalized to
+ * the 9-char short revision length used by git in this repository.
+ * @param {NodeJS.ProcessEnv} [env=process.env]
+ * @returns {{ gitRevision: string | null, gitBranch: string | null }}
+ */
+export function resolveEnvGitMetadata(env = process.env) {
+    const rawRev = String(env?.LUKER_GIT_REVISION || '').trim();
+    const rawBranch = String(env?.LUKER_GIT_BRANCH || '').trim();
+    const gitRevision = rawRev
+        ? (/^[0-9a-f]{40}$/i.test(rawRev) ? rawRev.slice(0, 9) : rawRev)
+        : null;
+    const gitBranch = rawBranch || null;
+    return { gitRevision, gitBranch };
+}
+
 /**
  * Returns the version of the running instance. Get the version from package.json and git metadata.
  * Also returns the agent string for the Horde API.
+ * `pkgVersion` keeps the SillyTavern contract third-party code reads from /version: it is the
+ * SillyTavern compatibility version, not the fork version. The fork version is `lukerVersion`.
  * Performs only local reads; use checkRemoteVersion() for the upstream tag comparison.
- * @returns {Promise<{agent: string, compatAgent: string, stCompatVersion: string, pkgVersion: string, gitRevision: string | null, gitBranch: string | null, commitDate: string | null, isDocker: boolean}>} Version info object
+ * Does not read config.yaml, so it is safe to call before setConfigFilePath(), e.g. from webpack.config.js.
+ * @returns {Promise<{agent: string, compatAgent: string, stCompatVersion: string, pkgVersion: string, lukerVersion: string, gitRevision: string | null, gitBranch: string | null, commitDate: string | null, isDocker: boolean}>} Version info object
  */
 export async function getVersion() {
-    let pkgVersion = 'UNKNOWN';
+    let lukerVersion = 'UNKNOWN';
     let gitRevision = null;
     let gitBranch = null;
     let commitDate = null;
@@ -142,7 +208,7 @@ export async function getVersion() {
     try {
         const require = createRequire(import.meta.url);
         const pkgJson = require(path.join(serverDirectory, './package.json'));
-        pkgVersion = pkgJson.version;
+        lukerVersion = pkgJson.version;
         if (commandExistsSync('git')) {
             const git = simpleGit({ baseDir: serverDirectory });
             try {
@@ -157,47 +223,69 @@ export async function getVersion() {
         // suppress exception
     }
 
+    if (!gitRevision || !gitBranch) {
+        const envMeta = resolveEnvGitMetadata();
+        if (!gitRevision) gitRevision = envMeta.gitRevision;
+        if (!gitBranch) gitBranch = envMeta.gitBranch;
+    }
+
     const stCompatVersion = String(process.env.LUKER_ST_COMPAT_VERSION || '1.19.0').trim() || '1.19.0';
-    const agent = `Luker:${pkgVersion}:Cohee#1207`;
+    const agent = `Luker:${lukerVersion}:Cohee#1207`;
     const compatAgent = `Luker:${stCompatVersion}:Cohee#1207`;
     const isDockerRuntime = isDocker();
-    return { agent, compatAgent, stCompatVersion, pkgVersion, gitRevision, gitBranch, commitDate: commitDate?.trim() ?? null, isDocker: isDockerRuntime };
+    return {
+        agent,
+        compatAgent,
+        stCompatVersion,
+        pkgVersion: stCompatVersion,
+        lukerVersion,
+        gitRevision,
+        gitBranch,
+        commitDate: commitDate?.trim() ?? null,
+        isDocker: isDockerRuntime,
+    };
 }
 
 /**
- * Checks GitHub for the latest release tag and determines if an update is available.
- * @returns {Promise<{isLatest: boolean}>} Update info
+ * Checks the newest published release and determines if an update is available.
+ * Returns immediately, without touching the network, when the check is disabled via
+ * the disableUpdateCheck configuration key or its LUKER_ / SILLYTAVERN_ environment
+ * override. A failed probe resolves to a failure marker instead of rejecting.
+ * @param {{ includePrerelease?: boolean }} [options]
+ * @returns {Promise<{isLatest: boolean, updateCheckDisabled?: boolean, updateCheckFailed?: boolean, updateCheckError?: string, tagName?: string, htmlUrl?: string}>} Update info
  */
-export async function checkRemoteVersion() {
-    let isLatest = true;
+export async function checkRemoteVersion({ includePrerelease = false } = {}) {
+    if (isUpdateCheckDisabled()) {
+        return { isLatest: true, updateCheckDisabled: true };
+    }
+
     try {
         const require = createRequire(import.meta.url);
         const pkgJson = require(path.join(serverDirectory, './package.json'));
         const pkgVersion = pkgJson.version;
-        if (commandExistsSync('git')) {
-            const git = simpleGit({ baseDir: serverDirectory });
-            let remoteTags = '';
-            try {
-                remoteTags = await git.listRemote(['--tags', 'origin']);
-            } catch {
-                const remoteUrl = String(process.env.LUKER_UPDATE_REMOTE || 'https://github.com/funnycups/Luker.git').trim();
-                if (remoteUrl) {
-                    try {
-                        remoteTags = await simpleGit().listRemote(['--tags', remoteUrl]);
-                    } catch {
-                        // Silent fallback by design.
-                    }
-                }
-            }
-            const latestTaggedVersion = findLatestVersionFromRemoteTags(remoteTags);
-            if (latestTaggedVersion) {
-                isLatest = compareSemver(pkgVersion, latestTaggedVersion) >= 0;
-            }
+
+        const release = await fetchLatestRelease({ includePrerelease });
+        if (!release) {
+            return { isLatest: true };
         }
-    } catch {
-        // suppress exception
+
+        return {
+            isLatest: compareSemver(pkgVersion, release.tagName) >= 0,
+            tagName: release.tagName,
+            htmlUrl: release.htmlUrl,
+        };
+    } catch (error) {
+        // The front end deliberately shows no failure UI for an update check,
+        // so an unreachable or rate-limited release host would otherwise be
+        // invisible to both the user and the operator. An unreachable release
+        // host is expected and non-fatal, so a warning is the right level.
+        console.warn('Update check failed:', error?.message || error);
+        return {
+            isLatest: true,
+            updateCheckFailed: true,
+            updateCheckError: String(error?.message || error),
+        };
     }
-    return { isLatest };
 }
 
 /**
@@ -210,139 +298,43 @@ export function reloadConfigCache() {
 }
 
 /**
- * @typedef {{ core: number[], prerelease: Array<number | string> | null }} ParsedSemverLikeVersion
- */
-
-/**
- * @param {string} input
- * @returns {ParsedSemverLikeVersion | null}
- */
-function parseSemverLikeVersion(input) {
-    const raw = String(input || '').trim().replace(/^v/i, '');
-    const match = raw.match(/^(\d+(?:\.\d+)*)(?:-([0-9A-Za-z.-]+))?(?:\+.*)?$/);
-    if (!match) {
-        return null;
-    }
-
-    const core = match[1].split('.').map(segment => Number(segment));
-    if (core.some(segment => !Number.isInteger(segment) || segment < 0)) {
-        return null;
-    }
-
-    const prerelease = match[2]
-        ? match[2]
-            .split('.')
-            .filter(Boolean)
-            .map(identifier => /^\d+$/.test(identifier) ? Number(identifier) : identifier)
-        : null;
-
-    return { core, prerelease };
-}
-
-/**
- * @param {number[] | null | undefined} a
- * @param {number[] | null | undefined} b
- * @returns {number}
- */
-function compareNumericSegments(a, b) {
-    const maxLength = Math.max(a?.length || 0, b?.length || 0);
-    for (let i = 0; i < maxLength; i++) {
-        const av = a?.[i] ?? 0;
-        const bv = b?.[i] ?? 0;
-        if (av > bv) return 1;
-        if (av < bv) return -1;
-    }
-    return 0;
-}
-
-/**
- * @param {Array<number | string> | null | undefined} a
- * @param {Array<number | string> | null | undefined} b
- * @returns {number}
- */
-function comparePrereleaseIdentifiers(a, b) {
-    const left = Array.isArray(a) ? a : null;
-    const right = Array.isArray(b) ? b : null;
-
-    if (!left?.length && !right?.length) return 0;
-    if (!left?.length) return 1;
-    if (!right?.length) return -1;
-
-    const maxLength = Math.max(left.length, right.length);
-    for (let i = 0; i < maxLength; i++) {
-        const av = left[i];
-        const bv = right[i];
-        if (av === undefined) return -1;
-        if (bv === undefined) return 1;
-        if (av === bv) continue;
-
-        const aIsNumber = typeof av === 'number';
-        const bIsNumber = typeof bv === 'number';
-        if (aIsNumber && bIsNumber) return av > bv ? 1 : -1;
-        if (aIsNumber !== bIsNumber) return aIsNumber ? -1 : 1;
-
-        const lexical = String(av).localeCompare(String(bv), undefined, { numeric: true, sensitivity: 'base' });
-        if (lexical !== 0) return lexical > 0 ? 1 : -1;
-    }
-
-    return 0;
-}
-
-/**
- * @param {string} a
- * @param {string} b
- * @returns {number}
- */
-function compareSemver(a, b) {
-    const pa = parseSemverLikeVersion(a);
-    const pb = parseSemverLikeVersion(b);
-    if (!pa && !pb) return 0;
-    if (!pa) return -1;
-    if (!pb) return 1;
-
-    const coreComparison = compareNumericSegments(pa.core, pb.core);
-    if (coreComparison !== 0) {
-        return coreComparison;
-    }
-
-    return comparePrereleaseIdentifiers(pa.prerelease, pb.prerelease);
-}
-
-/**
- * @param {string} remoteTagsRaw
- * @returns {string | null}
- */
-function findLatestVersionFromRemoteTags(remoteTagsRaw) {
-    const lines = String(remoteTagsRaw || '').split('\n');
-    /** @type {string[]} */
-    const versions = [];
-    for (const line of lines) {
-        const ref = line.split('\t')[1] || '';
-        if (!ref.startsWith('refs/tags/')) {
-            continue;
-        }
-        const tag = ref
-            .replace(/^refs\/tags\//, '')
-            .replace(/\^\{\}$/, '')
-            .trim();
-        if (parseSemverLikeVersion(tag)) {
-            versions.push(tag);
-        }
-    }
-    if (versions.length === 0) {
-        return null;
-    }
-    versions.sort((a, b) => compareSemver(a, b));
-    return versions[versions.length - 1] || null;
-}
-
-/**
  * Delays the current async function by the given amount of milliseconds.
  * @param {number} ms Milliseconds to wait
  * @returns {Promise<void>} Promise that resolves after the given amount of milliseconds
  */
 export function delay(ms) {
     return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+/**
+ * Retains pending work outside the timer so draining cancels its native handle first.
+ * @template {(...args: any[]) => any} T
+ * @param {T} callback Work to invoke
+ * @param {number} interval Throttle interval in milliseconds
+ * @returns {{run: (...args: Parameters<T>) => ReturnType<T>, flush: () => ReturnType<T> | undefined}}
+ */
+export function createDrainingThrottle(callback, interval) {
+    /** @type {Parameters<T> | undefined} */
+    let pending;
+    const invoke = (...args) => {
+        pending = undefined;
+        return callback(...args);
+    };
+    const throttled = _.throttle(invoke, interval, { leading: true, trailing: true });
+    return {
+        run: (...args) => {
+            pending = args;
+            return throttled(...args);
+        },
+        flush: () => {
+            throttled.cancel();
+            if (pending) return invoke(...pending);
+        },
+        cancel: () => {
+            pending = undefined;
+            throttled.cancel();
+        },
+    };
 }
 
 /**
@@ -1095,6 +1087,56 @@ export function mergeObjectWithYaml(obj, yamlString) {
 }
 
 /**
+ * Adds a YAML-serialized object to the object, merging one nested object
+ * instead of replacing it. Other top-level keys are assigned as usual.
+ * Nested values inside the merged object are replaced, not recursively
+ * merged.
+ * @param {object} obj Object
+ * @param {string} yamlString YAML-serialized object
+ * @param {string} nestedKey Key whose object value should be merged
+ * @returns {void} Nothing
+ */
+export function mergeNestedObjectWithYaml(obj, yamlString, nestedKey) {
+    if (!yamlString || !nestedKey) {
+        return;
+    }
+
+    try {
+        const parsedObject = yaml.parse(yamlString);
+
+        const mergeItem = (item) => {
+            if (!item || typeof item !== 'object' || Array.isArray(item)) {
+                return;
+            }
+
+            const nestedValue = item[nestedKey];
+            if (nestedValue && typeof nestedValue === 'object' && !Array.isArray(nestedValue)) {
+                if (obj[nestedKey] && typeof obj[nestedKey] === 'object' && !Array.isArray(obj[nestedKey])) {
+                    Object.assign(obj[nestedKey], nestedValue);
+                } else {
+                    obj[nestedKey] = nestedValue;
+                }
+
+                const rest = { ...item };
+                delete rest[nestedKey];
+                Object.assign(obj, rest);
+                return;
+            }
+
+            Object.assign(obj, item);
+        };
+
+        if (Array.isArray(parsedObject)) {
+            parsedObject.forEach(mergeItem);
+        } else {
+            mergeItem(parsedObject);
+        }
+    } catch {
+        // Do nothing
+    }
+}
+
+/**
  * Removes keys from the object by YAML-serialized array.
  * @param {object} obj Object
  * @param {string} yamlString YAML-serialized array
@@ -1161,6 +1203,8 @@ export function modelIdMatchesFamily(model, familyRegex) {
  *   https://api.example.com/api/v1    → https://api.example.com/api/v1
  *   https://qianfan.baidubce.com/v2/coding → https://qianfan.baidubce.com/v2/coding
  *
+ * @deprecated Use `normalizeProviderBaseUrl` from `./util/base-url.js`, which
+ * applies the documented base path for each provider.
  * @param {string} str Input URL string
  * @returns {string} Normalized base URL ending with /v1 (or similar versioned path)
  */
@@ -1369,6 +1413,117 @@ export async function getHasIP() {
     }
 
     return { hasIPv6Any, hasIPv4Any, hasIPv6Local, hasIPv4Local };
+}
+
+/**
+ * Checks whether a dotted-quad IPv4 address falls in an RFC 1918 private range.
+ * @param {string} address IPv4 address
+ * @returns {boolean} True for 10/8, 172.16/12, and 192.168/16
+ */
+function isPrivateIPv4(address) {
+    const parts = String(address).split('.').map(Number);
+    if (parts.length !== 4 || parts.some(part => !Number.isInteger(part) || part < 0 || part > 255)) {
+        return false;
+    }
+    if (parts[0] === 10) {
+        return true;
+    }
+    if (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) {
+        return true;
+    }
+    if (parts[0] === 192 && parts[1] === 168) {
+        return true;
+    }
+    return false;
+}
+
+/**
+ * Checks whether a value is a concrete IPv4 address rather than a wildcard.
+ * @param {string} value Address candidate
+ * @returns {boolean} True for a specific dotted-quad address
+ */
+function isSpecificIPv4(value) {
+    const trimmed = String(value || '').trim();
+    if (trimmed === '' || trimmed === '0.0.0.0') {
+        return false;
+    }
+    return trimmed.split('.').length === 4
+        && trimmed.split('.').every(part => /^\d{1,3}$/.test(part) && Number(part) <= 255);
+}
+
+/**
+ * Lists this host's non-loopback IPv4 addresses. Internal and link-local
+ * (`169.254.0.0/16`) entries are dropped; private-range addresses sort
+ * ahead of the rest so the common LAN case surfaces first.
+ * @param {ReturnType<import('node:os').networkInterfaces>} [interfaces] Interface map, injectable for tests
+ * @returns {Array<{ address: string, iface: string }>} Candidate addresses
+ */
+export function getLanAddressCandidates(interfaces = os.networkInterfaces()) {
+    const candidates = [];
+    for (const [iface, addrs] of Object.entries(interfaces ?? {})) {
+        if (!addrs) {
+            continue;
+        }
+        for (const info of addrs) {
+            const isIPv4 = info?.family === 'IPv4' || info?.family === 4;
+            if (!isIPv4 || info.internal) {
+                continue;
+            }
+            if (String(info.address).startsWith('169.254.')) {
+                continue;
+            }
+            candidates.push({ address: info.address, iface });
+        }
+    }
+    candidates.sort((a, b) => {
+        const privateDelta = Number(!isPrivateIPv4(a.address)) - Number(!isPrivateIPv4(b.address));
+        return privateDelta || a.iface.localeCompare(b.iface);
+    });
+    return candidates;
+}
+
+/**
+ * Builds the base URLs a LAN peer could use to reach this server.
+ *
+ * The pairing link derives its address from the request `Host` header, which
+ * is the loopback address whenever the app was opened through it (the mobile
+ * app does exactly that). When the server listens beyond loopback, this
+ * returns the request origin with each reachable interface address
+ * substituted, so the UI can offer the address a peer can actually reach.
+ *
+ * Returns an empty list when the server is loopback-only, because advertising
+ * a LAN address the server is not bound to would be wrong.
+ * @param {string} primaryBaseUrl Origin derived from the request
+ * @param {{ listen?: boolean, listenAddressIPv4?: string }} [cliArgs] Listen configuration
+ * @param {ReturnType<import('node:os').networkInterfaces>} [interfaces] Interface map, injectable for tests
+ * @returns {string[]} Candidate origins, most likely first
+ */
+export function buildLanBaseUrlCandidates(primaryBaseUrl, cliArgs = {}, interfaces = os.networkInterfaces()) {
+    if (!cliArgs?.listen) {
+        return [];
+    }
+    let primary;
+    try {
+        primary = new URL(String(primaryBaseUrl));
+    } catch {
+        return [];
+    }
+    const pinned = String(cliArgs.listenAddressIPv4 || '').trim();
+    const addresses = isSpecificIPv4(pinned)
+        ? [pinned]
+        : getLanAddressCandidates(interfaces).map(candidate => candidate.address);
+    const seen = new Set();
+    const candidates = [];
+    for (const address of addresses) {
+        const url = new URL(primary.toString());
+        url.hostname = address;
+        if (seen.has(url.origin)) {
+            continue;
+        }
+        seen.add(url.origin);
+        candidates.push(url.origin);
+    }
+    return candidates;
 }
 
 

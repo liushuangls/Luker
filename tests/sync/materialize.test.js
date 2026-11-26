@@ -5,17 +5,15 @@
 // lets sqlite/mysql/postgres modes participate in per-file conflict
 // resolution.
 //
-// MySQL/Postgres are exercised by the LAN-sync e2e specs (task 10) under
-// testcontainers; the unit-test surface stays on the always-available fs +
-// sqlite engines and asserts the cross-engine contract there. The two SQL
-// engines share the same listResources/putResource shape, so a sqlite pass
-// is a strong signal the materializer's repo-driven path will hold across
-// the other two.
+// This file stays on the always-available fs + sqlite engines. MySQL and
+// Postgres are covered by materialize-cross-engine.test.js (round-trip
+// matrix) and materialize-records.test.js (per-record access).
 
-import { describe, test, expect } from '@jest/globals';
+import { describe, test, expect, jest } from '@jest/globals';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import git from 'isomorphic-git';
 
 import {
     makeTempFsEngineHarness,
@@ -30,19 +28,21 @@ import { StatsRepo } from '../../src/storage/repositories/stats-repo.js';
 import { WorldInfoRepo } from '../../src/storage/repositories/world-info-repo.js';
 import { recordsEqual } from '../../src/storage/migration/equality.js';
 import { buildSidecarFilename } from '../../src/storage/engines/sidecar-naming.js';
+import { writeTreeFromFiles } from '../../src/sync/pipeline/git-tree.js';
 
 import {
     materializeUserDataIntoWorkdir,
     dematerializeWorkdirIntoUserData,
-    enumerateMaterializedRelPaths,
     buildWorkdirDirectoriesView,
+    buildSnapshotPlan,
+    isSqlBackedCategory,
 } from '../../src/sync/materialize.js';
 
 const SQL_OWNED_CATEGORIES = [
     'chats', 'worlds',
     'openai-presets', 'novelai-presets', 'koboldai-presets', 'textgen-presets',
     'instruct', 'context', 'sysprompt', 'reasoning',
-    'themes', 'movingUI', 'quickreplies',
+    'themes', 'movingUI', 'quickreplies', 'global-states',
     'settings', 'stats',
 ];
 
@@ -57,7 +57,7 @@ function rel(workdir, abs) {
 async function seedPayload(harness) {
     const { engine, handle, dirs } = harness;
     // Pre-create dirs the FS engine doesn't lazy-mkdir for list().
-    for (const k of ['worlds', 'groups', 'groupChats', 'themes', 'movingUI', 'quickreplies']) {
+    for (const k of ['worlds', 'groups', 'groupChats', 'themes', 'movingUI', 'quickreplies', 'states']) {
         fs.mkdirSync(dirs[k], { recursive: true });
     }
 
@@ -116,9 +116,11 @@ async function seedPayload(harness) {
     const themeDoc = { name: 'midnight', vars: { '--bg': '#000' } };
     const movingDoc = { left: 10, top: 20 };
     const qrDoc = { sets: [{ name: 'greetings' }] };
+    const globalStateDoc = { zoom: 1.1, collapsed: false };
     await named.save(handle, 'themes', 'midnight', themeDoc);
     await named.save(handle, 'movingUI', 'panel', movingDoc);
     await named.save(handle, 'quickReplies', 'qrset', qrDoc);
+    await named.save(handle, 'globalStates', 'workbench_ui', globalStateDoc);
 
     const statsDoc = { 'a.png': { user_msg_count: 7 }, timestamp: 1700000000 };
     await stats.save(handle, statsDoc);
@@ -135,6 +137,7 @@ async function seedPayload(harness) {
         themes: { midnight: themeDoc },
         moving: { panel: movingDoc },
         quickReplies: { qrset: qrDoc },
+        globalStates: { workbench_ui: globalStateDoc },
         stats: statsDoc,
     };
 }
@@ -187,64 +190,100 @@ describe('materialize (fs engine — no-op)', () => {
     });
 });
 
-describe('enumerateMaterializedRelPaths (pure)', () => {
-    test('includes chats, worlds, settings, stats when enabled', async () => {
-        const h = await makeTempFsEngineHarness();
-        try {
-            const out = enumerateMaterializedRelPaths({
-                directories: h.dirs,
-                categories: ['chats', 'worlds', 'settings', 'stats'],
-            });
-            expect(out instanceof Set).toBe(true);
-            expect(out.has('settings.json')).toBe(true);
-            expect(out.has('stats.json')).toBe(true);
-            // chats are seeded lazily; the relpath set is structural — it
-            // exists for the chats DIRECTORY parents to be recognized. Even
-            // with no chats on disk yet, the directory paths under chats/
-            // shouldn't pollute the set.
-        } finally {
-            h.cleanup();
+describe('isSqlBackedCategory', () => {
+    test('covers the engine-backed categories and rejects disk-backed ones', () => {
+        for (const id of ['settings', 'stats', 'worlds', 'chats',
+            'openai-presets', 'novelai-presets', 'koboldai-presets', 'textgen-presets',
+            'instruct', 'context', 'sysprompt', 'reasoning',
+            'themes', 'movingUI', 'quickreplies', 'global-states']) {
+            expect(isSqlBackedCategory(id)).toBe(true);
         }
-    });
-
-    test('does NOT include character / avatar / asset paths (fs-engine-owned)', async () => {
-        const h = await makeTempFsEngineHarness();
-        try {
-            const out = enumerateMaterializedRelPaths({
-                directories: h.dirs,
-                categories: ['chats', 'worlds', 'characters', 'avatars', 'assets'],
-            });
-            const all = [...out];
-            for (const p of all) {
-                expect(p.startsWith('characters/')).toBe(false);
-                expect(p.startsWith('User Avatars/')).toBe(false);
-                expect(p.startsWith('assets/')).toBe(false);
-            }
-        } finally {
-            h.cleanup();
-        }
-    });
-
-    test('returns POSIX-style separators only', async () => {
-        const h = await makeTempFsEngineHarness();
-        // Manually drop a chat on disk so enumerate has something to scan.
-        fs.mkdirSync(path.join(h.dirs.chats, 'Alice'), { recursive: true });
-        fs.writeFileSync(path.join(h.dirs.chats, 'Alice', 'c1.jsonl'), '{}\n');
-        try {
-            const out = enumerateMaterializedRelPaths({
-                directories: h.dirs,
-                categories: ['chats'],
-            });
-            for (const p of out) {
-                expect(p.includes('\\')).toBe(false);
-            }
-        } finally {
-            h.cleanup();
+        for (const id of ['characters', 'avatars', 'assets', 'backgrounds',
+            'card-apps', 'skills', 'user-files', 'user-images', 'image-metadata',
+            'vectors', 'comfy-workflows', 'secrets', 'extensions']) {
+            expect(isSqlBackedCategory(id)).toBe(false);
         }
     });
 });
 
+describe('buildSnapshotPlan', () => {
+    const directories = {
+        root: '/data/user',
+        characters: '/data/user/characters',
+        chats: '/data/user/chats',
+        groups: '/data/user/groups',
+        groupChats: '/data/user/groupChats',
+        worlds: '/data/user/worlds',
+        avatars: '/data/user/User Avatars',
+    };
+
+    test('fs engine: walks the live root for every category, no extra sources', () => {
+        const plan = buildSnapshotPlan({
+            engine: { kind: 'fs' },
+            directories,
+            categories: ['characters', 'worlds', 'chats'],
+            workdir: '/data/user/.sync/peer/workdir',
+        });
+        expect(plan.directories).toBe(directories);
+        expect(plan.liveRoot).toBe('/data/user');
+        expect(plan.enabledCategoryIds).toEqual(['characters', 'worlds', 'chats']);
+        expect(plan.additionalSources).toEqual([]);
+    });
+
+    test('sql engine: partitions categories between workdir and live root', () => {
+        const plan = buildSnapshotPlan({
+            engine: { kind: 'sqlite' },
+            directories,
+            categories: ['characters', 'worlds', 'chats', 'avatars', 'settings'],
+            workdir: '/data/user/.sync/peer/workdir',
+        });
+        expect(plan.liveRoot).toBe('/data/user/.sync/peer/workdir');
+        expect(plan.directories.root).toBe('/data/user/.sync/peer/workdir');
+        expect(plan.directories.worlds).toBe('/data/user/.sync/peer/workdir/worlds');
+        expect(plan.enabledCategoryIds).toEqual(['worlds', 'chats', 'settings']);
+        expect(plan.additionalSources).toHaveLength(1);
+        const extra = plan.additionalSources[0];
+        expect(extra.directories).toBe(directories);
+        expect(extra.liveRoot).toBe('/data/user');
+        expect(extra.enabledCategoryIds).toEqual(['characters', 'avatars']);
+    });
+
+    test('sql engine: no additional source when every category is SQL-backed', () => {
+        const plan = buildSnapshotPlan({
+            engine: { kind: 'sqlite' },
+            directories,
+            categories: ['worlds', 'settings'],
+            workdir: '/data/user/.sync/peer/workdir',
+        });
+        expect(plan.additionalSources).toEqual([]);
+    });
+});
+
 describe('materialize (sqlite — exact file layout)', () => {
+    test('materializes every SQL-backed category inside one engine transaction', async () => {
+        const src = await makeTempSqliteEngineHarness();
+        const workdir = mkTmpWorkdir();
+        const spy = jest.spyOn(src.engine, 'withTransaction');
+        try {
+            await seedPayload(src);
+            spy.mockClear();
+            await materializeUserDataIntoWorkdir({
+                handle: src.handle,
+                directories: src.dirs,
+                categories: SQL_OWNED_CATEGORIES,
+                workdir,
+                engine: src.engine,
+            });
+            expect(spy).toHaveBeenCalledTimes(1);
+            expect(fs.existsSync(path.join(workdir, 'settings.json'))).toBe(true);
+            expect(fs.existsSync(path.join(workdir, 'worlds'))).toBe(true);
+        } finally {
+            spy.mockRestore();
+            src.cleanup();
+            fs.rmSync(workdir, { recursive: true, force: true });
+        }
+    });
+
     test('materializes every SQL-owned kind into FS-engine-shaped paths', async () => {
         const src = await makeTempSqliteEngineHarness();
         const workdir = mkTmpWorkdir();
@@ -318,6 +357,9 @@ describe('materialize (sqlite — exact file layout)', () => {
             expect(
                 readJson(path.join(workdir, 'QuickReplies', 'qrset.json')),
             ).toEqual(expected.quickReplies.qrset);
+            expect(
+                readJson(path.join(workdir, 'states', 'workbench_ui.json')),
+            ).toEqual(expected.globalStates.workbench_ui);
         } finally {
             src.cleanup();
             fs.rmSync(workdir, { recursive: true, force: true });
@@ -378,14 +420,62 @@ describe('materialize (sqlite — exact file layout)', () => {
         }
     });
 
-    test('materialize does NOT sweep pre-existing workdir files (deletion is the orchestrator\'s job)', async () => {
-        // The materializer's job is to PROJECT engine state into the workdir; it
-        // does not own deletion of stray pre-existing files. The orchestrator
-        // computes the sweep set from `enumerateMaterializedRelPaths` and unlinks
-        // anything outside that set BEFORE calling materialize. Pinning the
-        // no-sweep behaviour here keeps a future change from accidentally
-        // shifting the contract (either direction) and silently breaking the
-        // orchestrator's two-step flow.
+    test('keeps reference commit bytes of records whose value is unchanged', async () => {
+        const src = await makeTempSqliteEngineHarness();
+        const workdir = mkTmpWorkdir();
+        const gitdir = mkTmpWorkdir('luker-materialize-ref-');
+        const materialize = referenceOids => materializeUserDataIntoWorkdir({
+            handle: src.handle, directories: src.dirs, categories: ['worlds', 'chats'], workdir, engine: src.engine, gitdir, referenceOids,
+        });
+        const reverseKeys = value => (Array.isArray(value)
+            ? value.map(reverseKeys)
+            : value && typeof value === 'object'
+                ? Object.fromEntries(Object.entries(value).reverse().map(([k, v]) => [k, reverseKeys(v)]))
+                : value);
+        const worldPath = 'worlds/Lore.json';
+        const chatPath = 'chats/Alice/c1.jsonl';
+        const read = relPath => fs.readFileSync(path.join(workdir, ...relPath.split('/')));
+        try {
+            await seedPayload(src);
+            await git.init({ fs, gitdir, bare: true, defaultBranch: 'main' });
+            await materialize([]);
+            const ownWorld = read(worldPath);
+            const ownChat = read(chatPath);
+            const reorderedWorld = Buffer.from(JSON.stringify(reverseKeys(JSON.parse(ownWorld.toString())), null, 2));
+            const reorderedChat = Buffer.from(ownChat.toString().split('\n').filter(Boolean).map(line => JSON.stringify(reverseKeys(JSON.parse(line)))).join('\n') + '\n');
+            const commitOf = async (entries) => {
+                const files = new Map();
+                for (const [relPath, bytes] of entries) files.set(relPath, { oid: await git.writeBlob({ fs, gitdir, blob: bytes }), mode: '100644' });
+                const tree = await writeTreeFromFiles({ gitdir, files });
+                return git.commit({ fs, gitdir, message: 'ref', author: { name: 't', email: 't@t' }, tree, noUpdateBranch: true });
+            };
+            const unchanged = await commitOf([[worldPath, reorderedWorld], [chatPath, reorderedChat]]);
+            const changed = await commitOf([[worldPath, Buffer.from(JSON.stringify({ name: 'Lore', entries: {} }))]]);
+
+            await materialize([changed, unchanged]);
+            expect(read(worldPath)).toEqual(reorderedWorld);
+            expect(read(chatPath)).toEqual(reorderedChat);
+
+            await materialize([changed]);
+            expect(read(worldPath)).toEqual(ownWorld);
+            expect(read(chatPath)).toEqual(ownChat);
+
+            const own = await commitOf([[worldPath, ownWorld], [chatPath, ownChat]]);
+            await materialize([own, unchanged]);
+            expect(read(worldPath)).toEqual(ownWorld);
+            expect(read(chatPath)).toEqual(ownChat);
+        } finally {
+            src.cleanup();
+            fs.rmSync(workdir, { recursive: true, force: true });
+            fs.rmSync(gitdir, { recursive: true, force: true });
+        }
+    });
+
+    test('sweeps stale workdir files for enabled categories (deletion propagation)', async () => {
+        // The snapshot walker enumerates the workdir itself, so a record
+        // deleted in the engine must be removed from the workdir here or it
+        // would stay in the desired set and never reach the peer. The sweep
+        // is scoped to the enabled categories' roots only.
         const src = await makeTempSqliteEngineHarness();
         const workdir = mkTmpWorkdir();
         try {
@@ -401,8 +491,12 @@ describe('materialize (sqlite — exact file layout)', () => {
             const worldsAbs = path.join(workdir, worldsRel);
             fs.mkdirSync(worldsAbs, { recursive: true });
             const stalePath = path.join(worldsAbs, 'Stale.json');
-            const staleContent = JSON.stringify({ name: 'Stale', orphan: true });
-            fs.writeFileSync(stalePath, staleContent);
+            fs.writeFileSync(stalePath, JSON.stringify({ name: 'Stale', orphan: true }));
+
+            // A stale file OUTSIDE the enabled category must survive the sweep.
+            const outsidePath = path.join(workdir, 'characters', 'keep-me.png');
+            fs.mkdirSync(path.dirname(outsidePath), { recursive: true });
+            fs.writeFileSync(outsidePath, 'not-worlds');
 
             await materializeUserDataIntoWorkdir({
                 handle: src.handle,
@@ -416,9 +510,33 @@ describe('materialize (sqlite — exact file layout)', () => {
             const worldAPath = path.join(worldsAbs, 'WorldA.json');
             expect(fs.existsSync(worldAPath)).toBe(true);
             expect(readJson(worldAPath)).toEqual(worldDoc);
-            // Stale file is untouched — materializer does not sweep.
-            expect(fs.existsSync(stalePath)).toBe(true);
-            expect(fs.readFileSync(stalePath, 'utf-8')).toBe(staleContent);
+            // Stale file inside the category root is swept.
+            expect(fs.existsSync(stalePath)).toBe(false);
+            // Out-of-scope file is untouched.
+            expect(fs.existsSync(outsidePath)).toBe(true);
+        } finally {
+            src.cleanup();
+            fs.rmSync(workdir, { recursive: true, force: true });
+        }
+    });
+
+    test('sweeps a stale settings.json when the engine record is absent', async () => {
+        const src = await makeTempSqliteEngineHarness();
+        const workdir = mkTmpWorkdir();
+        try {
+            const stalePath = path.join(workdir, 'settings.json');
+            fs.mkdirSync(workdir, { recursive: true });
+            fs.writeFileSync(stalePath, JSON.stringify({ stale: true }));
+
+            await materializeUserDataIntoWorkdir({
+                handle: src.handle,
+                directories: src.dirs,
+                categories: ['settings'],
+                workdir,
+                engine: src.engine,
+            });
+
+            expect(fs.existsSync(stalePath)).toBe(false);
         } finally {
             src.cleanup();
             fs.rmSync(workdir, { recursive: true, force: true });
@@ -469,6 +587,7 @@ describe('dematerialize (sqlite — round-trip)', () => {
             expect(await dstNamed.get(dst.handle, 'themes', 'midnight')).toEqual(expected.themes.midnight);
             expect(await dstNamed.get(dst.handle, 'movingUI', 'panel')).toEqual(expected.moving.panel);
             expect(await dstNamed.get(dst.handle, 'quickReplies', 'qrset')).toEqual(expected.quickReplies.qrset);
+            expect(await dstNamed.get(dst.handle, 'globalStates', 'workbench_ui')).toEqual(expected.globalStates.workbench_ui);
 
             const aliceC1 = await dstChat.get(dst.handle, 'Alice', 'c1');
             expect(recordsEqual('chat', aliceC1, expected.chatAliceC1)).toBe(true);
@@ -588,17 +707,12 @@ describe('dematerialize path-traversal defense', () => {
     // them while still landing a legitimate sibling — proving the guard
     // is targeted, not blanket-skipping.
 
-    test('charDir containing ".." segment is skipped while a legitimate sibling lands', async () => {
-        // `escape..pwn` — single segment containing `..`. Doesn't start
-        // with `.` so it bypasses the leading-dot rule; the `includes('..')`
-        // arm is what rejects it. Without that arm, a peer could push a
-        // tree like `chats/escape..pwn/` and the engine would acquire a
-        // record with that name unchecked.
+    test('embedded double dots in a chat directory remain representable', async () => {
+        // Embedded dots are accepted resource-name bytes, not traversal.
         const dst = await makeTempSqliteEngineHarness();
         const workdir = mkTmpWorkdir();
         try {
-            // Plant the unsafe shape: a charDir whose name embeds `..`,
-            // with one chat file inside.
+            // Preserve the accepted directory name alongside its sibling.
             const chatsAbs = path.join(workdir, 'chats');
             fs.mkdirSync(path.join(chatsAbs, 'escape..pwn'), { recursive: true });
             fs.writeFileSync(
@@ -627,26 +741,20 @@ describe('dematerialize path-traversal defense', () => {
             const alice = await dstChat.get(dst.handle, 'Alice', 'normal');
             expect(alice).not.toBeNull();
             expect(alice.body[0].mes).toBe('hi');
-            // Unsafe charDir did NOT land.
+            // Embedded dots are not traversal segments.
             const hostile = await dstChat.get(dst.handle, 'escape..pwn', 'hostile');
-            expect(hostile).toBeNull();
-            // Confirm via listAll that nothing else slipped in either —
-            // anything containing `..` in its charDir would be a guard
-            // failure regardless of the specific lookup we tried.
+            expect(hostile).not.toBeNull();
+            // Inventory must report the same accepted identity.
             const all = await dstChat.listAll(dst.handle);
-            for (const entry of all) {
-                expect(entry.key.charDir).not.toMatch(/\.\./);
-            }
+            expect(all.some(entry => entry.key.charDir === 'escape..pwn')).toBe(true);
         } finally {
             dst.cleanup();
             fs.rmSync(workdir, { recursive: true, force: true });
         }
     });
 
-    test('leading-dot filename is skipped while a legitimate sibling in the same charDir lands', async () => {
-        // `.hidden.jsonl` — single dot prefix. Covers the host-dotfile
-        // surfacing concern: a peer's tree could include `.DS_Store`,
-        // `.hidden`, etc.; none should become engine records.
+    test('accepted leading-dot chat names are preserved with ordinary siblings', async () => {
+        // A leading dot alone does not make an accepted chat name unsafe.
         const dst = await makeTempSqliteEngineHarness();
         const workdir = mkTmpWorkdir();
         try {
@@ -674,13 +782,9 @@ describe('dematerialize path-traversal defense', () => {
             const normal = await dstChat.get(dst.handle, 'Alice', 'normal');
             expect(normal).not.toBeNull();
             expect(normal.body[0].mes).toBe('hello');
-            // The `.hidden` chat must NOT have been acquired. The leading-dot
-            // filter also covers the `.hidden.jsonl` slice — `.slice(0, -6)`
-            // is `.hidden` which still starts with a dot, but the per-file
-            // gate uses isUnsafeEntryName(entry) which catches the raw
-            // filename before any slice happens.
+            // The accepted dot-leading chat remains independently readable.
             const hidden = await dstChat.get(dst.handle, 'Alice', '.hidden');
-            expect(hidden).toBeNull();
+            expect(hidden).not.toBeNull();
         } finally {
             dst.cleanup();
             fs.rmSync(workdir, { recursive: true, force: true });
@@ -735,7 +839,7 @@ describe('dematerialize path-traversal defense', () => {
         }
     });
 
-    test('leading-dot world filename is skipped while a legitimate sibling lands', async () => {
+    test('accepted leading-dot world names are preserved with ordinary siblings', async () => {
         // Same guard, exercised on the worlds walker so the protection
         // isn't accidentally only covering chats.
         const dst = await makeTempSqliteEngineHarness();
@@ -765,11 +869,9 @@ describe('dematerialize path-traversal defense', () => {
             expect(lore).not.toBeNull();
             expect(lore.name).toBe('Lore');
             const hidden = await dstWorld.get(dst.handle, '.hidden');
-            expect(hidden).toBeNull();
+            expect(hidden).not.toBeNull();
             const names = await dstWorld.listNames(dst.handle);
-            for (const n of names) {
-                expect(n.startsWith('.')).toBe(false);
-            }
+            expect(names).toContain('.hidden');
         } finally {
             dst.cleanup();
             fs.rmSync(workdir, { recursive: true, force: true });

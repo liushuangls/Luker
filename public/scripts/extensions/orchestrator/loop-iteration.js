@@ -8,7 +8,7 @@
  *   - `LOOP_ITERATION_CONTRACT_LINES` — the iteration-mode contract
  *     appended to the user-configurable iteration system prompt. Telling
  *     the AI what fields exist, that finalize is forced on, which tool
- *     to use for partial updates, and when to call continue/finalize.
+ *     to use for partial updates, and how the multi-round loop continues.
  *   - `applyLoopProfilePatchArgs` — merges a partial loop-profile patch
  *     on top of a current loop profile and re-sanitizes. Used by both
  *     the diff preview path (`buildLoopIterationPendingDiffState`) and
@@ -39,7 +39,7 @@ export const LOOP_ITERATION_CONTRACT_LINES = Object.freeze([
     '- The finalize tool is always enabled — it is the only loop terminator. Do not propose disabling tools.finalize; the schema will ignore that field.',
     '- If the user describes a workflow, infer which tool namespaces they need (note / chat / lorebook / memory / search) and propose enabling those while keeping the other tools default-on unless the user explicitly asks to disable them.',
     '- Leave apiPresetName and promptPresetName empty unless the user explicitly requests loop-specific routing. Empty means fallback to the global orchestration API / chat-completion preset.',
-    '- If you set apiPresetName, use only a name from available_connection_profiles. If you set promptPresetName, use only a name from available_local_global_chat_completion_presets or available_card_bound_chat_completion_presets. Card-bound names only resolve on the currently active character card and travel with the card on export; local-global names are portable. Prefer local-global names for a portable loop profile; use a card-bound name only when the profile is meant to ship with the same card.',
+    '- Before setting apiPresetName or promptPresetName, call `luker_orch_list_preset_routing`. Use only an apiPresetName from its available_connection_profiles and only a promptPresetName from its available_local_global_chat_completion_presets or available_card_bound_chat_completion_presets. Card-bound names only resolve on the currently active character card and travel with the card on export; local-global names are portable. Prefer local-global names for a portable loop profile; use a card-bound name only when the profile is meant to ship with the same card.',
     '- Anti-duplication (loop-mode consequences of the shared mental model): the principle was already established — system_prompt is identity, not runtime data; the agent sees raw activated entries with no metadata; uid is a runtime handle. Loop-specific violations: pasting lorebook bodies into system_prompt instead of naming the entry by display name and letting the agent resolve it via `lorebook_list` + `lorebook_get` at runtime; mirroring the user\'s latest message (it lands in the per-turn user brief, not the persistent system_prompt); mirroring chat / character-card / scene context. **Never write a literal `uid: N` into system_prompt** — refer to entries by display name (`comment`) or stable `entry_key` only.',
     '',
     '## Runtime agent lorebook tools (what the loop agent actually has)',
@@ -99,7 +99,7 @@ export const LOOP_ITERATION_CONTRACT_LINES = Object.freeze([
  *   - present + wrong   → throw `invalid_args` so the executor can
  *                         surface a real `{ok:false, error, detail}`
  *                         tool reply (mirrors the anchor-patch contract
- *                         in system-prompt-patch.js)
+ *                         in iteration-library/system-prompt-patch.js)
  *
  * Without the throw the typeof guard used to silently fall back to the
  * current value, the executor reported `{ok:true, changed:false}`, and

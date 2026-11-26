@@ -14,8 +14,8 @@
 //   tool call so the panel's text section gets non-zero bytes (mock
 //   supports both — see `_lib/mockLLM.js`#respondFromRouter).
 
-import { test, expect } from '@playwright/test';
-import { startServer, tearDownServer } from '../_lib/server.js';
+import { test, expect } from '../../harness/playwright.js';
+import { startServer } from '../../harness/server.js';
 import { startMockLLM } from '../_lib/mockLLM.js';
 import {
     bootstrapCustomBackend,
@@ -25,8 +25,8 @@ import {
 import {
     awaitMainUI,
     selectCharacterByName,
-    installMinimalDirectorProfile,
 } from '../_lib/page.js';
+import { installMinimalDirectorProfile } from '../_lib/ui-orchestrator.js';
 
 const FINAL_REPLY =
     '*She does not look up from the chart, but her voice carries.* '
@@ -34,16 +34,17 @@ const FINAL_REPLY =
 
 let server, mock;
 
-test.beforeAll(async () => {
+test.beforeAll(async ({ workerResources }, testInfo) => {
+    const scope = await workerResources.scenario(testInfo.file);
     mock = await startMockLLM({});
-    server = await startServer({ batchKey: 'orchestrator', scenarioId: '68-run-panel-stream' });
+    server = await startServer({ scope, batchKey: 'orchestrator', scenarioId: '68-run-panel-stream' });
     markOnboarded({ dataRoot: server.dataRoot });
     bootstrapCustomBackend({ dataRoot: server.dataRoot, baseURL: mock.baseURL });
     appendConnectionProfile({ dataRoot: server.dataRoot, baseURL: mock.baseURL });
 });
 
 test.afterAll(async () => {
-    await tearDownServer(server);
+
     await mock?.stop();
 });
 
@@ -91,15 +92,13 @@ test.describe('#68 — Run Panel: stream → final commit 1:1', () => {
             btn.click();
         }, '*She steps to the rail, lantern raised against the salt-spray.* "What did the courier see?"');
 
-        // Panel auto-opens on RUN_STARTED.
-        const panel = page.locator('#luker-orch-run-panel');
+        // Shared Run Dock auto-opens on RUN_STARTED.
+        const panel = page.locator('.rpdock.rp-dock');
         await expect(panel).toHaveAttribute('data-state', 'open', { timeout: 30_000 });
 
-        // At least one section <pre> should accumulate bytes. With our
-        // router emitting text alongside write_message, the round's
-        // `text` section gets the announcement string.
+        // At least one rendered textblock or final text should accumulate bytes.
         await expect.poll(async () => {
-            const lens = await panel.locator('.section pre').evaluateAll(
+            const lens = await panel.locator('.rp-textblock, .rp-final-text').evaluateAll(
                 els => els.map(e => (e.textContent || '').length),
             );
             return lens.reduce((s, n) => s + n, 0);

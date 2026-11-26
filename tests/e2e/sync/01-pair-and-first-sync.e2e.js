@@ -3,40 +3,37 @@
 //
 // Per `feedback_e2e_real_user_flow`: two real `startServer` instances
 // on distinct loopback ports / data dirs, a real Playwright browser
-// driving each side, real toastr / popup gestures. No LLM calls in
+// driving each side, real clicks in the Account window. No LLM calls in
 // this flow, so nothing to mock.
 //
 // These specs run in default (single-user) mode. Multi-user pairings
 // are exercised by separate specs in the same directory.
 
-import { test, expect } from '@playwright/test';
+import { test, expect } from '../../harness/playwright.js';
 import fs from 'node:fs';
 import path from 'node:path';
 
-import { startServer, tearDownServer } from '../_lib/server.js';
-import { markOnboarded } from '../_lib/fixtures.js';
+import { startServer } from '../../harness/server.js';
 import { awaitMainUI } from '../_lib/page.js';
 import {
     openLanSyncPanel,
     generatePairingLink,
     acceptPairingLink,
-    resolveAllConflictsAs,
     listPeers,
 } from '../_lib/sync.js';
 
 let A, B;
 
-test.beforeAll(async () => {
-    A = await startServer({
+test.beforeAll(async ({ workerResources }, testInfo) => {
+    const scope = await workerResources.scenario(testInfo.file);
+    A = await startServer({ scope,
         batchKey: 'sync',
         scenarioId: 'pair-A',
     });
-    B = await startServer({
+    B = await startServer({ scope,
         batchKey: 'sync',
         scenarioId: 'pair-B',
     });
-    markOnboarded({ dataRoot: A.dataRoot });
-    markOnboarded({ dataRoot: B.dataRoot });
 
     // Seed A with a world (lorebook). JSON files in `worlds/` go through
     // a straight read/write path with no schema validation that would
@@ -50,10 +47,7 @@ test.beforeAll(async () => {
     );
 });
 
-test.afterAll(async () => {
-    await tearDownServer(A);
-    await tearDownServer(B);
-});
+
 
 test.describe('LAN Sync — pair and first sync', () => {
     test('A generates link → B accepts → B receives A\'s seeded world', async ({ browser }) => {
@@ -88,30 +82,19 @@ test.describe('LAN Sync — pair and first sync', () => {
             localLabel: 'A device',
         });
 
-        // Two valid terminal states:
-        //   - 'warning' — conflicts (the seed `data/` ships worlds on
-        //     both sides, no common ancestor, so every worlds file
-        //     surfaces as a conflict per `attemptMerge`'s
-        //     MergeNotSupportedError fallback).
-        //   - 'success' — clean sync (would happen only if B's seed
-        //     worlds dir was somehow empty; not the realistic case).
-        expect(['warning', 'success']).toContain(acceptOutcome);
+        // Both servers start from the same seed `data/`, so the seed worlds
+        // match byte for byte and merge cleanly. A file added on A only is
+        // never a conflict.
+        expect(acceptOutcome).toBe('success');
 
-        if (acceptOutcome === 'warning') {
-            // Pick A's version for every conflict — that's the "I want
-            // what A has" user intent for a fresh pair.
-            const finalOutcome = await resolveAllConflictsAs(pageB, 'theirs');
-            expect(finalOutcome).toBe('success');
-        }
-
-        // The reconcile step at the end of runPull writes the resolved
-        // tree to disk. Verify A's seeded file landed in B's live data.
+        // The first sync writes the merged tree into B's live data.
+        // Verify A's seeded file landed there.
         await expect.poll(
             () => fs.existsSync(path.join(B.dataRoot, 'default-user', 'worlds', 'A-paired-this.json')),
             { timeout: 10_000 },
         ).toBe(true);
 
-        // The file's content matches what A wrote — proves reconcile
+        // The file's content matches what A wrote — proves the write
         // didn't truncate or scramble the bytes.
         const onB = JSON.parse(fs.readFileSync(
             path.join(B.dataRoot, 'default-user', 'worlds', 'A-paired-this.json'),

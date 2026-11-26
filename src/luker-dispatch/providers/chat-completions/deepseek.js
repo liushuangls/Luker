@@ -1,13 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+import { dispatchLog as console } from '../../logging.js';
 // Copyright (C) 2026 FunnyCups (https://github.com/funnycups)
 //
-// Pure dispatch for DeepSeek chat completions. Extracted from legacy
-// `sendDeepSeekRequest` (src/endpoints/backends/chat-completions.js:1430-1547).
+// Pure dispatch for DeepSeek chat completions.
 // Consumes a DispatchContext (see src/luker-dispatch/context.js) and emits
 // head/chunk/end/error events; never touches Express request/response.
-//
-// Follows the 8-step template established by claude.js (see that file's
-// header for the full recipe).
 
 import { SECRET_KEYS } from '../../../endpoints/secrets.js';
 import {
@@ -16,9 +13,13 @@ import {
     addAssistantPrefix,
     ensureDeepSeekReasoningContent,
     getPromptNames,
+    stripNonChatReplayFields,
 } from '../../../prompt-converters.js';
-import { excludeKeysByYaml, mergeObjectWithYaml } from '../../../util.js';
-import { pipeResponseBodyToEmit } from '../../response-stream.js';
+import { normalizeProviderBaseUrl } from '../../../util/base-url.js';
+import { resolveEffectiveApiKey } from '../../../request-inspector.js';
+import { applyAdditionalParameters } from './custom-params.js';
+import { normalizeReasoningToken } from './reasoning-params.js';
+import { handleProviderDispatchError, relayUpstreamResponse } from './upstream-relay.js';
 
 const API_DEEPSEEK = 'https://api.deepseek.com/beta';
 
@@ -48,7 +49,8 @@ export async function dispatchDeepSeek(ctx) {
 
     let apiUrl;
     try {
-        apiUrl = new URL(body.reverse_proxy || body.base_url || API_DEEPSEEK).toString();
+        apiUrl = normalizeProviderBaseUrl('deepseek', body.reverse_proxy || body.base_url || API_DEEPSEEK);
+        new URL(apiUrl);
     } catch (parseErr) {
         const err = new Error(`DeepSeek upstream URL invalid: ${parseErr?.message || parseErr}`);
         ctx.inspection.fail(err, 400);
@@ -61,13 +63,13 @@ export async function dispatchDeepSeek(ctx) {
         const headers = {};
 
         if (body.logprobs > 0) {
-            bodyParams['top_logprobs'] = body.logprobs;
-            bodyParams['logprobs'] = true;
+            bodyParams.top_logprobs = body.logprobs;
+            bodyParams.logprobs = true;
         }
 
         if (Array.isArray(body.tools) && body.tools.length > 0) {
-            bodyParams['tools'] = body.tools;
-            bodyParams['tool_choice'] = body.tool_choice;
+            bodyParams.tools = body.tools;
+            bodyParams.tool_choice = body.tool_choice;
 
             // DeepSeek doesn't permit empty required arrays.
             bodyParams.tools.forEach(tool => {
@@ -90,23 +92,23 @@ export async function dispatchDeepSeek(ctx) {
             body.messages.push(message);
         }
 
-        mergeObjectWithYaml(bodyParams, body.custom_include_body);
-        mergeObjectWithYaml(headers, body.custom_include_headers);
-
         const processedMessages = addAssistantPrefix(
-            postProcessPrompt(body.messages, PROMPT_PROCESSING_TYPE.SEMI, getPromptNames({ body })),
+            postProcessPrompt(stripNonChatReplayFields(body.messages), PROMPT_PROCESSING_TYPE.SEMI, getPromptNames({ body })),
             bodyParams.tools,
             'prefix',
         );
         ensureDeepSeekReasoningContent(processedMessages);
 
-        if (body.reasoning_effort) {
-            bodyParams['reasoning_effort'] = body.reasoning_effort;
-            bodyParams['thinking'] = { type: 'enabled' };
-            // DeepSeek thinking mode rejects `tool_choice` (returns 400). Strip it here
-            // so the frontend patch is not the only line of defense; `tools` stays and
-            // the service falls back to auto behavior. Forced-function callers rely on retry.
-            delete bodyParams['tool_choice'];
+        const reasoningToken = normalizeReasoningToken(body.reasoning_effort);
+        if (reasoningToken !== 'auto') {
+            bodyParams.thinking = { type: reasoningToken === 'off' ? 'disabled' : 'enabled' };
+            if (reasoningToken !== 'off') {
+                bodyParams.reasoning_effort = reasoningToken;
+                // DeepSeek thinking mode rejects `tool_choice` (returns 400). Strip it here
+                // so the frontend patch is not the only line of defense; `tools` stays and
+                // the service falls back to auto behavior. Forced-function callers rely on retry.
+                delete bodyParams.tool_choice;
+            }
         }
 
         const requestBody = {
@@ -123,10 +125,15 @@ export async function dispatchDeepSeek(ctx) {
             ...bodyParams,
         };
 
-        excludeKeysByYaml(requestBody, body.custom_exclude_body);
+        applyAdditionalParameters(requestBody, headers, body);
 
         const fetchUrl = apiUrl.endsWith('/') ? apiUrl + 'chat/completions' : apiUrl + '/chat/completions';
-        ctx.inspection.attach(fetchUrl, apiKey, requestBody);
+        const requestHeaders = {
+            'Content-Type': 'application/json',
+            'Authorization': 'Bearer ' + apiKey,
+            ...headers,
+        };
+        ctx.inspection.attach(fetchUrl, resolveEffectiveApiKey(requestHeaders, apiKey, ['authorization']), requestBody);
 
         console.debug('DeepSeek request:', requestBody);
 
@@ -134,54 +141,14 @@ export async function dispatchDeepSeek(ctx) {
             method: 'POST',
             signal: ctx.signal,
             body: JSON.stringify(requestBody),
-            headers: {
-                'Content-Type': 'application/json',
-                'Authorization': 'Bearer ' + apiKey,
-                ...headers,
-            },
+            headers: requestHeaders,
         });
 
-        // Architectural contract: every dispatch emits a single head frame
-        // immediately after the upstream fetch resolves, regardless of
-        // status. The WebSocket delivery layer (ws-delivery) uses head to
-        // release the client-side `await headPromise`; without it the
-        // client hangs on subscribe races with setImmediate dispatch.
-        ctx.emit.head({ status: resp.status, headers: resp.headers });
-
-        if (!resp.ok) {
-            let errText = '';
-            try { errText = await resp.text(); } catch { /* body already consumed */ }
-            console.warn(`DeepSeek API returned error: ${resp.status} ${resp.statusText} ${errText}`);
-            const msg = `DeepSeek upstream ${resp.status}: ${errText}`;
-            ctx.inspection.fail(new Error(msg), resp?.status ?? 502);
-            // Surface upstream status + body to the client via chunk + end
-            // (head already emitted above). Client sees
-            // Response.status=<upstream> and Response.body readable so
-            // callers can do `await response.text()` or
-            // `await response.json()` for structured error inspection
-            // (matches legacy handler shape which returned
-            // `.status(4xx).send({error:{...}})`).
-            if (errText) {
-                ctx.emit.chunk(new TextEncoder().encode(errText));
-            }
-            ctx.emit.end();
-            return;
-        }
-
-        if (body.stream) {
-            await pipeResponseBodyToEmit(resp, ctx);
-        } else {
-            const buf = await resp.arrayBuffer();
-            try {
-                const json = JSON.parse(new TextDecoder().decode(buf));
-                console.debug('DeepSeek response:', json);
-            } catch { /* non-JSON body — skip debug log */ }
-            ctx.emit.chunk(new Uint8Array(buf));
-            ctx.emit.end();
-        }
+        await relayUpstreamResponse(ctx, resp, {
+            label: 'DeepSeek',
+            stream: Boolean(requestBody.stream),
+        });
     } catch (err) {
-        try { ctx.inspection.fail(err); } catch { /* inspection best-effort */ }
-        console.error('Error communicating with DeepSeek API: ', err);
-        ctx.emit.error(err);
+        handleProviderDispatchError(ctx, err, 'DeepSeek');
     }
 }

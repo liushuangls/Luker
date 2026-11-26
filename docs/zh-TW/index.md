@@ -18,7 +18,7 @@ features:
     title: 記憶圖
     details: 聊天內容會被提取成帶類型的節點（角色、地點、事件、劇情線），回覆前由召回環節選出最相關的記憶並注入上下文。主角返回先前到訪的地點時，長期沒有登場的早期角色會被回憶起來。
   - icon: 🎭
-    title: 多Agent編排
+    title: 多 Agent 編排
     details: 回覆開始撰寫之前，agent 團隊會先探索上下文並創作正文——壓縮上下文、草擬走向、審校方案。執行模式從固定流水線到導演團隊。
   - icon: 🧩
     title: 技能
@@ -28,8 +28,8 @@ features:
     details: 透過對話修改角色卡和世界書。改動以 diff 形式供你逐條批准；帶 CardApp 的角色卡直接進入完整的工作台。
   - icon: 🔍
     title: 搜尋外掛
-    details: 角色可以在對話中途聯網搜尋。DuckDuckGo、SearXNG、Brave 任選——既可以作為模型自行呼叫的工具，也可以作為預請求 agent，在生成前自動搜尋並將結果寫入世界書。
-  - icon: 📱
-    title: Android 應用
-    details: 後端完全在應用內執行，手機同時充當伺服端和介面。安裝 APK 即可使用——不需要 Termux、不需要手動安裝 Node、不需要連接埠轉送。
+    details: 角色可以在對話中途聯網搜尋，使用搜尋外掛中設定的 provider——既可以作為模型自行呼叫的工具，也可以作為預請求 agent，在生成前自動搜尋並將結果寫入世界書。
+  - icon: 🖥️
+    title: 獨立 App
+    details: 以桌面端或行動端 App 執行完整的伺服端和介面，支援 macOS、Windows、Linux、Android、HarmonyOS。開啟即可開始對話——不需要 Termux、不需要手動安裝 Node、不需要連接埠轉送。
 ---

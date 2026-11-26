@@ -35,7 +35,7 @@
 
 import { DIRECTOR_PURE_PRESET_NAME, DIRECTOR_PURE_PRESET_BODY } from './pure-preset-body.js';
 import { i18n, i18nFormat } from './i18n.js';
-import { decodeCardBoundOptionValue } from '../../character/preset-ref-codec.js';
+import { decodeCardBoundOptionValue } from '../../lib/preset-ref-codec.js';
 
 let pendingPresetSnapshot = null;
 

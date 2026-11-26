@@ -1,17 +1,18 @@
 // #66 — each regex lane applies its scripts EXACTLY ONCE per outgoing
 // request, and never bleeds into the other lane.
 //
-// Regression lock for the lane-semantics refactor (Tasks 1–3): user
-// scripts scoped to the main pipeline (`promptOnly`) must cook main
-// generation payloads only; scripts scoped to plugins (`pluginOnly`)
-// must cook plugin-built payloads (memory-graph extraction here) only;
-// floor messages converted via `floorRecordToTaskMessage` carry an
-// internal provenance marker so the dispatch layer skips a second
-// application — and that marker must never reach the network.
+// Regression lock for the lane-semantics refactor: user scripts scoped to
+// the main pipeline (`promptOnly` alone) must cook main generation
+// payloads only; scripts scoped to the plugin request lane
+// (`pluginLanes: ['request']`) must cook plugin-built payloads
+// (memory-graph extraction here) only; floor messages converted via
+// `floorRecordToTaskMessage` carry an internal provenance marker so the
+// dispatch layer skips a second application — and that marker must never
+// reach the network.
 //
-// Sentinel scheme: two user rules, `/SENTINEL-P/g` → 'P'
-// (`promptOnly`) and `/SENTINEL-D/g` → 'D' (`pluginOnly`), both
-// placed on user + AI text with no depth bounds. The card's greeting
+// Sentinel scheme: two user rules, `/SENTINEL-P/g` → 'P' (`promptOnly`)
+// and `/SENTINEL-D/g` → 'D' (`pluginLanes: ['request']`),
+// both placed on user + AI text with no depth bounds. The card's greeting
 // carries `SENTINEL-P SENTINEL-D` adjacently, and every scripted
 // reply repeats both marks spread through the sentence. So:
 //   - a main-generation payload must show `P SENTINEL-D`
@@ -23,10 +24,10 @@
 //   - NO outgoing message object may carry the internal
 //     `sourceFloorIndex` provenance marker.
 
-import { test, expect } from '@playwright/test';
+import { test, expect } from '../../harness/playwright.js';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { startServer, tearDownServer } from '../_lib/server.js';
+import { startServer } from '../../harness/server.js';
 import { startMockLLM } from '../_lib/mockLLM.js';
 import { bootstrapCustomBackend, appendConnectionProfile, markOnboarded } from '../_lib/fixtures.js';
 import { disableTagImportPopup, writeEmbeddedCharacter } from '../character/_helpers.js';
@@ -34,9 +35,8 @@ import {
     awaitMainUI,
     selectCharacterByName,
     sendMessageAndAwaitReply,
-    openExtensionsDrawer,
-    openInlineDrawer,
 } from '../_lib/page.js';
+import { fillMgGraph, setMgSettings } from '../_lib/ui-mg-varops.js';
 
 const FIRST_MES = '*Ash unrolls a fresh survey chart across the table, weighting its corners with brass fixtures.* "Look here — along the old reef line my predecessor inked two marks I cannot account for: SENTINEL-P SENTINEL-D, side by side where the kelp shelf meets the deep channel. Help me decide which of them to keep before the tide turns."';
 
@@ -52,9 +52,10 @@ const TURNS = [
 
 let server, mock;
 
-test.beforeAll(async () => {
+test.beforeAll(async ({ workerResources }, testInfo) => {
+    const scope = await workerResources.scenario(testInfo.file);
     mock = await startMockLLM({ scriptedReplies: [...REPLIES] });
-    server = await startServer({ batchKey: 'memorygraph', scenarioId: 'plugin-lane-once' });
+    server = await startServer({ scope, batchKey: 'memorygraph', scenarioId: 'plugin-lane-once' });
     markOnboarded({ dataRoot: server.dataRoot });
     bootstrapCustomBackend({ dataRoot: server.dataRoot, baseURL: mock.baseURL });
     appendConnectionProfile({ dataRoot: server.dataRoot, baseURL: mock.baseURL });
@@ -90,7 +91,7 @@ test.beforeAll(async () => {
             placement: [1, 2],
             disabled: false,
             markdownOnly: false,
-            pluginOnly: true,
+            pluginLanes: ['request'],
             minDepth: null,
             maxDepth: null,
         },
@@ -121,15 +122,18 @@ test.beforeAll(async () => {
 });
 
 test.afterAll(async () => {
-    await tearDownServer(server);
+
     await mock?.stop();
 });
 
-async function fillGraphViaUi(page) {
-    await openExtensionsDrawer(page);
-    await openInlineDrawer(page, 'memory_graph_settings');
-    await page.locator('#luker_rpg_memory_tabs .luker-tabs-tab[data-luker-tab-key="graph"]').click();
-    await page.locator('#luker_rpg_memory_fill').click();
+// Memory Graph issues more than one request shape: the extraction pass, and —
+// when `extractMode` is `crawl` — a bounded exploration pass ahead of it. Both
+// are plugin requests, so neither belongs to the main-lane bucket. The crawl
+// pass carries `luker_rpg_extract_crawl_*` tools instead of the extraction
+// tools, so matching the `luker_rpg_extract_` prefix covers both.
+function isMemoryGraphBody(body) {
+    return Array.isArray(body?.tools)
+        && body.tools.some(t => String(t?.function?.name || '').startsWith('luker_rpg_extract_'));
 }
 
 function isExtractionBody(body) {
@@ -153,22 +157,9 @@ test.describe('#66 — plugin lane applied exactly once, lanes never bleed', () 
             await sendMessageAndAwaitReply(page, t);
         }
 
-        // Enable MG through the real checkboxes only.
-        await openExtensionsDrawer(page);
-        await openInlineDrawer(page, 'memory_graph_settings').catch(() => {});
-        await page.evaluate(() => {
-            for (const id of ['luker_rpg_memory_enabled', 'luker_rpg_memory_auto_extraction_enabled']) {
-                const el = document.getElementById(id);
-                if (!el) continue;
-                if (!el.checked) {
-                    el.checked = true;
-                    el.dispatchEvent(new Event('input', { bubbles: true }));
-                    el.dispatchEvent(new Event('change', { bubbles: true }));
-                }
-            }
-        });
-
-        await fillGraphViaUi(page);
+        // Enable MG through Memory Lens Settings only, then Fill Graph.
+        await setMgSettings(page, { enabled: true, autoExtractionEnabled: true });
+        await fillMgGraph(page, { closeAfter: true });
         await expect.poll(() => {
             const bodies = mock.requests
                 .map(r => r.body)
@@ -180,7 +171,7 @@ test.describe('#66 — plugin lane applied exactly once, lanes never bleed', () 
             .filter(r => r.url.endsWith('/chat/completions'))
             .map(r => r.body);
         const extractionBodies = chatBodies.filter(isExtractionBody);
-        const mainGenBodies = chatBodies.filter(b => !isExtractionBody(b));
+        const mainGenBodies = chatBodies.filter(b => !isMemoryGraphBody(b));
         expect(mainGenBodies.length, 'the two turns must produce main-generation requests').toBeGreaterThanOrEqual(1);
         expect(extractionBodies.length, 'Fill Graph must fire at least one extraction request').toBeGreaterThanOrEqual(1);
 
@@ -188,23 +179,25 @@ test.describe('#66 — plugin lane applied exactly once, lanes never bleed', () 
         const extractionBlob = extractionBodies.flatMap(messageContents).join('\n');
 
         // Main lane: promptOnly rule cooked SENTINEL-P exactly once;
-        // pluginOnly rule stayed out of the main pipeline entirely.
+        // the plugin-lane rule stayed out of the main pipeline.
         expect(mainBlob, 'main payload shows P cooked next to untouched SENTINEL-D').toContain('P SENTINEL-D');
         expect(mainBlob, 'promptOnly script consumed every SENTINEL-P').not.toContain('SENTINEL-P');
-        expect(mainBlob, 'pluginOnly script must not touch main-generation payloads').toContain('SENTINEL-D');
+        expect(mainBlob, 'plugin-lane script must not touch main-generation payloads').toContain('SENTINEL-D');
 
-        // Plugin lane: pluginOnly rule cooked SENTINEL-D exactly once;
-        // promptOnly rule stayed out of plugin-built payloads.
+        // Plugin lane: the request-lane rule cooked SENTINEL-D exactly once;
+        // the promptOnly rule stayed out of plugin-built payloads.
         expect(extractionBlob, 'extraction payload shows SENTINEL-P next to cooked D').toContain('SENTINEL-P D');
-        expect(extractionBlob, 'pluginOnly script consumed every SENTINEL-D').not.toContain('SENTINEL-D');
+        expect(extractionBlob, 'plugin-lane script consumed every SENTINEL-D').not.toContain('SENTINEL-D');
         expect(extractionBlob, 'promptOnly script must not touch extraction payloads').toContain('SENTINEL-P');
 
         // Neither lane ran twice: no doubled replacement artifacts in ANY
         // outgoing request's message content. Standalone tokens only —
         // words like "ADD" inside prompt boilerplate are not artifacts.
+        // The extraction prompt legitimately contains the date placeholder
+        // "YYYY-MM-DD", whose "DD" is not an artifact; strip it first.
         const ARTIFACT = /\b(PP|DD|PD|DP)\b/;
         for (const body of chatBodies) {
-            const blob = messageContents(body).join('\n');
+            const blob = messageContents(body).join('\n').replace(/YYYY-MM-DD/g, '');
             expect(blob, `no double-application artifacts in request: ${blob.slice(0, 200)}`).not.toMatch(ARTIFACT);
         }
 

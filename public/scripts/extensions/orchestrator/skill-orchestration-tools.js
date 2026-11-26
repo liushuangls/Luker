@@ -99,13 +99,14 @@ export function registerSkillOrchestrationTools() {
         exec: async (args, ctx) => {
             const visible = requireVisibleSet(ctx, 'skill_read');
             const target = resolveVisibleSkill(args.name, visible, 'skill_read');
-            return await skillsApi.readFile({
+            const { sha256: _sha256, ...file } = await skillsApi.readFile({
                 scope: target.scope,
                 name: args.name,
                 path: args.path,
                 offset: args.offset,
                 limit: args.limit,
             });
+            return file;
         },
     });
 
@@ -123,7 +124,7 @@ export function registerSkillOrchestrationTools() {
                 },
                 flags: {
                     type: 'string',
-                    description: "RegExp flags. 'gm' by default. 'g' is auto-injected if you omit it.",
+                    description: 'RegExp flags. \'gm\' by default. \'g\' is auto-injected if you omit it.',
                     default: 'gm',
                 },
                 path: { type: 'string', description: 'Optional file path within the skill. All files are scanned if omitted.' },

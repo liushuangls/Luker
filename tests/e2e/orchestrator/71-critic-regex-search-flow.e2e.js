@@ -23,8 +23,8 @@
 //   against pure functions and paid the server-boot cost despite
 //   testing module contracts.
 
-import { test, expect } from '@playwright/test';
-import { startServer, tearDownServer } from '../_lib/server.js';
+import { test, expect } from '../../harness/playwright.js';
+import { startServer } from '../../harness/server.js';
 import { startMockLLM } from '../_lib/mockLLM.js';
 import {
     bootstrapCustomBackend,
@@ -35,21 +35,22 @@ import {
     awaitMainUI,
     selectCharacterByName,
     sendMessageAndAwaitReply,
-    installMinimalDirectorProfile,
 } from '../_lib/page.js';
+import { installMinimalDirectorProfile } from '../_lib/ui-orchestrator.js';
 
 let server, mock;
 
-test.beforeAll(async () => {
+test.beforeAll(async ({ workerResources }, testInfo) => {
+    const scope = await workerResources.scenario(testInfo.file);
     mock = await startMockLLM({ scriptedReplies: ['*ack*'] });
-    server = await startServer({ batchKey: 'orchestrator', scenarioId: '71-critic-regex' });
+    server = await startServer({ scope, batchKey: 'orchestrator', scenarioId: '71-critic-regex' });
     markOnboarded({ dataRoot: server.dataRoot });
     bootstrapCustomBackend({ dataRoot: server.dataRoot, baseURL: mock.baseURL });
     appendConnectionProfile({ dataRoot: server.dataRoot, baseURL: mock.baseURL });
 });
 
 test.afterAll(async () => {
-    await tearDownServer(server);
+
     await mock?.stop();
 });
 
@@ -144,9 +145,9 @@ test.describe('#71 — Critic regex search: extended director-driven branches', 
         const ORIGINAL_PHRASE = '三个破浪点';
         const REPLACEMENT_PHRASE = '北方的三道暗流';
         const ORIGINAL_DRAFT =
-            `*她把图卷在膝上摊开，指尖轻按其中一处。*\n\n`
+            '*她把图卷在膝上摊开，指尖轻按其中一处。*\n\n'
             + `「今夜${ORIGINAL_PHRASE}都在那里。`
-            + `若你愿意，我们可以等到月落再下灯。」`;
+            + '若你愿意，我们可以等到月落再下灯。」';
         const CRITIC_VERDICT = `VOTE: edit. Replace "${ORIGINAL_PHRASE}" with "${REPLACEMENT_PHRASE}".`;
 
         await awaitMainUI(page, server.baseURL);

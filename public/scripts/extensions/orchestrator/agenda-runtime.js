@@ -50,8 +50,6 @@ import { createFirstChunkBarrier } from './dispatch-barrier.js';
 import {
     AGENDA_PLANNER_TOOL,
     AGENDA_RESULT_TOOL,
-    DEFAULT_AGENDA_PLANNER_PROMPT,
-    DEFAULT_AGENDA_PLANNER_SYSTEM_PROMPT,
     ORCH_EXECUTION_MODE_AGENDA,
     ORCH_NODE_TYPE_WORKER,
 } from './defaults.js';
@@ -68,7 +66,8 @@ import {
 } from './agenda-profile.js';
 import {
     createAgendaPlannerDraft,
-    sanitizeIdentifierToken,
+    normalizeIdToken,
+    resolveStoredIdReference,
 } from './editable-spec.js';
 import { toReadableYamlText } from './output-formatting.js';
 import { buildAutoInjectedNodePromptPrelude } from './review-feedback.js';
@@ -77,6 +76,7 @@ import {
     finishRun, setRoundStatus, setSectionStatus, startRun, addTokenUsage,
 } from './run-state/store.js';
 import { i18n, i18nFormat } from './i18n.js';
+import { requireStoredPrompt } from '../../lib/prompt-values.js';
 import { getChatKey } from './snapshot-cache.js';
 import { normalizeNodeType } from './spec-schema.js';
 import { getPreviousOrchestrationCapsuleText } from './snapshot-cache.js';
@@ -313,19 +313,19 @@ function finishRuntimeNodeAttempt(trace, attempt, details = {}) {
     });
 }
 
-export const AGENDA_TODO_STATUSES = Object.freeze(['todo', 'doing', 'done', 'blocked', 'dropped']);
+const AGENDA_TODO_STATUSES = Object.freeze(['todo', 'doing', 'done', 'blocked', 'dropped']);
 
-export function normalizeAgendaTodoStatus(value) {
+function normalizeAgendaTodoStatus(value) {
     const normalized = String(value || '').trim().toLowerCase();
     return AGENDA_TODO_STATUSES.includes(normalized) ? normalized : 'todo';
 }
 
-export function createAgendaRunId() {
+function createAgendaRunId() {
     return `agenda_run_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
 }
 
-export function createAgendaTodo({ id = '', goal = '', status = 'todo' } = {}) {
-    const todoId = sanitizeIdentifierToken(id, '');
+function createAgendaTodo({ id = '', goal = '', status = 'todo' } = {}) {
+    const todoId = normalizeIdToken(id, '');
     const goalText = String(goal || '').trim();
     if (!todoId || !goalText) {
         return null;
@@ -337,7 +337,7 @@ export function createAgendaTodo({ id = '', goal = '', status = 'todo' } = {}) {
     };
 }
 
-export function buildAgendaRecentChatText(messages, settings = extension_settings[MODULE_NAME]) {
+function buildAgendaRecentChatText(messages, settings = extension_settings[MODULE_NAME]) {
     const source = Array.isArray(messages) ? messages : [];
     // All three roles: getRecentMessages slices keep interleaved system
     // floors, and their text used to surface in recent_chat verbatim.
@@ -361,7 +361,7 @@ export function buildAgendaRecentChatText(messages, settings = extension_setting
         .join('\n');
 }
 
-export function buildAgendaLastUserText(messages) {
+function buildAgendaLastUserText(messages) {
     const source = Array.isArray(messages) ? messages : [];
     const { index, message } = extractLastUserMessage(source);
     if (index < 0 || !message) return '';
@@ -370,7 +370,7 @@ export function buildAgendaLastUserText(messages) {
     return record?.mesCooked ?? String(message?.mes ?? '');
 }
 
-export function selectAgendaRuns(runs = [], selectedRunIds = null) {
+function selectAgendaRuns(runs = [], selectedRunIds = null) {
     const selected = selectedRunIds instanceof Set ? selectedRunIds : null;
     return (Array.isArray(runs) ? runs : []).filter((run) => {
         if (!selected) {
@@ -380,7 +380,7 @@ export function selectAgendaRuns(runs = [], selectedRunIds = null) {
     });
 }
 
-export function buildAgendaSelectedRunOutputsText(runs = [], selectedRunIds = null) {
+function buildAgendaSelectedRunOutputsText(runs = [], selectedRunIds = null) {
     const source = selectAgendaRuns(runs, selectedRunIds);
     if (source.length === 0) {
         return '(none)';
@@ -391,7 +391,7 @@ export function buildAgendaSelectedRunOutputsText(runs = [], selectedRunIds = nu
     ].join('\n')).join('\n\n');
 }
 
-export function buildAgendaDistillerOutputText(runs = [], selectedRunIds = null) {
+function buildAgendaDistillerOutputText(runs = [], selectedRunIds = null) {
     const selectedSource = selectAgendaRuns(runs, selectedRunIds);
     const selectedDistiller = selectedSource.filter(run => String(run?.agent || '') === 'distiller' && String(run?.outputText || '').trim());
     if (selectedDistiller.length > 0) {
@@ -401,7 +401,7 @@ export function buildAgendaDistillerOutputText(runs = [], selectedRunIds = null)
     return allDistiller.length > 0 ? String(allDistiller[allDistiller.length - 1]?.outputText || '') : '(none)';
 }
 
-export function upsertAgendaTodo(state, nextTodo) {
+function upsertAgendaTodo(state, nextTodo) {
     if (!state || !Array.isArray(state.todos) || !nextTodo) {
         return;
     }
@@ -421,10 +421,32 @@ export function upsertAgendaTodo(state, nextTodo) {
     });
 }
 
-export function buildAgendaSharedContextText(context, payload, messages) {
+/**
+ * Resolve effective Agenda runtime limits from `profile.limits` with legacy
+ * global settings fallback when omitted or invalid.
+ *
+ * @param {object|null} profile
+ * @param {object|null} settings
+ * @returns {{ plannerMaxRounds: number, maxConcurrentAgents: number, maxTotalRuns: number }}
+ */
+export function resolveAgendaLimits(profile = null, settings = extension_settings[MODULE_NAME]) {
+    const limits = profile?.limits && typeof profile.limits === 'object' ? profile.limits : {};
+    const pickPositiveInt = (candidate, fallback) => {
+        const n = Math.floor(Number(candidate));
+        return Number.isFinite(n) && n >= 1 ? n : fallback;
+    };
+    return {
+        plannerMaxRounds: pickPositiveInt(limits.plannerMaxRounds, getAgendaPlannerMaxRounds(settings)),
+        maxConcurrentAgents: pickPositiveInt(limits.maxConcurrentAgents, getAgendaMaxConcurrentAgents(settings)),
+        maxTotalRuns: pickPositiveInt(limits.maxTotalRuns, getAgendaMaxTotalRuns(settings)),
+    };
+}
+
+export function buildAgendaSharedContextText(context, payload, messages, profile = null) {
     const settings = extension_settings[MODULE_NAME];
     const recent = buildAgendaRecentChatText(messages, settings);
     const lastUserText = buildAgendaLastUserText(messages);
+    const limits = resolveAgendaLimits(profile, settings);
     return [
         '## shared_context',
         '### recent_chat',
@@ -438,9 +460,9 @@ export function buildAgendaSharedContextText(context, payload, messages) {
         '### runtime_limits',
         '```yaml',
         toReadableYamlText({
-            planner_max_rounds: getAgendaPlannerMaxRounds(settings),
-            max_concurrent_agents: getAgendaMaxConcurrentAgents(settings),
-            max_total_runs: getAgendaMaxTotalRuns(settings),
+            planner_max_rounds: limits.plannerMaxRounds,
+            max_concurrent_agents: limits.maxConcurrentAgents,
+            max_total_runs: limits.maxTotalRuns,
             node_iteration_max_rounds: getNodeIterationMaxRounds(settings),
             review_rerun_max_rounds: getReviewRerunMaxRounds(settings),
         }, '{}'),
@@ -448,7 +470,7 @@ export function buildAgendaSharedContextText(context, payload, messages) {
     ].join('\n');
 }
 
-export function buildAgendaTodosText(todos = []) {
+function buildAgendaTodosText(todos = []) {
     return [
         '## todo_board',
         '```yaml',
@@ -464,7 +486,7 @@ export function buildAgendaTodosText(todos = []) {
     ].join('\n');
 }
 
-export function buildAgendaRunsText(runs = [], selectedRunIds = null) {
+function buildAgendaRunsText(runs = [], selectedRunIds = null) {
     const source = selectAgendaRuns(runs, selectedRunIds);
     if (source.length === 0) {
         return [
@@ -493,7 +515,7 @@ export function buildAgendaRunsText(runs = [], selectedRunIds = null) {
     ].join('\n\n');
 }
 
-export function syncAgendaTrace(trace, state) {
+function syncAgendaTrace(trace, state) {
     if (!trace || typeof trace !== 'object' || !state || typeof state !== 'object') {
         return;
     }
@@ -512,7 +534,7 @@ export function applyAgendaPlannerOps(state, plannerStep = {}) {
     }
     for (const rawOp of Array.isArray(plannerStep?.todo_ops) ? plannerStep.todo_ops : []) {
         const op = String(rawOp?.op || '').trim().toLowerCase();
-        const todoId = sanitizeIdentifierToken(rawOp?.todo_id, '');
+        const todoId = normalizeIdToken(rawOp?.todo_id, '');
         if (!todoId) {
             continue;
         }
@@ -544,8 +566,8 @@ export function normalizeAgendaDispatches(state, plannerStep = {}, profile = {},
     const agents = profile?.agents && typeof profile.agents === 'object' ? profile.agents : {};
     const knownRunIds = new Set((Array.isArray(state?.runs) ? state.runs : []).map(run => String(run?.runId || '')).filter(Boolean));
     for (const rawDispatch of Array.isArray(plannerStep?.dispatches) ? plannerStep.dispatches : []) {
-        const todoId = sanitizeIdentifierToken(rawDispatch?.todo_id, '');
-        const agent = sanitizeIdentifierToken(rawDispatch?.agent, '');
+        const todoId = normalizeIdToken(rawDispatch?.todo_id, '');
+        const agent = resolveStoredIdReference(agents, rawDispatch?.agent);
         const taskBrief = String(rawDispatch?.task_brief || '').trim();
         if (!todoId || !agent || !taskBrief || !agents[agent]) {
             continue;
@@ -565,9 +587,9 @@ export function normalizeAgendaDispatches(state, plannerStep = {}, profile = {},
             inputRunIds,
         });
     }
-    const maxConcurrent = getAgendaMaxConcurrentAgents(settings);
-    const remainingRunBudget = Math.max(0, getAgendaMaxTotalRuns(settings) - Number(state?.runs?.length || 0));
-    return dispatches.slice(0, Math.min(maxConcurrent, remainingRunBudget));
+    const { maxConcurrentAgents, maxTotalRuns } = resolveAgendaLimits(profile, settings);
+    const remainingRunBudget = Math.max(0, maxTotalRuns - Number(state?.runs?.length || 0));
+    return dispatches.slice(0, Math.min(maxConcurrentAgents, remainingRunBudget));
 }
 
 export async function runAgendaPlannerStep(context, payload, messages, profile, state, abortSignal = null) {
@@ -578,27 +600,16 @@ export async function runAgendaPlannerStep(context, payload, messages, profile, 
     const apiPresetName = resolveOrchestrationAgentApiPresetName(settings, planner)?.name || '';
     const promptText = [
         '## planner_prompt',
-        String(planner?.userPromptTemplate || DEFAULT_AGENDA_PLANNER_PROMPT),
+        requireStoredPrompt(planner.userPromptTemplate, i18n('Fill in the prompt or reset it to the default.')),
         '',
         buildAutoInjectedNodePromptPrelude({
             previousOrchestration,
             approvedReviewFeedbackEntries: [],
         }),
-        buildAgendaSharedContextText(context, payload, messages),
+        buildAgendaSharedContextText(context, payload, messages, profile),
         buildAgendaAvailableAgentsText(profile),
         buildAgendaTodosText(state?.todos),
         buildAgendaRunsText(state?.runs),
-        [
-            '## planner_contract',
-            '- Maintain the todo board explicitly through todo_ops.',
-            '- Dispatch only agent ids listed in available_agents.',
-            '- Dispatch only the next useful agent calls. Parallelize only truly independent work.',
-            '- Read complete prior run outputs before adding new work.',
-            '- Normal planner steps should include dispatches. todo_ops is optional.',
-            '- Only the final planner step should include finalize.',
-            '- finalize must be a concise reason/summary string.',
-            '- Do not include dispatches in the same step that includes finalize.',
-        ].join('\n'),
     ].filter(Boolean).join('\n\n');
     const runtimeWorldInfo = await resolveOrchestrationRuntimeWorldInfo(context, settings, {
         worldInfoMessages: messages,
@@ -607,10 +618,8 @@ export async function runAgendaPlannerStep(context, payload, messages, profile, 
         forceWorldInfoResimulate: Boolean(payload?.forceWorldInfoResimulate),
         abortSignal,
     });
-    const systemText = String(planner?.systemPrompt || DEFAULT_AGENDA_PLANNER_SYSTEM_PROMPT).trim()
-        || 'Return concise guidance through function-call fields.';
-    const userText = promptText.trim()
-        || 'Use function-call fields only. Do not put JSON strings into summary.';
+    const systemText = requireStoredPrompt(planner.systemPrompt, i18n('Fill in the prompt or reset it to the default.'));
+    const userText = promptText.trim();
     // Persistent Open Notes surfaced to the planner too — dispatch
     // decisions depend on knowing which plot threads are already open
     // (so the planner doesn't dispatch a notes_curator to open something
@@ -733,7 +742,7 @@ export async function runAgendaTextAgent(context, payload, messages, profile, st
     ).trim();
     const promptText = [
         '## planner_prompt',
-        String(planner?.userPromptTemplate || DEFAULT_AGENDA_PLANNER_PROMPT),
+        requireStoredPrompt(planner.userPromptTemplate, i18n('Fill in the prompt or reset it to the default.')),
         '',
         buildAutoInjectedNodePromptPrelude({
             previousOrchestration,
@@ -752,7 +761,7 @@ export async function runAgendaTextAgent(context, payload, messages, profile, st
         String(dispatch?.taskBrief || ''),
         '```',
         finalReason ? ['## finalize_reason', '```text', String(finalReason || ''), '```'].join('\n') : '',
-        buildAgendaSharedContextText(context, payload, messages),
+        buildAgendaSharedContextText(context, payload, messages, profile),
         buildAgendaRunsText(state?.runs, selectedRunIds),
         [
             '## agenda_mode_output_override',
@@ -998,6 +1007,14 @@ export async function runAgendaTextAgent(context, payload, messages, profile, st
         // refine on the next round.
         const assistantToolCallEntries = calls.map(tc => {
             const normalizedName = String(tc?.name || '').replace(/\./g, '_');
+            const callSig = typeof tc?.signature === 'string' && tc.signature.length > 0
+                ? tc.signature
+                : (typeof tc?.raw?.signature === 'string' && tc.raw.signature.length > 0
+                    ? tc.raw.signature
+                    : (typeof tc?.raw?.thoughtSignature === 'string' && tc.raw.thoughtSignature.length > 0 ? tc.raw.thoughtSignature : null));
+            const callExtra = tc?.extra_content && typeof tc.extra_content === 'object'
+                ? structuredClone(tc.extra_content)
+                : (tc?.raw?.extra_content && typeof tc.raw.extra_content === 'object' ? structuredClone(tc.raw.extra_content) : null);
             return {
                 id: String(tc?.id || makeRuntimeToolCallId()),
                 type: 'function',
@@ -1005,6 +1022,8 @@ export async function runAgendaTextAgent(context, payload, messages, profile, st
                     name: normalizedName,
                     arguments: canonicalStringifyArgs(tc?.args),
                 },
+                ...(callSig ? { signature: callSig } : {}),
+                ...(callExtra ? { extra_content: callExtra } : {}),
                 source: resolveToolSource(normalizedName, toolContext),
             };
         });
@@ -1012,8 +1031,12 @@ export async function runAgendaTextAgent(context, payload, messages, profile, st
             role: 'assistant',
             content: String(detailed?.assistantText || ''),
             ...(detailed?.reasoning ? { reasoning: String(detailed.reasoning) } : {}),
+            ...(typeof detailed?.signature === 'string' && detailed.signature.length > 0 ? { signature: detailed.signature } : {}),
             ...(Array.isArray(detailed?.reasoningBlocks) && detailed.reasoningBlocks.length > 0 ? { reasoning_blocks: detailed.reasoningBlocks } : {}),
             ...(Array.isArray(detailed?.reasoningDetails) && detailed.reasoningDetails.length > 0 ? { reasoning_details: detailed.reasoningDetails } : {}),
+            ...(Array.isArray(detailed?.nativeParts) && detailed.nativeParts.length > 0 ? { native_parts: detailed.nativeParts } : {}),
+            ...(Array.isArray(detailed?.nativeContentBlocks) && detailed.nativeContentBlocks.length > 0 ? { native_content_blocks: detailed.nativeContentBlocks } : {}),
+            ...(Array.isArray(detailed?.responsesOutputItems) && detailed.responsesOutputItems.length > 0 ? { responses_output_items: detailed.responsesOutputItems } : {}),
             tool_calls: assistantToolCallEntries,
         });
         conversation.messages.push({
@@ -1139,7 +1162,7 @@ export async function runAgendaOrchestration(context, payload, messages, profile
     // the registry holds).
     const customToolRegistry = buildPerRunCustomToolRegistry(profile, trace, recordRuntimeEvent);
     syncAgendaTrace(trace, state);
-    const plannerMaxRounds = Math.max(1, Math.floor(Number(profile?.limits?.plannerMaxRounds) || getAgendaPlannerMaxRounds(settings)));
+    const { plannerMaxRounds, maxTotalRuns } = resolveAgendaLimits(profile, settings);
     let finalizeReason = '';
 
     try {
@@ -1273,13 +1296,14 @@ export async function runAgendaOrchestration(context, payload, messages, profile
             }));
             state.runs.push(...newRuns);
             syncAgendaTrace(trace, state);
-            if (state.runs.length >= getAgendaMaxTotalRuns(settings)) {
+            if (state.runs.length >= maxTotalRuns) {
                 finalizeReason = 'Reached maxTotalRuns limit. Finalizing with collected work.';
                 break;
             }
         }
 
-        const finalAgentId = sanitizeIdentifierToken(profile?.finalAgentId, Object.keys(profile?.agents || {})[0] || 'finalizer');
+        const finalAgentId = resolveStoredIdReference(profile?.agents, profile?.finalAgentId)
+            || Object.keys(profile?.agents || {})[0] || 'finalizer';
         if (!profile?.agents?.[finalAgentId]) {
             throw new Error(`Agenda final agent '${finalAgentId}' is not configured.`);
         }
@@ -1355,7 +1379,9 @@ export async function runAgendaOrchestration(context, payload, messages, profile
     } catch (error) {
         finalizeRuntimeTrace(trace, 'failed', { error: String(error?.message || error) });
         try {
-            finishRun({ runId, status: 'error', error: String(error?.message || error) });
+            // A stop from the run panel or an aborted generation aborts the
+            // run's signal; report that as aborted rather than as a failure.
+            finishRun({ runId, status: payload?.signal?.aborted ? 'aborted' : 'error', error: String(error?.message || error) });
         } catch (_) { /* run may already be cleared */ }
         throw error;
     }

@@ -41,7 +41,7 @@ import {
 import { DEFAULT_LOOP_SYSTEM_PROMPT } from './loop-default-prompt.js';
 import { sanitizeCustomTools } from './custom-tools-sanitize.js';
 import { seedDefaultCustomToolsIfNeeded } from './seed-default-custom-tools.js';
-import { STATE_ERROR_REASONS } from '../../state-errors.js';
+import { STATE_ERROR_REASONS } from '../../lib/state-errors.js';
 import { sanitizeLorebookFilter } from './lorebook-filter.js';
 
 const STATE_NAMESPACE = 'luker_orchestrator_anchors';
@@ -216,7 +216,7 @@ export function seedDefaultLayer2Customs(input) {
     return { ...tools, memory: undefined, search: undefined, custom: mergedCustom };
 }
 
-const LOOP_PROFILE_DEFAULTS = Object.freeze({
+export const LOOP_PROFILE_DEFAULTS = Object.freeze({
     mode: ORCH_EXECUTION_MODE_LOOP,
     apiPresetName: '',
     promptPresetName: '',
@@ -312,7 +312,7 @@ export function sanitizeAgentToolFlags(input, { defaultAllOn = false, forceFinal
     const customIn = tools.custom && typeof tools.custom === 'object' ? tools.custom : {};
     const customOut = {};
     for (const [k, v] of Object.entries(customIn)) {
-        customOut[String(k)] = v === false ? false : true;
+        customOut[String(k)] = v !== false;
     }
     // Legacy → custom translator. memory + search tools used to live in
     // their own top-level namespaces; they are now Layer-2 extension tools
@@ -340,7 +340,7 @@ export function sanitizeAgentToolFlags(input, { defaultAllOn = false, forceFinal
         if (customOut[fullName] !== undefined) continue; // explicit custom.<name> wins
         const explicit = legacyMemory ? legacyMemory[verb] : undefined;
         if (explicit !== undefined) {
-            customOut[fullName] = explicit === false ? false : true;
+            customOut[fullName] = explicit !== false;
         } else if (!def) {
             // Override mode: omitted verbs are explicitly off, matching
             // the pre-Layer-2 namespace contract.
@@ -355,7 +355,7 @@ export function sanitizeAgentToolFlags(input, { defaultAllOn = false, forceFinal
         if (customOut[fullName] !== undefined) continue; // explicit custom.<name> wins
         const explicit = legacySearch ? legacySearch[verb] : undefined;
         if (explicit !== undefined) {
-            customOut[fullName] = explicit === false ? false : true;
+            customOut[fullName] = explicit !== false;
         } else if (!def) {
             // Override mode: omitted verbs are explicitly off, matching
             // the pre-Layer-2 namespace contract.
@@ -619,7 +619,7 @@ let floorStatePromise = null;
  * sync with chat structure by core driving `settleXxx` from `floor-state.js`
  * on every structural transition — callers do not need to recreate it.
  */
-export async function getFloorStateInstance(context) {
+async function getFloorStateInstance(context) {
     if (!floorStatePromise) {
         if (typeof context?.createFloorState !== 'function') {
             throw new Error('[orchestrator] createFloorState API is unavailable in extension context.');

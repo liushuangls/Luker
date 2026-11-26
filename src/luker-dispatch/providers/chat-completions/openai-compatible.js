@@ -1,36 +1,23 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+import { dispatchLog as console } from '../../logging.js';
 // Copyright (C) 2026 FunnyCups (https://github.com/funnycups)
 //
-// Shared "OpenAI-compatible" chat-completions dispatch. Covers 13 providers
-// that all speak the OpenAI Chat Completions wire format and share a single
-// fetch/stream tail. Extracted from the legacy else-if cascade at
-// src/endpoints/backends/chat-completions.js:2947-3396 (lines ~3251-3378 for
-// the shared tail after the 13 per-provider branches).
+// Shared OpenAI-compatible chat-completions dispatch covering 13 providers
+// that speak the OpenAI Chat Completions wire format and share one upstream
+// fetch/relay tail.
 //
 // Providers routed here (dispatch key = ctx.body.chat_completion_source):
 //   OPENAI, OPENROUTER, CUSTOM, PERPLEXITY, GROQ, FIREWORKS, NANOGPT,
 //   POLLINATIONS, MOONSHOT, COMETAPI, ZAI, SILICONFLOW, WORKERS_AI
 //
-// Everything else (CLAUDE, AI21, MAKERSUITE, VERTEXAI, MISTRALAI, COHERE,
-// DEEPSEEK, AIMLAPI, XAI, CHUTES, MINIMAX, ELECTRONHUB, AZURE_OPENAI) has
-// its own dedicated dispatch file.
-//
 // Consumes a DispatchContext (see src/luker-dispatch/context.js) and emits
 // head/chunk/end/error events; never touches Express request/response.
-//
-// Follows the 8-step template established by claude.js. Per-provider quirks
-// (URL, key resolution, extra headers, body params) live in `resolveXxx`
-// resolvers; the shared tail handles the fetch, stream forwarding, and
-// error mapping.
 
 import {
     CHAT_COMPLETION_SOURCES,
     GEMINI_SAFETY,
-    NANOGPT_REASONING_EFFORT_MAP,
     OPENAI_FIXED_REASONING_EFFORT,
-    OPENAI_REASONING_EFFORT_MAP,
     OPENAI_REASONING_EFFORT_MODELS,
-    OPENAI_VERBOSITY_MODELS,
     OPENROUTER_HEADERS,
     POLLINATIONS_ENDPOINT,
     SILICONFLOW_ENDPOINT,
@@ -41,13 +28,11 @@ import { SECRET_KEYS } from '../../../endpoints/secrets.js';
 import { getCookieSecret } from '../../../users.js';
 import { TEXT_COMPLETION_MODELS } from '../../../endpoints/tokenizers.js';
 import {
-    excludeKeysByYaml,
     getConfigValue,
-    mergeObjectWithYaml,
     modelIdMatchesFamily,
-    normalizeOpenAIBaseUrl,
     uuidv4,
 } from '../../../util.js';
+import { normalizeProviderBaseUrl } from '../../../util/base-url.js';
 import {
     addAssistantPrefix,
     addOpenRouterSignatures,
@@ -59,14 +44,25 @@ import {
     postProcessPrompt,
     PROMPT_PROCESSING_TYPE,
     renameAssistantReasoningToReasoningContent,
+    stripNonChatReplayFields,
 } from '../../../prompt-converters.js';
-import { pipeResponseBodyToEmit } from '../../response-stream.js';
 import { GeminiHistoryCache } from '../../gemini-history-cache.js';
+import { resolveEffectiveApiKey } from '../../../request-inspector.js';
+import { resolveOpenAIEffort, passthroughReasoningEffort, applyReasoningExclude, normalizeReasoningToken } from './reasoning-params.js';
+import { applyAdditionalParameters } from './custom-params.js';
+import {
+    emitCapabilityConflict,
+    handleProviderDispatchError,
+    relayUpstreamResponse,
+    resolveClaudeCacheConfig,
+} from './upstream-relay.js';
+import {
+    resolveOpenAIModelCapabilities,
+    validateOpenAIChatCapabilities,
+} from '../../../../public/scripts/lib/provider-capabilities.js';
 
 const geminiHistoryCache = new GeminiHistoryCache();
 
-// Provider base URLs (mirror the constants defined at the top of
-// src/endpoints/backends/chat-completions.js:95-122).
 const API_OPENAI = 'https://api.openai.com/v1';
 const API_PERPLEXITY = 'https://api.perplexity.ai';
 const API_GROQ = 'https://api.groq.com/openai/v1';
@@ -75,7 +71,6 @@ const API_POLLINATIONS = 'https://gen.pollinations.ai/v1';
 const API_POLLINATIONS_ANON = 'https://text.pollinations.ai/v1';
 const API_MOONSHOT = 'https://api.moonshot.ai/v1';
 const API_FIREWORKS = 'https://api.fireworks.ai/inference/v1';
-const API_COMETAPI = 'https://api.cometapi.com/v1';
 const API_ZAI_COMMON = 'https://api.z.ai/api/paas/v4';
 const API_ZAI_CODING = 'https://api.z.ai/api/coding/paas/v4';
 const API_SILICONFLOW = 'https://api.siliconflow.com/v1';
@@ -94,14 +89,12 @@ function getAffinityKey() {
     return affinityKey;
 }
 
-// Cache for cacheable (writing) OpenRouter model IDs. Populated on-demand by
-// isOpenRouterModelCacheable; mirrors the module-scope cache used by the
-// legacy handler (chat-completions.js:171).
+// Cache for cacheable (writing) OpenRouter model IDs, populated on demand by
+// isOpenRouterModelCacheable.
 const openRouterCacheableModels = [];
 
 /**
- * Build a minimal Express-request shim for legacy helpers that expect
- * `.body` (e.g. getPromptNames).
+ * Build a minimal request shim for helpers expecting `.body` (e.g. getPromptNames).
  * @param {object} ctx DispatchContext
  * @returns {{ body: any }}
  */
@@ -110,34 +103,7 @@ function shim(ctx) {
 }
 
 /**
- * Mirror of legacy resolveClaudeCacheConfig() in chat-completions.js:134.
- * Reads UI-driven body fields with config.yaml fallback.
- * @param {object} body ctx.body
- */
-function resolveClaudeCacheConfig(body) {
-    const sysFromBody = body?.claude_enable_system_prompt_cache;
-    const depthFromBody = body?.claude_caching_at_depth;
-    const ttlFromBody = body?.claude_extended_ttl;
-
-    const enableSystemPromptCache = typeof sysFromBody === 'boolean'
-        ? sysFromBody
-        : getConfigValue('claude.enableSystemPromptCache', false, 'boolean');
-
-    const useExtendedTtl = typeof ttlFromBody === 'boolean'
-        ? ttlFromBody
-        : getConfigValue('claude.extendedTTL', false, 'boolean');
-    const cacheTTL = useExtendedTtl ? '1h' : '5m';
-
-    const depthRaw = typeof depthFromBody === 'number'
-        ? depthFromBody
-        : getConfigValue('claude.cachingAtDepth', -1, 'number');
-    const cachingAtDepth = Number.isInteger(depthRaw) && depthRaw >= 0 ? depthRaw : -1;
-
-    return { cacheTTL, enableSystemPromptCache, cachingAtDepth };
-}
-
-/**
- * Mirror of legacy resolveGeminiSystemPromptCache() in chat-completions.js:160.
+ * Resolve Gemini system-prompt caching toggle from body or config.yaml.
  * @param {object} body ctx.body
  */
 function resolveGeminiSystemPromptCache(body) {
@@ -148,7 +114,6 @@ function resolveGeminiSystemPromptCache(body) {
 }
 
 /**
- * Mirror of legacy getOpenRouterTransforms() in chat-completions.js:223.
  * @param {object} body ctx.body
  * @returns {string[] | undefined}
  */
@@ -161,7 +126,6 @@ function getOpenRouterTransforms(body) {
 }
 
 /**
- * Mirror of legacy getOpenRouterPlugins() in chat-completions.js:239.
  * @param {object} body ctx.body
  * @returns {any[]}
  */
@@ -172,8 +136,7 @@ function getOpenRouterPlugins(body) {
 }
 
 /**
- * Mirror of legacy isOpenRouterModelCacheable() in chat-completions.js:179.
- * Uses ctx.fetch so tests can stub.
+ * Query OpenRouter's models endpoint to verify prompt-cache write support.
  * @param {object} ctx DispatchContext
  * @param {string} modelId
  * @returns {Promise<boolean|null>} true/false when verified from the models
@@ -210,8 +173,8 @@ async function isOpenRouterModelCacheable(ctx, modelId) {
 }
 
 /**
- * Mirror of legacy setJsonObjectFormat() in chat-completions.js:255.
- * Mutates bodyParams and appends a schema-hint user message.
+ * Mutates bodyParams to request `json_object` output and appends a schema-hint
+ * user message for providers without native json_schema support.
  * @param {object} bodyParams
  * @param {any[]} messages
  * @param {object} jsonSchema
@@ -231,11 +194,11 @@ function setJsonObjectFormat(bodyParams, messages, jsonSchema) {
 // or throws (async allowed) to short-circuit dispatch.
 // ---------------------------------------------------------------------------
 
-/** OPENAI — chat-completions.js:2947-2966 */
+/** OPENAI */
 async function resolveOpenAI(ctx) {
     const body = ctx.body;
     const isTextCompletion = detectTextCompletion(body);
-    const apiUrl = normalizeOpenAIBaseUrl(body.reverse_proxy || body.base_url || API_OPENAI);
+    const apiUrl = normalizeProviderBaseUrl('openai', body.reverse_proxy || body.base_url || API_OPENAI);
     const apiKey = body.proxy_password || ctx.secrets.read(SECRET_KEYS.OPENAI) || '';
     const headers = {};
     /** @type {any} */
@@ -247,6 +210,10 @@ async function resolveOpenAI(ctx) {
         bodyParams.top_logprobs = bodyParams.logprobs;
         bodyParams.logprobs = true;
     }
+    if (!isTextCompletion && body.stream) {
+        // Native OpenAI Chat Completions streaming requires explicit opt-in to emit usage.
+        bodyParams.stream_options = { include_usage: true };
+    }
     if (getConfigValue('openai.randomizeUserId', false, 'boolean')) {
         bodyParams.user = uuidv4();
     }
@@ -254,7 +221,7 @@ async function resolveOpenAI(ctx) {
     return { apiUrl, apiKey, headers, bodyParams };
 }
 
-/** OPENROUTER — chat-completions.js:2967-3055 */
+/** OPENROUTER */
 async function resolveOpenRouter(ctx) {
     const body = ctx.body;
     const apiUrl = 'https://openrouter.ai/api/v1';
@@ -267,8 +234,9 @@ async function resolveOpenRouter(ctx) {
     const bodyParams = {
         transforms: getOpenRouterTransforms(body),
         plugins: getOpenRouterPlugins(body),
-        reasoning: { exclude: !includeReasoning },
+        reasoning: {},
     };
+    applyReasoningExclude(bodyParams.reasoning, includeReasoning);
     if (body.logprobs > 0) {
         bodyParams.top_logprobs = body.logprobs;
         bodyParams.logprobs = true;
@@ -287,7 +255,8 @@ async function resolveOpenRouter(ctx) {
         bodyParams.provider.quantizations = body.quantizations;
     }
     if (body.use_fallback) bodyParams.route = 'fallback';
-    if (body.reasoning_effort) bodyParams.reasoning.effort = body.reasoning_effort;
+    const openrouterEffort = passthroughReasoningEffort(body.reasoning_effort);
+    if (openrouterEffort) bodyParams.reasoning.effort = openrouterEffort;
     if (body.verbosity) bodyParams.verbosity = body.verbosity;
     if (body.json_schema) {
         bodyParams.response_format = {
@@ -341,11 +310,11 @@ async function resolveOpenRouter(ctx) {
     return { apiUrl, apiKey, headers, bodyParams, geminiCacheOptions };
 }
 
-/** CUSTOM — chat-completions.js:3056-3083 */
+/** CUSTOM */
 async function resolveCustom(ctx) {
     const body = ctx.body;
     const isTextCompletion = detectTextCompletion(body);
-    const apiUrl = normalizeOpenAIBaseUrl(body.custom_url);
+    const apiUrl = normalizeProviderBaseUrl('custom', body.custom_url);
     const apiKey = ctx.secrets.read(SECRET_KEYS.CUSTOM);
     /** @type {any} */
     const headers = {};
@@ -358,8 +327,6 @@ async function resolveCustom(ctx) {
         bodyParams.top_logprobs = bodyParams.logprobs;
         bodyParams.logprobs = true;
     }
-    mergeObjectWithYaml(bodyParams, body.custom_include_body);
-    mergeObjectWithYaml(headers, body.custom_include_headers);
     embedOpenRouterMedia(body.messages, { audio: true, video: false });
     if (body.json_schema) {
         bodyParams.response_format = {
@@ -374,15 +341,17 @@ async function resolveCustom(ctx) {
     return { apiUrl, apiKey, headers, bodyParams };
 }
 
-/** PERPLEXITY — chat-completions.js:3084-3099 */
+/** PERPLEXITY */
 async function resolvePerplexity(ctx) {
     const body = ctx.body;
     const apiUrl = API_PERPLEXITY;
     const apiKey = ctx.secrets.read(SECRET_KEYS.PERPLEXITY);
     const headers = {};
     /** @type {any} */
-    const bodyParams = { reasoning_effort: body.reasoning_effort };
-    body.messages = postProcessPrompt(body.messages, PROMPT_PROCESSING_TYPE.STRICT, getPromptNames(shim(ctx)));
+    const bodyParams = {};
+    const effort = passthroughReasoningEffort(body.reasoning_effort);
+    if (effort) bodyParams.reasoning_effort = effort;
+    body.messages = postProcessPrompt(stripNonChatReplayFields(body.messages), PROMPT_PROCESSING_TYPE.STRICT, getPromptNames(shim(ctx)));
     if (body.json_schema) {
         bodyParams.response_format = {
             type: 'json_schema',
@@ -392,7 +361,7 @@ async function resolvePerplexity(ctx) {
     return { apiUrl, apiKey, headers, bodyParams };
 }
 
-/** GROQ — chat-completions.js:3100-3115 */
+/** GROQ */
 async function resolveGroq(ctx) {
     const body = ctx.body;
     const apiUrl = API_GROQ;
@@ -400,6 +369,17 @@ async function resolveGroq(ctx) {
     const headers = {};
     /** @type {any} */
     const bodyParams = {};
+    // Groq only accepts reasoning_effort on Qwen3 and GPT-OSS models; other
+    // models reject a non-default value with a 400. GPT-OSS does not support
+    // reasoning_format, so it is only used to hide reasoning elsewhere.
+    const isGroqGptOss = /gpt-oss/i.test(body.model);
+    const groqSupportsEffort = /qwen3|gpt-oss/i.test(body.model);
+    const groqToken = normalizeReasoningToken(body.reasoning_effort);
+    if (groqToken === 'off') {
+        if (!isGroqGptOss) bodyParams.reasoning_format = 'hidden';
+    } else if (groqToken !== 'auto' && groqSupportsEffort) {
+        bodyParams.reasoning_effort = groqToken;
+    }
     if (body.json_schema) {
         bodyParams.response_format = {
             type: 'json_schema',
@@ -414,7 +394,7 @@ async function resolveGroq(ctx) {
     return { apiUrl, apiKey, headers, bodyParams };
 }
 
-/** FIREWORKS — chat-completions.js:3116-3131 (structurally identical to GROQ) */
+/** FIREWORKS */
 async function resolveFireworks(ctx) {
     const body = ctx.body;
     const apiUrl = API_FIREWORKS;
@@ -422,8 +402,9 @@ async function resolveFireworks(ctx) {
     const headers = {};
     /** @type {any} */
     const bodyParams = {};
-    if (body.reasoning_effort) {
-        bodyParams.reasoning_effort = body.reasoning_effort;
+    const effort = passthroughReasoningEffort(body.reasoning_effort);
+    if (effort) {
+        bodyParams.reasoning_effort = effort;
     }
     if (body.json_schema) {
         bodyParams.response_format = {
@@ -442,7 +423,7 @@ async function resolveFireworks(ctx) {
     return { apiUrl, apiKey, headers, bodyParams };
 }
 
-/** NANOGPT — chat-completions.js:3132-3168 */
+/** NANOGPT */
 async function resolveNanogpt(ctx) {
     const body = ctx.body;
     const apiUrl = API_NANOGPT;
@@ -463,10 +444,11 @@ async function resolveNanogpt(ctx) {
     if (body.min_p !== undefined) bodyParams.min_p = body.min_p;
     if (body.top_a !== undefined) bodyParams.top_a = body.top_a;
     if (body.repetition_penalty !== undefined) bodyParams.repetition_penalty = body.repetition_penalty;
-    if (body.reasoning_effort) {
-        const effort = NANOGPT_REASONING_EFFORT_MAP[body.reasoning_effort] ?? body.reasoning_effort;
-        bodyParams.reasoning = { effort: effort };
-    }
+    const effort = passthroughReasoningEffort(body.reasoning_effort);
+    const reasoning = {};
+    if (effort) reasoning.effort = effort;
+    if (!body.include_reasoning) reasoning.exclude = true;
+    if (Object.keys(reasoning).length) bodyParams.reasoning = reasoning;
     const isClaude = /(?:^|\/)claude[-_]/.test(body.model);
     if (enableSystemPromptCache && isClaude) {
         bodyParams.cache_control = { 'enabled': true, 'ttl': cacheTTL };
@@ -474,7 +456,7 @@ async function resolveNanogpt(ctx) {
     return { apiUrl, apiKey, headers, bodyParams };
 }
 
-/** POLLINATIONS — chat-completions.js:3169-3184 (uses readSecret with secret_id, not readProviderSecret) */
+/** POLLINATIONS (uses explicit secret_id lookup) */
 async function resolvePollinations(ctx) {
     const body = ctx.body;
     const isAnonymous = body.pollinations_endpoint === POLLINATIONS_ENDPOINT.ANONYMOUS;
@@ -487,7 +469,8 @@ async function resolvePollinations(ctx) {
         seed: body.seed ?? Math.floor(Math.random() * 99999999),
     };
     if (!isAnonymous) {
-        bodyParams.reasoning_effort = body.reasoning_effort;
+        const effort = passthroughReasoningEffort(body.reasoning_effort);
+        if (effort) bodyParams.reasoning_effort = effort;
         if (body.json_schema) {
             bodyParams.response_format = {
                 type: 'json_schema',
@@ -545,18 +528,21 @@ function getKimiModelFamily(model) {
 }
 
 function applyMoonshotReasoningParams(bodyParams, model, effort) {
-    const hasEffort = typeof effort === 'string' && effort.length > 0;
+    const token = normalizeReasoningToken(effort);
     const family = getKimiModelFamily(model);
     if (family === 'k3') {
-        if (!hasEffort || effort === 'auto') {
+        if (token === 'auto' || token === 'off') {
             return;
         }
-        // K3 accepts low/high/max only; ST's six buckets collapse onto them.
-        const K3_EFFORT_MAP = { min: 'low', low: 'low', medium: 'high', high: 'high', max: 'max' };
-        bodyParams.reasoning_effort = K3_EFFORT_MAP[effort];
+        // K3 accepts low/high/max only; the canonical buckets collapse onto them.
+        const K3_EFFORT_MAP = { minimal: 'low', low: 'low', medium: 'high', high: 'high', xhigh: 'high', max: 'max' };
+        bodyParams.reasoning_effort = K3_EFFORT_MAP[token];
         return;
     }
     if (family === 'k2.7-code') {
+        if (token === 'off') {
+            return;
+        }
         bodyParams.thinking = { type: 'enabled' };
         return;
     }
@@ -564,19 +550,14 @@ function applyMoonshotReasoningParams(bodyParams, model, effort) {
         // keep:'all' = Preserved Thinking. K2.6's server default is keep:null,
         // which silently drops echoed historical reasoning_content — without
         // this, the reasoning we replay from chat history is ignored upstream.
-        if (!hasEffort || effort === 'auto') {
-            bodyParams.thinking = { type: 'enabled', keep: 'all' };
-            return;
-        }
-        // min is the only ST bucket that maps to thinking off; the rest enable it.
-        bodyParams.thinking = { type: effort === 'min' ? 'disabled' : 'enabled', keep: 'all' };
+        bodyParams.thinking = { type: token === 'off' ? 'disabled' : 'enabled', keep: 'all' };
     }
 }
 
-/** MOONSHOT — chat-completions.js:3185-3195 */
+/** MOONSHOT */
 async function resolveMoonshot(ctx) {
     const body = ctx.body;
-    const apiUrl = new URL(body.reverse_proxy || body.base_url || API_MOONSHOT).toString();
+    const apiUrl = normalizeProviderBaseUrl('moonshot', body.reverse_proxy || body.base_url || API_MOONSHOT);
     const apiKey = body.proxy_password || ctx.secrets.read(SECRET_KEYS.MOONSHOT) || '';
     const headers = {};
     /** @type {any} */
@@ -596,38 +577,34 @@ async function resolveMoonshot(ctx) {
     return { apiUrl, apiKey, headers, bodyParams };
 }
 
-/** COMETAPI — chat-completions.js:3196-3203 (temporarily disabled upstream) */
-async function resolveCometapi(ctx) {
-    const body = ctx.body;
-    // Mirror legacy behavior: read config then throw. The throw propagates to
-    // dispatchOpenAICompatible's catch and becomes emit.error.
-    const apiUrl = API_COMETAPI;
-    const apiKey = ctx.secrets.read(SECRET_KEYS.COMETAPI);
-    const headers = {};
-    /** @type {any} */
-    const bodyParams = { reasoning_effort: body.reasoning_effort };
-    // Preserve unused reads to avoid dead-code warnings and match legacy sequencing.
-    void apiUrl; void apiKey; void headers; void bodyParams;
+/** COMETAPI (temporarily disabled upstream) */
+async function resolveCometapi() {
     throw new Error('This provider is temporarily disabled.');
 }
 
-/** ZAI — chat-completions.js:3204-3217 */
+/** ZAI */
 async function resolveZai(ctx) {
     const body = ctx.body;
     const defaultApiUrl = body.zai_endpoint === ZAI_ENDPOINT.CODING ? API_ZAI_CODING : API_ZAI_COMMON;
-    const apiUrl = new URL(body.reverse_proxy || body.base_url || defaultApiUrl).toString();
+    const apiUrl = normalizeProviderBaseUrl('zai', body.reverse_proxy || body.base_url || defaultApiUrl);
     const apiKey = body.proxy_password || ctx.secrets.read(SECRET_KEYS.ZAI) || '';
     const headers = { 'Accept-Language': 'en-US,en' };
     /** @type {any} */
     const bodyParams = {};
-    if (body.reasoning_effort) bodyParams.thinking = { type: 'enabled' };
+    const zaiToken = normalizeReasoningToken(body.reasoning_effort);
+    if (zaiToken !== 'auto') {
+        bodyParams.thinking = { type: zaiToken === 'off' ? 'disabled' : 'enabled' };
+        if (zaiToken !== 'off') {
+            bodyParams.reasoning_effort = zaiToken;
+        }
+    }
     if (body.json_schema) {
         setJsonObjectFormat(bodyParams, body.messages, body.json_schema);
     }
     return { apiUrl, apiKey, headers, bodyParams };
 }
 
-/** SILICONFLOW — chat-completions.js:3218-3227 */
+/** SILICONFLOW */
 async function resolveSiliconflow(ctx) {
     const body = ctx.body;
     const apiUrl = body.siliconflow_endpoint === SILICONFLOW_ENDPOINT.CN
@@ -636,6 +613,11 @@ async function resolveSiliconflow(ctx) {
     const headers = {};
     /** @type {any} */
     const bodyParams = {};
+    if (body.min_p !== undefined) bodyParams.min_p = body.min_p;
+    const siliconflowToken = normalizeReasoningToken(body.reasoning_effort);
+    if (siliconflowToken !== 'auto') {
+        bodyParams.enable_thinking = siliconflowToken !== 'off';
+    }
     if (body.json_schema) {
         setJsonObjectFormat(bodyParams, body.messages, body.json_schema);
     }
@@ -643,9 +625,8 @@ async function resolveSiliconflow(ctx) {
 }
 
 /**
- * WORKERS_AI — chat-completions.js:3228-3245.
- * Uses readSecret with secret_id (not readProviderSecret) and constructs a
- * per-account URL. Missing account_id short-circuits (throws → emit.error).
+ * WORKERS_AI
+ * Uses explicit secret_id lookup and constructs a per-account URL.
  */
 async function resolveWorkersai(ctx) {
     const body = ctx.body;
@@ -659,6 +640,8 @@ async function resolveWorkersai(ctx) {
     const headers = {};
     /** @type {any} */
     const bodyParams = { repetition_penalty: body.repetition_penalty };
+    const effort = passthroughReasoningEffort(body.reasoning_effort);
+    if (effort) bodyParams.reasoning_effort = effort;
     if (body.json_schema) {
         bodyParams.response_format = {
             type: 'json_schema',
@@ -685,7 +668,7 @@ const RESOLVERS = {
 };
 
 /**
- * Detect text-completion mode. Mirrors chat-completions.js:2945.
+ * Detect text-completion mode.
  * @param {object} body ctx.body
  */
 function detectTextCompletion(body) {
@@ -719,17 +702,20 @@ export async function dispatchOpenAICompatible(ctx) {
         // Reasoning effort. Official OpenAI stays on the model allowlist.
         // Custom forwards any resolved effort: the endpoint may be a proxy
         // whose model names are not in OPENAI_REASONING_EFFORT_MODELS.
-        if (body.reasoning_effort && source === CHAT_COMPLETION_SOURCES.CUSTOM) {
-            bodyParams.reasoning_effort = body.reasoning_effort;
-        } else if (body.reasoning_effort && source === CHAT_COMPLETION_SOURCES.OPENAI && OPENAI_REASONING_EFFORT_MODELS.includes(body.model)) {
-            bodyParams.reasoning_effort = OPENAI_FIXED_REASONING_EFFORT[body.model]
-                ?? OPENAI_REASONING_EFFORT_MAP[body.reasoning_effort]
-                ?? body.reasoning_effort;
+        if (source === CHAT_COMPLETION_SOURCES.CUSTOM) {
+            const effort = passthroughReasoningEffort(body.reasoning_effort);
+            if (effort) bodyParams.reasoning_effort = effort;
+        } else if (source === CHAT_COMPLETION_SOURCES.OPENAI
+            && (OPENAI_REASONING_EFFORT_MODELS.includes(body.model)
+                || resolveOpenAIModelCapabilities(body.model).supportsReasoningEffort)) {
+            const fixed = OPENAI_FIXED_REASONING_EFFORT[body.model];
+            const effort = fixed ?? resolveOpenAIEffort(body.reasoning_effort, body.model);
+            if (effort) bodyParams.reasoning_effort = effort;
         }
 
-        // Verbosity — OPENAI/CUSTOM only, gated by model regex.
+        // Verbosity — OPENAI/CUSTOM only, gated by model capability.
         if (body.verbosity && [CHAT_COMPLETION_SOURCES.CUSTOM, CHAT_COMPLETION_SOURCES.OPENAI].includes(source)) {
-            if (OPENAI_VERBOSITY_MODELS.test(body.model)) {
+            if (resolveOpenAIModelCapabilities(body.model).supportsVerbosity) {
                 bodyParams.verbosity = body.verbosity;
             }
         }
@@ -755,6 +741,13 @@ export async function dispatchOpenAICompatible(ctx) {
 
         // Tools/tool_choice (chat-completion only).
         if (!isTextCompletion && Array.isArray(body.tools) && body.tools.length > 0) {
+            if (source === CHAT_COMPLETION_SOURCES.OPENAI) {
+                const capabilityConflict = validateOpenAIChatCapabilities({ model: body.model, hasTools: true });
+                if (capabilityConflict) {
+                    emitCapabilityConflict(ctx, capabilityConflict, 'OpenAI');
+                    return;
+                }
+            }
             bodyParams.tools = body.tools;
             bodyParams.tool_choice = body.tool_choice;
         }
@@ -775,7 +768,7 @@ export async function dispatchOpenAICompatible(ctx) {
 
         /** @type {any} */
         const requestBody = {
-            'messages': isTextCompletion === false ? body.messages : undefined,
+            'messages': isTextCompletion === false ? stripNonChatReplayFields(body.messages) : undefined,
             'prompt': isTextCompletion === true ? textPrompt : undefined,
             'model': body.model,
             'temperature': body.temperature,
@@ -793,10 +786,6 @@ export async function dispatchOpenAICompatible(ctx) {
             ...bodyParams,
         };
 
-        if (source === CHAT_COMPLETION_SOURCES.CUSTOM) {
-            excludeKeysByYaml(requestBody, body.custom_exclude_body);
-        }
-
         if (geminiCacheOptions) {
             const plan = geminiHistoryCache.apply(requestBody, geminiCacheOptions);
             if (plan.reason === 'no-history' && resolveGeminiSystemPromptCache(body)) {
@@ -805,64 +794,30 @@ export async function dispatchOpenAICompatible(ctx) {
             console.debug('OpenRouter Gemini history cache:', plan);
         }
 
-        ctx.inspection.attach(endpointUrl, apiKey, requestBody);
+        applyAdditionalParameters(requestBody, headers, body);
+
+        const requestHeaders = {
+            'Content-Type': 'application/json',
+            'Authorization': 'Bearer ' + apiKey,
+            ...headers,
+        };
+        ctx.inspection.attach(endpointUrl, resolveEffectiveApiKey(requestHeaders, apiKey, ['authorization']), requestBody);
 
         console.debug('Chat Completion request:', requestBody);
 
         const resp = await ctx.fetch(endpointUrl, {
             method: 'POST',
-            headers: {
-                'Content-Type': 'application/json',
-                'Authorization': 'Bearer ' + apiKey,
-                ...headers,
-            },
+            headers: requestHeaders,
             body: JSON.stringify(requestBody),
             signal: ctx.signal,
         });
 
-        // Architectural contract: every dispatch emits a single head frame
-        // immediately after the upstream fetch resolves, regardless of
-        // status. The WebSocket delivery layer (ws-delivery) uses head to
-        // release the client-side `await headPromise`; without it the
-        // client hangs on subscribe races with setImmediate dispatch.
-        ctx.emit.head({ status: resp.status, headers: resp.headers });
-
-        if (!resp.ok) {
-            let errText = '';
-            try { errText = await resp.text(); } catch { /* body already consumed */ }
-            console.error('Chat completion request error: ', errText);
-            const msg = `OpenAI-compatible upstream ${resp.status}: ${errText}`;
-            const err = new Error(msg);
-            ctx.inspection.fail(err, resp?.status ?? 502);
-            // Surface upstream status + body to the client via chunk + end
-            // (head already emitted above). Client sees
-            // Response.status=<upstream> and Response.body readable so
-            // callers can do `await response.text()` or
-            // `await response.json()` for structured error inspection
-            // (matches legacy handler shape which returned
-            // `.status(4xx).send({error:{...}})`).
-            if (errText) {
-                ctx.emit.chunk(new TextEncoder().encode(errText));
-            }
-            ctx.emit.end();
-            return;
-        }
-
-        if (body.stream) {
-            console.info('Streaming request in progress');
-            await pipeResponseBodyToEmit(resp, ctx);
-        } else {
-            const buf = await resp.arrayBuffer();
-            try {
-                const json = JSON.parse(new TextDecoder().decode(buf));
-                console.debug('Chat Completion response:', json);
-            } catch { /* non-JSON body — skip debug log */ }
-            ctx.emit.chunk(new Uint8Array(buf));
-            ctx.emit.end();
-        }
+        await relayUpstreamResponse(ctx, resp, {
+            label: 'OpenAI-compatible',
+            stream: Boolean(requestBody.stream),
+            logResponse: (json) => console.debug('Chat Completion response:', json),
+        });
     } catch (err) {
-        try { ctx.inspection.fail(err); } catch { /* inspection best-effort */ }
-        console.error('Generation failed', err);
-        ctx.emit.error(err);
+        handleProviderDispatchError(ctx, err, 'OpenAI-compatible');
     }
 }

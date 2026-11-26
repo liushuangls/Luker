@@ -403,7 +403,7 @@ export async function RA_CountCharTokens() {
             permanent_tokens += isPermanent ? Number(counter.text()) : 0;
         } else {
             // We substitute macro for existing characters, but not for the character being created
-            const valueToCount = menu_type === 'create' ? value : substituteParams(value);
+            const valueToCount = menu_type === 'create' ? value : substituteParams(value, { skipSideEffects: true });
             const tokens = await getTokenCountAsync(valueToCount);
 
             if (counterNonceLocal !== counterNonce) {
@@ -1226,6 +1226,7 @@ export async function initRossMods() {
 
         if (event.key == 'ArrowLeft') {        //swipes left
             if (
+                power_user.arrow_key_swipes &&
                 isSwipingAllowed() &&
                 !isNanogallery2LightboxActive() &&  // Check if lightbox is NOT active
                 $('#send_textarea').val() === '' &&
@@ -1241,6 +1242,7 @@ export async function initRossMods() {
         }
         if (event.key == 'ArrowRight') { //swipes right
             if (
+                power_user.arrow_key_swipes &&
                 isSwipingAllowed() &&
                 !isNanogallery2LightboxActive() &&  // Check if lightbox is NOT active
                 $('#send_textarea').val() === '' &&

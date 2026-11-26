@@ -35,14 +35,23 @@ function isBinaryBuffer(buf, sampleSize = 512) {
     return false;
 }
 
-function hashFiles(files) {
-    const h = createHash('sha256');
-    for (const f of files) {
-        h.update(f.relPath); h.update('\0');
-        h.update(f.sha256); h.update('\0');
-    }
-    return h.digest('hex');
+/**
+ * Codes on errors that refuse a write or delete because the skill on disk
+ * no longer matches what the caller expected. The REST layer forwards them
+ * as `code` in the error body.
+ */
+export const SKILL_REFUSAL_CODES = Object.freeze({
+    SHA256_MISMATCH: 'sha256_mismatch',
+    INSTALLED_HASH_MISMATCH: 'installed_hash_mismatch',
+    FILE_EXISTS: 'file_exists',
+    SKILL_EXISTS: 'skill_exists',
+});
+
+function refusal(message, code) {
+    return Object.assign(new Error(message), { code });
 }
+
+import { hashFiles } from './file-hash.js';
 
 export function createSkillRepository(dataRoot) {
     const skillsRoot = join(dataRoot, 'skills');
@@ -64,6 +73,45 @@ export function createSkillRepository(dataRoot) {
                         isBinary: isBinaryBuffer(buf),
                     });
                 }
+            }
+        }
+        await recurse('');
+        out.sort((a, b) => a.relPath.localeCompare(b.relPath));
+        return out;
+    }
+
+    /**
+     * Returns file metadata without reading whole file bodies. The editor
+     * needs sizes and binary flags for its tree, while the embed packer keeps
+     * using listFiles() because it needs buffers and hashes.
+     */
+    async function listFileStats({ scope, name }) {
+        assertSafeSkillName(name);
+        const skillDir = join(skillsRoot, encodeScopePath(scope), name);
+        const isDir = await fs.stat(skillDir).then(s => s.isDirectory()).catch(() => false);
+        if (!isDir) throw new Error(`skill not found: ${scopeLabel(scope)}:${name}`);
+        const out = [];
+        async function recurse(rel) {
+            const abs = rel ? join(skillDir, rel) : skillDir;
+            const entries = await fs.readdir(abs, { withFileTypes: true });
+            for (const entry of entries) {
+                const relPath = rel ? `${rel}/${entry.name}` : entry.name;
+                if (entry.isDirectory()) {
+                    await recurse(relPath);
+                    continue;
+                }
+                if (!entry.isFile()) continue;
+                const stat = await fs.stat(join(abs, entry.name));
+                const handle = await fs.open(join(abs, entry.name), 'r');
+                let isBinary = false;
+                try {
+                    const sample = Buffer.alloc(Math.min(512, stat.size)); // cap-ok: binary detector sample window
+                    const { bytesRead } = await handle.read(sample, 0, sample.length, 0);
+                    isBinary = isBinaryBuffer(sample.subarray(0, bytesRead));
+                } finally {
+                    await handle.close();
+                }
+                out.push({ relPath, sizeBytes: stat.size, isBinary });
             }
         }
         await recurse('');
@@ -232,7 +280,7 @@ export function createSkillRepository(dataRoot) {
         if (preview.conflict === 'same') return { action: 'already_installed', name: preview.name };
         if (preview.conflict === 'different' && conflictStrategy !== 'replace') {
             if (conflictStrategy === 'skip') return { action: 'skipped', name: preview.name };
-            throw new Error(`skill ${preview.name} exists with different content; pass conflictStrategy: 'skip' | 'replace'`);
+            throw refusal(`skill ${preview.name} exists with different content; pass conflictStrategy: 'skip' | 'replace'`, SKILL_REFUSAL_CODES.SKILL_EXISTS);
         }
 
         const targetDir = join(skillsRoot, encodeScopePath(scope), preview.name);
@@ -263,9 +311,16 @@ export function createSkillRepository(dataRoot) {
 
     // ──────────────────────────── delete / rename / moveScope ────────────────────────────
 
-    async function deleteSkill(name, scope) {
+    async function deleteSkill(name, scope, { expectedInstalledHash } = {}) {
         assertSafeSkillName(name);
         const dir = join(skillsRoot, encodeScopePath(scope), name);
+        if (expectedInstalledHash) {
+            const isDir = await fs.stat(dir).then(s => s.isDirectory()).catch(() => false);
+            const currentHash = isDir ? hashFiles(await walkSkillFiles(dir)) : null;
+            if (currentHash && currentHash !== expectedInstalledHash) {
+                throw refusal(`installedHash mismatch (expected ${expectedInstalledHash}, got ${currentHash})`, SKILL_REFUSAL_CODES.INSTALLED_HASH_MISMATCH);
+            }
+        }
         await fs.rm(dir, { recursive: true, force: true });
     }
 
@@ -309,7 +364,7 @@ export function createSkillRepository(dataRoot) {
 
     // ──────────────────────────── writeFile / editFile ────────────────────────────
 
-    async function writeFile({ scope, name, path: filePath, content, expectedSha256 }) {
+    async function writeFile({ scope, name, path: filePath, content, expectedSha256, expectAbsent = false }) {
         assertSafeSkillName(name);
         assertSafeFilePath(filePath);
         const skillDir = join(skillsRoot, encodeScopePath(scope), name);
@@ -317,11 +372,14 @@ export function createSkillRepository(dataRoot) {
         if (!exists) throw new Error(`skill not found: ${scopeLabel(scope)}:${name}`);
         const absFile = join(skillDir, filePath);
 
+        if (expectAbsent && await fs.stat(absFile).then(() => true).catch(() => false)) {
+            throw refusal(`file already exists: ${filePath}`, SKILL_REFUSAL_CODES.FILE_EXISTS);
+        }
         if (expectedSha256) {
             const current = await fs.readFile(absFile).catch(() => null);
             const currentHash = current ? sha256(current) : null;
             if (currentHash !== expectedSha256) {
-                throw new Error(`sha256 mismatch (expected ${expectedSha256}, got ${currentHash || 'missing'})`);
+                throw refusal(`sha256 mismatch (expected ${expectedSha256}, got ${currentHash || 'missing'})`, SKILL_REFUSAL_CODES.SHA256_MISMATCH);
             }
         }
 
@@ -542,7 +600,7 @@ export function createSkillRepository(dataRoot) {
             slice = allLines.slice(start, end);
         }
         const content = slice.join('\n');
-        return { content, totalLines };
+        return { content, totalLines, sha256: sha256(buf) };
     }
 
     // ──────────────────────────── scope-level ops ────────────────────────────
@@ -635,6 +693,7 @@ export function createSkillRepository(dataRoot) {
         renameFile,
         readFile,
         listFiles,
+        listFileStats,
         search,
         deleteScope,
         renameScope,

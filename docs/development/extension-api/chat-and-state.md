@@ -1,6 +1,6 @@
 # Chat & State
 
-APIs for reading chat data, sending and editing messages, persisting chat metadata, and storing per-chat / per-character state.
+APIs for reading chat data, sending and editing messages, persisting chat metadata, and storing per-chat / per-character / per-user global state.
 
 ## Chat Data (Read-Only)
 
@@ -23,7 +23,7 @@ The following properties provide read-only access to the current chat:
 Plugins that drive their own LLM requests (orchestrator agents, memory-graph curation, iteration rebuilds, ...) need the chat history as prompt messages. Do not traverse `context.chat` manually:
 
 - **Depth computation is error-prone.** Regex scripts authored with `minDepth` / `maxDepth` expect depth counted from the end of the usable chat (system floors skipped). Ad-hoc traversals usually derive depth from array position — a different number.
-- **Raw `.mes` skips regex.** The main generation pipeline cooks every floor through the user's regex scripts before the text reaches the model. An ad-hoc traversal feeds raw text to the agents while the main chat shows rewritten text.
+- **Raw `.mes` skips regex.** The main chat cooks every floor through the user's regex scripts before the text reaches the model. An ad-hoc traversal feeds raw text to the agents while the display shows rewritten text.
 
 ### readPluginFloors
 
@@ -37,9 +37,9 @@ context.readPluginFloors(options?: {
 }): FloorRecord[]
 ```
 
-Reads the current chat as prompt-ready floor records. Walks `context.chat` exactly once and routes every floor through the plugin regex lane with real depth-from-end, so a script's `maxDepth` means the same thing here as it does in the main pipeline.
+Reads the current chat as prompt-ready floor records. Walks `context.chat` exactly once and routes every floor through the plugin regex pass with real depth-from-end, so a script's `maxDepth` means the same thing here as it does in the main chat.
 
-Filters narrow which records come back; every returned record always carries all fields below. The default role whitelist excludes system floors, matching how the main pipeline treats them. Pass `roles: ['user', 'assistant', 'system']` to re-include them — such records have `depth: undefined` because system floors sit outside the depth numbering.
+Filters narrow which records come back; every returned record always carries all fields below. The default role whitelist excludes system floors, matching how the main chat treats them. Pass `roles: ['user', 'assistant', 'system']` to re-include them — such records have `depth: undefined` because system floors sit outside the depth numbering.
 
 | Field | Type | Description |
 |------|------|------|
@@ -49,7 +49,7 @@ Filters narrow which records come back; every returned record always carries all
 | `is_user` | `boolean` | Whether the floor was written by the user |
 | `is_system` | `boolean` | Whether the floor is a system message |
 | `mesRaw` | `string` | Raw `.mes` text, untouched |
-| `mesCooked` | `string` | Text after the plugin regex lane |
+| `mesCooked` | `string` | Text after the plugin regex pass |
 
 `mesCooked` is the field to use in most cases: placement follows authorship (`is_user` → user input rules, otherwise AI output rules) and plugin-scoped regex scripts apply at read time with the floor's real chat depth.
 
@@ -93,16 +93,28 @@ As a result, each floor is cooked exactly once regardless of how many times the 
 
 The dispatch-layer regex pass only touches messages with `role: 'user'` or `'assistant'` and string content. Tool traffic (`tool_result` and friends) is never modified. Floor text embedded inside tool JSON therefore stays exactly as `readPluginFloors` cooked it at read time — no second application, and no risk of double-cooking when history is replayed through tools.
 
-No action is required on the response side either: sub-agent output that re-enters an LLM context through a tool envelope (e.g. a sub-agent's report consumed by the parent agent) is cooked automatically by core before delivery. Plugin-side code is never required to apply regex itself.
+No action is required on the response side either: the assistant text a plugin request returns is cooked by core inside `generateTask` before it resolves, and sub-agent output that re-enters an LLM context through a tool result is cooked the same way. Plugin-side code never needs to apply regex itself.
 
 ### Which regex rules apply where
 
-Rule scope is split cleanly between the lanes:
+A rule selects message targets and ephemerality independently.
 
-- `promptOnly` rules never appear in plugin requests — they stay scoped to the main generation pipeline
-- `pluginOnly` rules appear *only* in plugin requests — they are invisible to the main pipeline
+**Message targets**
 
-A rule with neither flag touches neither lane — it rewrites the stored chat history itself, and is applied when messages are edited or saved.
+- `placement` narrows which message types a rule processes. A rule with no placement runs only when it has the plugin reply lane.
+- `pluginLanes: ['request']` rules apply to text going into a plugin request — floor text, plugin-composed messages, world info — and need at least one `placement`.
+- `pluginLanes: ['reply']` rules apply to the assistant text a plugin request returns; `placement` does not gate this pass.
+- The two plugin lanes are separate text streams, so a rule never fires twice on the same text.
+
+**Ephemerality**
+
+- `promptOnly` rules apply to the main chat's outgoing prompt.
+- `markdownOnly` rules apply to the chat display.
+- A rule with at least one placement, neither ephemerality flag, and no plugin lanes rewrites the stored chat history itself when messages are edited or saved. A rule with only plugin lanes does not.
+
+Plugin lanes, `promptOnly`, and `markdownOnly` are independent; each selected option adds only its own pass.
+
+For the user-facing picture, see [Regex rule scope](/features/regex-scope).
 
 ## Messages API
 
@@ -382,7 +394,7 @@ createFloorState(options: { namespace: string }): Promise<FloorStateInstance>
 
 Use `getContext().createFloorState({ namespace })` from a plugin or CardApp. Each instance is bound to one namespace; create a separate instance per logical state slice.
 
-All instance methods that perform writes (`update`, `patch`, `reset`, `destroy({ purge: true })`) and reads (`get`) return an envelope — they never throw. Inspect `result.ok` and switch on `result.reason` for the failure modes listed in [Error reasons](#error-reasons-1).
+All instance methods that perform writes (`update`, `patch`, `reset`, `destroy({ purge: true })`) and reads (`get`) return a result object — they never throw. Inspect `result.ok` and switch on `result.reason` for the failure modes listed in [Error reasons](#error-reasons-1).
 
 ```js
 const ctx = SillyTavern.getContext();
@@ -422,6 +434,28 @@ Reducers must return a plain object. Returning an array, primitive, `null`, or `
 ::: warning Behavior change (2026-06-28)
 Exceptions thrown from inside the `fs.update` reducer are caught and surfaced as `{ok: false, reason: 'VALIDATION_ARGS', hint: 'reducer threw: ...'}` instead of bubbling out. Plugin code that depended on the throw must switch to inspecting `result.ok` + `result.hint`.
 :::
+
+### readFloorStateSnapshot
+
+```ts
+readFloorStateSnapshot(options: { namespace: string }): Promise<
+    | { ok: true, state: object | null }
+    | { ok: false, state: null, reason: string, hint?: string }
+>
+```
+
+Reads a pure read-only snapshot of a floor-state namespace for the active chat. It loads `<namespace>__floor_log` and replays surviving commits against the current chat's active swipes in memory, without registering a floor-state instance, running legacy migration, writing orphan backups, or modifying persisted chat state.
+
+- Returns `{ ok: true, state: null }` when the commit log is empty.
+- Returns `{ ok: false, state: null, reason, hint? }` using `STATE_ERROR_REASONS` (`VALIDATION_ARGS`, `VALIDATION_TARGET` when no chat is open, `REPLAY_BROKEN`, `TRANSPORT_ERROR`, `HTTP_ERROR`).
+
+```js
+const ctx = Luker.getContext();
+const snap = await ctx.readFloorStateSnapshot({ namespace: 'my-plugin' });
+if (snap.ok) {
+    console.log('Current floor state:', snap.state);
+}
+```
 
 ### Replacing the entire log (import / rebuild)
 
@@ -505,7 +539,7 @@ The structural transitions are settled by core synchronously before the matching
 - `instance.reset(commits): Promise<{ok: true} | {ok: false, reason, hint}>` — atomically replace the log with a fresh commit list. Use for import / rebuild / reset workflows. Every commit is validated; the whole batch is rejected if any commit is malformed or its `floor` is out of chat range.
 - `instance.get(): Promise<{ok: true, state} | {ok: false, state: null, reason, hint}>` — read the current materialized state. Derived on demand by replaying the log against the current swipe map; never reads a separate data namespace.
 - `instance.ready(): Promise<void>` — resolves when no in-flight write is pending.
-- `instance.destroy(options?): Promise<{ok: true} | {ok: false, reason, hint}>` — detach the instance from the registry. Pass `{ purge: true }` to additionally delete this namespace's state from disk (use for permanent reset / wipe workflows). When called without `purge`, the synchronous detach still returns an envelope for consistency.
+- `instance.destroy(options?): Promise<{ok: true} | {ok: false, reason, hint}>` — detach the instance from the registry. Pass `{ purge: true }` to additionally delete this namespace's state from disk (use for permanent reset / wipe workflows). When called without `purge`, the synchronous detach still returns a result object for consistency.
 
 ### Error reasons
 
@@ -566,7 +600,7 @@ Use this when implementing storage layers that should follow the active chat by 
 Character state is persistent storage bound to the Character Card itself, shared across all chats for that character. Unlike chat state (which is scoped to a single chat), character state is suitable for storing cross-chat, character-level configuration.
 
 ::: warning Behavior change (2026-06-28)
-The character-state API stops throwing on HTTP failures and instead returns the `{ok, state, reason, hint}` envelope (matching chat-state). If your plugin had `try { await ctx.getCharacterState(...) } catch (e) { ... }` blocks, migrate them to `if (!result.ok) { ... }`.
+The character-state API stops throwing on HTTP failures and instead returns the `{ok, state, reason, hint}` result object (matching chat-state). If your plugin had `try { await ctx.getCharacterState(...) } catch (e) { ... }` blocks, migrate them to `if (!result.ok) { ... }`.
 :::
 
 ### getCharacterState
@@ -716,6 +750,177 @@ if (!result.ok) {
 | Typical Use | Character-level plugin config, CardApp application state | Temporary in-chat data, conversation context |
 | API | `getCharacterState` / `getCharacterStateBatch` / `setCharacterState` / `updateCharacterState` / `deleteCharacterState` | `getChatState` / `getChatStateBatch` / `updateChatState` / `deleteChatState` |
 | Storage Location | Character state file (next to the card) | Chat metadata |
+
+## Global State
+
+Global state is per-user persistent storage scoped to the authenticated user account and stored outside `settings.json`. Unlike chat state or character state, global state is shared across all characters and chats for that user, making it suited for plugin configuration, cross-character catalogs, workbench layouts, and large structured documents.
+
+All six client helpers are exposed consistently across Layer 1 (`public/scripts/extensions.js`), Layer 2 (`globalThis.lukerContext`), and Layer 3 (`Luker.getContext()`).
+
+### Namespace Rules
+
+Global state namespaces are case-preserving, trimmed non-empty strings. Validation happens at two boundaries:
+
+- **Client-side validation (`reason: 'VALIDATION_ARGS'`):** Rejects non-string values, empty strings after `.trim()`, `/`, `\`, `..`, `\0`, leading `.`, and ASCII control characters (`\x00-\x1f`, `\x7f`).
+- **Server-side validation (`HTTP 400` → client `reason: 'HTTP_ERROR'`):** Applies the same checks and additionally rejects `.json` / `.jsonl` suffixes and filename-unsafe characters such as `<`, `>`, `:`, `"`, `|`, `?`, or `*` via `assertSafeRepoNameShape`. Write routes (`/api/state/set` and `/api/state/patch`) also enforce a 128-byte UTF-8 length limit via `assertSafeRepoName`, while read and delete routes accept longer existing names.
+
+### getGlobalState
+
+```ts
+getGlobalState(
+  namespace: string,
+): Promise<
+  | { ok: true, state: object | null }
+  | { ok: false, state: null, reason: string, hint: string }
+>
+```
+
+Reads the per-user global state for the specified namespace through the browser HTTP resource cache (`GET /api/state/get`). On success returns `{ok: true, state}` where `state` is the stored object, or `null` if no state exists for that namespace. On failure returns `{ok: false, state: null, reason, hint}` — see [Error reasons](#error-reasons-3) below.
+
+| Parameter | Description |
+|------|------|
+| `namespace` | Case-preserving storage namespace, typically the plugin identifier (e.g. `'my-extension'`) |
+
+### getGlobalStateBatch
+
+```ts
+getGlobalStateBatch(
+  namespaces: string[],
+): Promise<
+  | { ok: true, results: Map<string, { ok: true, state: object | null }> }
+  | { ok: false, results: Map<string, never>, reason: string, hint: string }
+>
+```
+
+Reads multiple global state namespaces in parallel through the cached `GET /api/state/get` resource path. Trimmed namespaces are deduplicated; an empty array resolves locally to `{ok: true, results: new Map()}` without issuing HTTP requests (whereas `POST /api/state/get-batch` requires a non-empty array). If any entry fails client-side validation, the call fails fast with `reason: 'VALIDATION_ARGS'`. On success returns `{ok: true, results}` where `results` is a `Map` keyed by namespace; each entry is `{ok: true, state}` and missing namespaces map to `{ok: true, state: null}`. On failure returns `{ok: false, results: <empty Map>, reason, hint}`.
+
+### setGlobalState
+
+```ts
+setGlobalState(
+  namespace: string,
+  data: object,
+): Promise<
+  | { ok: true, state: object }
+  | { ok: false, reason: string, hint: string }
+>
+```
+
+Writes global state under the specified namespace as a whole-document overwrite via `POST /api/state/set` and invalidates cached reads for that namespace. `data` must be a JSON-serializable plain object (`null` is rejected by `/api/state/set`; use `deleteGlobalState()` to remove an entry). For non-trivial payloads prefer `updateGlobalState()` — `setGlobalState()` transmits the entire document on every call. On success returns `{ok: true, state}` echoing `data`; on failure returns `{ok: false, reason, hint}`.
+
+| Parameter | Description |
+|------|------|
+| `namespace` | Storage namespace |
+| `data` | Plain object to store |
+
+### patchGlobalState
+
+```ts
+patchGlobalState(
+  namespace: string,
+  operations: RFC6902Operation[],
+): Promise<
+  | { ok: true, applied: number, created: boolean }
+  | { ok: false, reason: string, hint: string }
+>
+```
+
+Applies a non-empty array of RFC 6902 JSON Patch operations atomically via `POST /api/state/patch` and invalidates cached reads for that namespace. When no state exists yet, the server seeds from `{}` and returns `created: true`. Returns `{ok: true, applied, created}` on success, `{ok: false, reason: 'CONFLICT', hint}` on HTTP 409 (patch `test` failure or missing parent path), or `{ok: false, reason, hint}` on validation, HTTP, or transport errors. Most callers should use `updateGlobalState()` instead of constructing patch operations manually.
+
+| Parameter | Description |
+|------|------|
+| `namespace` | Storage namespace |
+| `operations` | Non-empty array of RFC 6902 patch operations |
+
+### updateGlobalState
+
+```ts
+updateGlobalState(
+  namespace: string,
+  updater: (currentState: object, meta: { attempt: number, namespace: string })
+    => object | null | undefined | Promise<object | null | undefined>,
+  options?: { maxOperations?: number, maxRetries?: number, asyncDiff?: boolean },
+): Promise<
+  | { ok: true, state: object | null, updated: boolean, created?: boolean }
+  | { ok: false, reason: string, hint: string }
+>
+```
+
+**Recommended read-modify-write approach.** Invalidates cached reads, fetches the current state, and passes a deep clone (`{}` when none exists) to `updater`. The system computes the minimal RFC 6902 diff internally via `buildObjectPatchOperationsAsync()` (or synchronously when `options.asyncDiff === false`) and ships only the changed slice through `patchGlobalState()`. Returning `null` or `undefined` from `updater`, or returning an unchanged object, resolves with `{ok: true, state, updated: false}` without issuing a write. 409 conflicts are retried automatically up to `options.maxRetries` (default `1`). `options.maxOperations` defaults to `2000`. This function never throws; reducer exceptions and non-plain-object return values surface as `reason: 'VALIDATION_ARGS'`.
+
+```js
+await context.updateGlobalState('my-plugin', (current = {}) => ({
+  ...current,
+  counter: (current.counter || 0) + 1,
+  lastUpdated: Date.now(),
+}));
+```
+
+### deleteGlobalState
+
+```ts
+deleteGlobalState(
+  namespace: string,
+): Promise<{ ok: true } | { ok: false, reason: string, hint: string }>
+```
+
+Deletes the global state entry for the given namespace via `POST /api/state/delete` and invalidates cached reads. Idempotent — succeeds even when no state exists. Returns `{ok: true}` on success; `{ok: false, reason, hint}` on failure.
+
+### Best Practices
+
+- Use `updateGlobalState()` for read-modify-write instead of manually chaining `getGlobalState()` + `setGlobalState()` or `patchGlobalState()`.
+- Use `setGlobalState()` only for initial seeding or intentional whole-document replacement, and `deleteGlobalState()` to remove a namespace.
+- Keep payloads as JSON-serializable plain objects; top-level arrays and primitives are not supported.
+- Check `result.ok` and switch on `result.reason` instead of translating `hint`.
+
+### Error reasons
+
+Every call returns `{ok: false, reason, hint}` on failure. Possible `reason` values:
+
+| Reason | When it fires | Suggested handling |
+|---|---|---|
+| `VALIDATION_ARGS` | Client-side namespace validation failed, empty `operations`, non-function `updater`, reducer threw, or reducer returned a non-plain-object value | Fix caller arguments or reducer |
+| `CONFLICT` | HTTP 409 from `patchGlobalState()`, or `updateGlobalState()` exhausted `maxRetries` | Re-read current state and retry |
+| `HTTP_ERROR` | Other non-2xx HTTP response, including HTTP 400 from server-side namespace or payload validation | Inspect `hint` for status details; surface an error notice to the user |
+| `TRANSPORT_ERROR` | `fetch` threw (network error, CORS, abort) | Retry or surface network error to the user |
+
+The `hint` field is English, no longer than 120 characters, and contains actionable diagnostic info. Switch on `reason` to render localized user messages rather than translating `hint`.
+
+Example:
+
+```js
+const result = await context.updateGlobalState('my-ext', (cur) => ({ ...cur, x: 1 }));
+if (!result.ok) {
+    switch (result.reason) {
+        case 'CONFLICT':
+            toastr.warning(t('Save conflicted with another writer, please retry.'));
+            break;
+        case 'HTTP_ERROR':
+        case 'TRANSPORT_ERROR':
+            toastr.error(t('Server unreachable, changes not saved.'));
+            break;
+        case 'VALIDATION_ARGS':
+            console.error('[my-ext] bad arguments:', result.hint);
+            break;
+        default:
+            console.warn('[my-ext] save failed:', result.reason, result.hint);
+    }
+    return;
+}
+```
+
+### HTTP Endpoints (`/api/state/*`)
+
+Global state is persisted per user in the `globalStates` repository bucket (`states/` directory on the filesystem backend, `named_docs` table on SQLite / Postgres / MySQL). Server routes under `/api/state`:
+
+| Method | Path | Request | Response |
+|------|------|---------|----------|
+| `GET` | `/api/state/get` | Query: `namespace`, `account` | `{ ok: true, data: object \| null }` with `ETag` and `Cache-Control: private, no-cache, max-age=1` (`304` on match; `400` / `403` / `500` `{ code, resource, detail }`) |
+| `POST` | `/api/state/get` | Body: `{ namespace }` | `{ ok: true, data: object \| null }` |
+| `POST` | `/api/state/get-batch` | Body: `{ namespaces: string[] }` | `{ ok: true, data: Record<string, object \| null> }` (non-empty array; deduplicated server-side) |
+| `POST` | `/api/state/set` | Body: `{ namespace, data }` | `{ ok: true }` (`data` must be a plain object) |
+| `POST` | `/api/state/patch` | Body: `{ namespace, operations }` or `{ namespace, operation }` | `{ ok: true, applied: number, created: boolean }` (`409` `{ error, code }` on patch conflict; `400` on invalid operations) |
+| `POST` | `/api/state/delete` | Body: `{ namespace }` | `{ ok: true, deleted: boolean }` (idempotent) |
 
 ## Chat Lifecycle
 

@@ -18,14 +18,12 @@
 //      {mode:'character', avatar} only when the DOM ref is character AND
 //      the name matches; otherwise {mode:'global'}.
 
-import { jest } from '@jest/globals';
-
 const {
     readSelectedPresetRef,
     decideSavePresetDispatch,
 } = await import('/scripts/character/save-dispatch.js');
 
-const { encodeCardBoundOptionValue } = await import('/scripts/character/preset-ref-codec.js');
+const { encodeCardBoundOptionValue } = await import('/scripts/lib/preset-ref-codec.js');
 
 // ---------- readSelectedPresetRef ----------
 

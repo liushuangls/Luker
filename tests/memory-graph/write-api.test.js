@@ -14,30 +14,14 @@
  * loads, following the pattern in `apply-extraction-ops.test.js`.
  */
 
-import { describe, test, expect, jest, beforeAll } from '@jest/globals';
+import { describe, test, expect, jest, beforeAll, afterAll } from '@jest/globals';
+import { installBrowserModuleContext, installDomReadyJQuery } from '../util/browser-module-context.js';
 
 // -----------------------------------------------------------------------------
 // Browser/jQuery shims for main.js's module-level `jQuery(() => …)` init
 // -----------------------------------------------------------------------------
 
-// Chainable jQuery stub so top-level init like
-// `jQuery(document).off('click.foo').on('click.foo', fn)` in
-// public/scripts/extensions/luker-tabs.js (transitively imported via
-// memory-graph/ui-templates.js) doesn't blow up at module-load time.
-globalThis.jQuery = (cb) => {
-    if (typeof cb === 'function') { /* swallow init handlers */ }
-    const chain = new Proxy(function () {}, {
-        get(_t, prop) {
-            if (prop === 'then') return undefined;
-            if (prop === 'length') return 0;
-            return () => chain;
-        },
-        apply() { return chain; },
-    });
-    return chain;
-};
-globalThis.jQuery.escapeSelector = (s) => String(s);
-globalThis.$ = globalThis.jQuery;
+const jqueryEnv = installDomReadyJQuery();
 globalThis.window = globalThis.window || globalThis;
 globalThis.document = globalThis.document || {
     addEventListener: () => {},
@@ -51,10 +35,43 @@ globalThis.document = globalThis.document || {
 // -----------------------------------------------------------------------------
 
 const extensionSettingsMock = { memory_graph: {} };
+const browserEnv = installBrowserModuleContext({
+    extensionSettings: extensionSettingsMock,
+    constants: {
+        promptRoles: { SYSTEM: 0, USER: 1, ASSISTANT: 2 },
+        promptTypes: { NONE: 0, IN_PROMPT: 1, IN_CHAT: 2 },
+        wiPosition: { before: 0, after: 1, ANTop: 2, ANBottom: 3, EMTop: 4, EMBottom: 5, atDepth: 6 },
+        unset: Symbol('UNSET_VALUE'),
+    },
+    resolveChatStateTarget: () => null,
+    saveSettings: () => Promise.resolve({ ok: true, status: 'saved' }),
+    saveSettingsDebounced: () => {},
+    download: () => {},
+    getFileText: () => Promise.resolve(''),
+    getStringHash: () => '',
+    escapeHtml: (s) => String(s || ''),
+    worldInfoEntry: { template: () => ({}), setGlobalSelection: () => {} },
+    addLocaleData: () => {},
+    translate: (k) => String(k ?? ''),
+    getCurrentLocale: () => 'en-US',
+    registerExtensionApi: () => {},
+    getExtensionApi: () => null,
+    eventSource: { on: () => {}, off: () => {}, emit: () => {} },
+    eventTypes: {},
+    lib: {
+        showdown: { Converter: class { makeHtml(text) { return String(text || ''); } } },
+        DOMPurify: { sanitize: (html) => html },
+    },
+});
+
+afterAll(() => {
+    browserEnv.restore();
+    jqueryEnv.restore();
+});
 
 // public/lib.js pulls in a webpack-bundled file that can't be resolved under
 // jest. Stub to the bare set of exports memory-graph reaches for at import
-// time (the same shim used by mg-schema-iteration tests).
+// time (the same shim used by mg-config-iteration tests).
 jest.unstable_mockModule('../../public/lib.js', async () => {
     const { default: lodash } = await import('lodash');
     return {
@@ -69,13 +86,6 @@ jest.unstable_mockModule('../../public/lib.js', async () => {
 // directly use compression; stub the module to a harmless passthrough.
 jest.unstable_mockModule('../../public/scripts/request-compression.js', () => ({
     compressRequest: async (req) => req,
-}));
-
-// preset-help.js → popup.js → RossAscends-mods.js → macros engine →
-// /scripts/utils.js bare-spec failure. The UI helpers it exports are only
-// reached by interactive code paths the write-api tests don't exercise.
-jest.unstable_mockModule('../../public/scripts/extensions/preset-help.js', () => ({
-    renderPresetHelpButton: () => '',
 }));
 
 // popup.js pulls the whole UI shell. Stub the parts memory-graph might
@@ -109,14 +119,6 @@ jest.unstable_mockModule('../../public/scripts/extensions.js', () => ({
     UNSET_VALUE: Symbol('UNSET_VALUE'),
 }));
 
-jest.unstable_mockModule('../../public/scripts/extensions/memory-graph/schema-iteration/studio.js', () => ({
-    openSchemaIterationStudio: () => Promise.resolve(),
-}));
-
-jest.unstable_mockModule('../../public/scripts/extensions/memory-graph/graph-iteration/studio.js', () => ({
-    openGraphIterationStudio: () => Promise.resolve(),
-}));
-
 jest.unstable_mockModule('../../public/scripts/power-user.js', () => ({
     performFuzzySearch: () => [],
 }));
@@ -147,12 +149,6 @@ jest.unstable_mockModule('../../public/scripts/i18n.js', () => ({
     translate: (k) => k,
     getCurrentLocale: () => 'en-US',
     t: (k) => k,
-}));
-
-jest.unstable_mockModule('../../public/scripts/extensions/regex/engine.js', () => ({
-    registerManagedRegexProvider: () => ({ dispose: () => {} }),
-    regex_placement: {},
-    substitute_find_regex: () => '',
 }));
 
 jest.unstable_mockModule(
@@ -442,6 +438,54 @@ describe('write-api upsertLinks / deleteLinks', () => {
         expect(edge).toBeDefined();
     });
 
+    test('upsertLinks defaults missing direction to outgoing for directed relations', async () => {
+        const ctx = makeContext({
+            nodes: {
+                evt: { id: 'evt', type: 'event', level: 'semantic', title: 'E1', fields: {} },
+                thr: { id: 'thr', type: 'thread', level: 'semantic', title: 'T1', fields: {} },
+                chr: { id: 'chr', type: 'character_sheet', level: 'semantic', title: 'C1', fields: {} },
+            },
+            edges: [],
+            seqCounter: 0,
+        });
+        const api = getMemoryGraphWriteApi(ctx.__memoryStore, ctx);
+        const res = await api.upsertLinks({
+            source: { id: 'evt' },
+            links: [
+                { targetNodeId: 'thr', relation: 'advances' },
+                { targetNodeId: 'chr', relation: 'involved_in' },
+            ],
+        });
+        expect(res.applied).toBe(2);
+        expect(ctx.__memoryStore.edges).toEqual([
+            { from: 'evt', to: 'thr', type: 'advances', seqTo: 0 },
+            { from: 'evt', to: 'chr', type: 'involved_in', seqTo: 0 },
+        ]);
+    });
+
+    test('upsertLinks collapses symmetric related relation to one canonical edge regardless of direction', async () => {
+        const ctx = makeContext({
+            nodes: {
+                n_4: { id: 'n_4', type: 'character_sheet', level: 'semantic', title: 'A', fields: {} },
+                n_5: { id: 'n_5', type: 'character_sheet', level: 'semantic', title: 'B', fields: {} },
+            },
+            edges: [],
+            seqCounter: 0,
+        });
+        const api = getMemoryGraphWriteApi(ctx.__memoryStore, ctx);
+        await api.upsertLinks({
+            source: { id: 'n_5' },
+            links: [{ targetNodeId: 'n_4', relation: 'related', direction: 'bidirectional' }],
+        });
+        await api.upsertLinks({
+            source: { id: 'n_4' },
+            links: [{ targetNodeId: 'n_5', relation: 'related' }],
+        });
+        expect(ctx.__memoryStore.edges).toEqual([
+            { from: 'n_4', to: 'n_5', type: 'related', seqTo: 0 },
+        ]);
+    });
+
     test('deleteLinks requires source/target/relation', async () => {
         const ctx = makeContext();
         const api = getMemoryGraphWriteApi(ctx.__memoryStore, ctx);
@@ -537,6 +581,7 @@ describe('write-api compactNodes', () => {
         expect(rollup.semanticRollup).toBe(true);
         expect(rollup.semanticDepth).toBe(1);
         expect(rollup.fields.summary).toContain('A and B and C');
+        expect(Object.keys(rollup.fields)).toEqual(['summary']);
 
         // Children reparented to the rollup
         expect(ctx.__memoryStore.nodes.e1.parentId).toBe(result.rollupNodeId);
@@ -546,6 +591,19 @@ describe('write-api compactNodes', () => {
         // semantic_contains edges added
         const containsEdges = ctx.__memoryStore.edges.filter(e => e.type === 'semantic_contains');
         expect(containsEdges.length).toBe(3);
+    });
+
+    test('compactNodes writes strictly fields.summary even when extra fields are supplied', async () => {
+        const ctx = makeContext(makeStoreWithLeaves());
+        const api = getMemoryGraphWriteApi(ctx.__memoryStore, ctx);
+        const result = await api.compactNodes({
+            type: 'event',
+            childIds: ['e1', 'e2', 'e3'],
+            summary: 'time: D1-D3; A and B and C.',
+            fields: { extra: 'ignored', status: 'resolved' },
+        });
+        const rollup = ctx.__memoryStore.nodes[result.rollupNodeId];
+        expect(Object.keys(rollup.fields)).toEqual(['summary']);
     });
 
     test('compactNodes throws CHILD_HAS_PARENT when a child already has a rollup parent', async () => {

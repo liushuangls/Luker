@@ -7,9 +7,13 @@ import util from 'node:util';
 import urlJoin from 'url-join';
 import lodash from 'lodash';
 
-import { readSecret, SECRET_KEYS, readProviderSecret } from './secrets.js';
+import { getRequestedSecretId, readSecret, SECRET_KEYS, readProviderSecret } from './secrets.js';
+import { getVertexApiHost } from './vertex-host.js';
 import { GEMINI_SAFETY, VERTEX_SAFETY } from '../constants.js';
 import { delay, getConfigValue, trimTrailingSlash } from '../util.js';
+import { normalizeProviderBaseUrl } from '../util/base-url.js';
+import { runLukerDispatch } from '../luker-dispatch/runner.js';
+import { dispatchSdGoogleImage } from '../luker-dispatch/providers/sd/google-image.js';
 
 const API_MAKERSUITE = 'https://generativelanguage.googleapis.com';
 const API_VERTEX_AI = 'https://us-central1-aiplatform.googleapis.com';
@@ -181,9 +185,7 @@ export async function getGoogleApiConfig(request, model, endpoint = 'generateCon
             // Express mode: use API key parameter
             const keyParam = authHeader.replace('Bearer ', '');
             const projectId = request.body.vertexai_express_project_id;
-            baseUrl = region === 'global'
-                ? 'https://aiplatform.googleapis.com/v1'
-                : `https://${region}-aiplatform.googleapis.com/v1`;
+            baseUrl = `${getVertexApiHost(region)}/v1`;
             url = projectId
                 ? `${baseUrl}/projects/${projectId}/locations/${region}/publishers/google/models/${model}:${endpoint}`
                 : `${baseUrl}/publishers/google/models/${model}:${endpoint}`;
@@ -203,10 +205,7 @@ export async function getGoogleApiConfig(request, model, endpoint = 'generateCon
             } catch (error) {
                 throw new Error('Failed to extract project ID from Service Account JSON.');
             }
-            // Handle global region differently - no region prefix in hostname
-            baseUrl = region === 'global'
-                ? 'https://aiplatform.googleapis.com/v1'
-                : `https://${region}-aiplatform.googleapis.com/v1`;
+            baseUrl = `${getVertexApiHost(region)}/v1`;
             url = `${baseUrl}/projects/${projectId}/locations/${region}/publishers/google/models/${model}:${endpoint}`;
             headers['Authorization'] = authHeader;
         } else {
@@ -218,8 +217,33 @@ export async function getGoogleApiConfig(request, model, endpoint = 'generateCon
         }
     } else {
         // Google AI Studio
-        const apiKey = request.body.proxy_password || readProviderSecret(request, SECRET_KEYS.MAKERSUITE) || '';
-        const apiUrl = trimTrailingSlash(request.body.reverse_proxy || request.body.base_url || API_MAKERSUITE);
+        const strictSecretId = Boolean(request.body.strict_secret_id);
+        let apiKey = '';
+        if (request.body.proxy_password) {
+            apiKey = request.body.proxy_password;
+        } else if (strictSecretId) {
+            const requestedSecretId = getRequestedSecretId(request);
+            if (requestedSecretId) {
+                apiKey = readSecret(request.user.directories, SECRET_KEYS.MAKERSUITE, requestedSecretId);
+                if (!apiKey) {
+                    const error = /** @type {Error & { status?: number }} */ (
+                        new Error(`API key for connection profile secret_id "${requestedSecretId}" was not found.`)
+                    );
+                    error.status = 400;
+                    throw error;
+                }
+            } else if (!request.body.reverse_proxy && !request.body.base_url) {
+                const error = /** @type {Error & { status?: number }} */ (
+                    new Error('API key for the selected connection profile is missing.')
+                );
+                error.status = 400;
+                throw error;
+            }
+        } else {
+            apiKey = readProviderSecret(request, SECRET_KEYS.MAKERSUITE) || '';
+        }
+        const rawApiUrl = request.body.reverse_proxy || request.body.base_url || API_MAKERSUITE;
+        const apiUrl = trimTrailingSlash(normalizeProviderBaseUrl('makersuite', rawApiUrl));
         const apiVersion = getConfigValue('gemini.apiVersion', 'v1beta');
         baseUrl = `${apiUrl}/${apiVersion}`;
         url = `${baseUrl}/models/${model}:${endpoint}`;
@@ -387,7 +411,12 @@ router.post('/generate-native-tts', async (request, response) => {
         if (!result.ok) {
             const errorText = await result.text();
             console.error(`${apiName} TTS API error: ${result.status} ${result.statusText}`, errorText);
-            const errorMessage = JSON.parse(errorText).error?.message || 'TTS generation failed.';
+            let errorMessage = 'TTS generation failed.';
+            try {
+                errorMessage = JSON.parse(errorText).error?.message || errorMessage;
+            } catch {
+                // Non-JSON error body from upstream or proxy
+            }
             return response.status(result.status).json({ error: errorMessage });
         }
 
@@ -423,77 +452,22 @@ router.post('/generate-native-tts', async (request, response) => {
     } catch (error) {
         console.error('Google TTS generation failed:', error);
         if (!response.headersSent) {
-            return response.status(500).json({ error: 'Internal server error during TTS generation' });
+            const status = Number.isInteger(error?.status) && error.status >= 400 && error.status < 600
+                ? error.status
+                : 500;
+            const message = status < 500 && error?.message
+                ? error.message
+                : 'Internal server error during TTS generation';
+            return response.status(status).json({ error: message });
         }
         return response.end();
     }
 });
 
-router.post('/generate-image', async (request, response) => {
-    try {
-        const model = request.body.model || 'imagen-3.0-generate-002';
-        const { url, headers, apiName } = await getGoogleApiConfig(request, model, 'predict');
-
-        // AI Studio is stricter than Vertex AI.
-        const isVertex = request.body.api === 'vertexai';
-        // Is it even worth it?
-        const isDeprecated = model.startsWith('imagegeneration');
-        // Get person generation setting from config
-        const personGeneration = getConfigValue('gemini.image.personGeneration', 'allow_adult');
-
-        const requestBody = {
-            instances: [{
-                prompt: request.body.prompt || '',
-            }],
-            parameters: {
-                sampleCount: 1,
-                seed: isVertex ? Number(request.body.seed ?? Math.floor(Math.random() * 1000000)) : undefined,
-                enhancePrompt: isVertex ? Boolean(request.body.enhance ?? false) : undefined,
-                negativePrompt: isVertex ? (request.body.negative_prompt || undefined) : undefined,
-                aspectRatio: String(request.body.aspect_ratio || '1:1'),
-                personGeneration: !isDeprecated && personGeneration ? personGeneration : undefined,
-                language: isVertex ? 'auto' : undefined,
-                safetySetting: !isDeprecated ? (isVertex ? 'block_only_high' : 'block_low_and_above') : undefined,
-                addWatermark: isVertex ? false : undefined,
-                outputOptions: {
-                    mimeType: 'image/jpeg',
-                    compressionQuality: 100,
-                },
-            },
-        };
-
-        console.debug(`${apiName} image generation request:`, model, requestBody);
-
-        const result = await fetch(url, {
-            method: 'POST',
-            headers: headers,
-            body: JSON.stringify(requestBody),
-        });
-
-        if (!result.ok) {
-            const errorText = await result.text();
-            console.warn(`${apiName} image generation error: ${result.status} ${result.statusText}`, errorText);
-            return response.status(500).send('Image generation request failed');
-        }
-
-        /** @type {any} */
-        const data = await result.json();
-        const imagePart = data?.predictions?.[0]?.bytesBase64Encoded;
-
-        if (!imagePart) {
-            console.warn(`${apiName} image generation error: No image data found in response`);
-            return response.status(500).send('No image data found in response');
-        }
-
-        return response.send({ image: imagePart });
-    } catch (error) {
-        console.error('Google Image generation failed:', error);
-        if (!response.headersSent) {
-            return response.sendStatus(500);
-        }
-        return response.end();
-    }
-});
+router.post('/generate-image', (req, res) => runLukerDispatch(req, res, {
+    endpoint: 'sd/google',
+    select: () => dispatchSdGoogleImage,
+}));
 
 router.post('/generate-video', async (request, response) => {
     try {

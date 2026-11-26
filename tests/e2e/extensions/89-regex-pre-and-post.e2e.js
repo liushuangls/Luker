@@ -14,8 +14,8 @@
 //       (b) the rendered .mes_text bubble carries the AI-OUTPUT
 //           substitution.
 
-import { test, expect } from '@playwright/test';
-import { startServer, tearDownServer } from '../_lib/server.js';
+import { test, expect } from '../../harness/playwright.js';
+import { startServer } from '../../harness/server.js';
 import { startMockLLM } from '../_lib/mockLLM.js';
 import { bootstrapCustomBackend, appendConnectionProfile, markOnboarded } from '../_lib/fixtures.js';
 import {
@@ -23,23 +23,23 @@ import {
     selectCharacterByName,
     sendMessageAndAwaitReply,
     openExtensionsDrawer,
-    openInlineDrawer,
 } from '../_lib/page.js';
 
 let server, mock;
 
-test.beforeAll(async () => {
+test.beforeAll(async ({ workerResources }, testInfo) => {
+    const scope = await workerResources.scenario(testInfo.file);
     mock = await startMockLLM({ scriptedReplies: [
         '*Ash trims the lantern wick and the lantern flame settles to a steady blue.* "The lantern will hold another hour."',
     ] });
-    server = await startServer({ batchKey: 'extensions', scenarioId: '89-regex' });
+    server = await startServer({ scope, batchKey: 'extensions', scenarioId: '89-regex' });
     markOnboarded({ dataRoot: server.dataRoot });
     bootstrapCustomBackend({ dataRoot: server.dataRoot, baseURL: mock.baseURL });
     appendConnectionProfile({ dataRoot: server.dataRoot, baseURL: mock.baseURL });
 });
 
 test.afterAll(async () => {
-    await tearDownServer(server);
+
     await mock?.stop();
 });
 
@@ -85,7 +85,8 @@ async function createGlobalRegexScript(page, { name, findRegex, replaceString, p
     };
     await setBox('input[name="only_format_display"]', !!ephemerality.markdownOnly);
     await setBox('input[name="only_format_prompt"]', !!ephemerality.promptOnly);
-    await setBox('input[name="only_format_plugin"]', !!ephemerality.pluginOnly);
+    await setBox('input[name="plugin_request"]', !!ephemerality.pluginOnly);
+    await setBox('input[name="plugin_reply"]', !!ephemerality.pluginOnly);
     await setBox('input[name="run_on_edit"]', !!ephemerality.runOnEdit);
     // Save via the popup OK button.
     await popup.locator('.popup-button-ok').first().click();

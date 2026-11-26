@@ -1,4 +1,3 @@
-/* global globalThis */
 // Endpoint-level regression: restoring an archive over an existing read-only
 // file must overwrite it instead of aborting the whole restore.
 //
@@ -77,7 +76,6 @@ describe.each(ENDPOINT_HARNESSES)('same-mode restore over read-only file on $nam
 
     afterEach(async () => {
         globalThis.DATA_ROOT = previousDataRoot;
-        if (harness) await harness.cleanup();
     });
 
     test('REGRESSION: merge restore overwrites a pre-existing read-only file', async () => {
@@ -89,8 +87,8 @@ describe.each(ENDPOINT_HARNESSES)('same-mode restore over read-only file on $nam
         const zipPath = path.join(harness.dataRoot, 'readonly-target.zip');
         await buildArchive(zipPath, { mode, handle: harness.handle });
 
-        const uploadId = await uploadArchiveToSession(harness.app, fs.readFileSync(zipPath), { handle: harness.handle });
-        const res = await request(harness.app)
+        const uploadId = await uploadArchiveToSession(harness.server, fs.readFileSync(zipPath), { handle: harness.handle });
+        const res = await request(harness.server)
             .post('/api/users/restore-backup')
             .send({ uploadId, handle: harness.handle, mode: 'merge', selection: EXTENSIONS_ONLY });
 

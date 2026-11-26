@@ -88,8 +88,10 @@ perUserBasicAuth: false
 ```
 
 - `enableUserAccounts`: Enables the multi-user account system, giving each user an independent data directory
-- `enableDiscreetLogin`: Enables discreet login mode
+- `enableDiscreetLogin`: Hides the account list on the login page; users enter their handle manually
 - `perUserBasicAuth`: Enables independent HTTP Basic authentication for each user
+
+The multi-user system also provides self-service registration, GitHub OAuth and Discord OAuth. Configure them in the admin panel under "Auth & Limits"; see [Authentication and Security](/guide/authentication).
 
 ### Password Reset
 
@@ -118,7 +120,7 @@ sso:
   authentikAuth: false
 ```
 
-Luker supports single sign-on through reverse proxy authentication solutions like Authelia or Authentik. For detailed configuration, see [Authentication and Quotas](/improvements/auth-and-quota).
+Luker supports single sign-on through reverse proxy authentication solutions like Authelia or Authentik. For detailed configuration, see [Authentication and Security](/guide/authentication).
 
 ### Host Whitelist
 
@@ -166,6 +168,19 @@ securityOverride: false
 - `disableCsrfProtection`: Disables CSRF protection (not recommended)
 - `securityOverride`: Security override switch (for debugging only)
 
+### Sync Private Addresses {#sync-private-addresses}
+
+```yaml
+sync:
+  allowPrivateAddressesForUsers: false
+```
+
+By default, non-admin accounts on multi-user installations cannot make outbound LAN or S3 sync connections to private, loopback or link-local destinations. Administrators and single-user mode with user accounts disabled are exempt.
+
+Setting `allowPrivateAddressesForUsers: true` permits those users to reach private destinations through sync. Enable it only for users who should have access to the server's private network. It does not enable LAN listening or replace firewall, whitelist or authentication settings.
+
+See [Sync](/improvements/sync), [LAN setup](/improvements/lan-sync) and [S3 setup](/improvements/s3-sync).
+
 ## Backup and Storage
 
 ```yaml
@@ -201,12 +216,16 @@ Luker can persist user data through one of several backends. The `mode` key choo
 
 - `fs` (default): one file per chat / preset / world / etc. under `<dataRoot>/<handle>/`. Recommended for single-user installs and the easiest backend to inspect by hand.
 - `sqlite`: one self-contained `luker-storage.sqlite` file per user under `<dataRoot>/<handle>/`. Suits installs that want a single transactional file without operating a separate database service.
-- `mysql`: one shared MySQL 8.0+ database; all users live in the same schema, keyed by a `handle` column. Suitable for multi-user deployments that already run MySQL.
+- `mysql`: one shared MySQL 8.0+ database. Suitable for multi-user deployments that already run MySQL.
 - `postgres`: one shared PostgreSQL 14+ database; same shape as MySQL but using PostgreSQL.
 
-Switching backends requires running the migration tool first; the admin panel exposes a Storage Backend tab that walks through `fs ↔ sqlite` migration with a permanent backup taken at `<dataRoot>/_storage-migrations/`. Switching to or from `mysql` / `postgres` is supported by setting `storage.mode` in `config.yaml` and restarting the server; the migration tool itself currently only routes between `fs` and `sqlite`, so moving an existing install to MySQL or PostgreSQL means either starting fresh or staging through SQLite.
+Switching backends requires running the migration tool first. In the admin panel's Storage Backend tab, pick the target backend; Luker migrates every user, then switches the storage engine and writes `mode` to `config.yaml`. Data is read-only during the migration. If one user fails, that user's snapshot stays under `<dataRoot>/_storage-migrations/` and re-running resumes the migration.
 
-A headless equivalent of the admin panel migration is available at `node scripts/storage-migrate.js --from fs --to sqlite` (and the reverse).
+The command-line script accepts any source and target pair; pass the connection string for the engines involved, for example `node scripts/storage-migrate.js --from fs --to mysql --mysql-url <url>`.
+
+The desktop app supports only the `fs`, `mysql`, and `postgres` backends.
+
+In Termux, run `npm run storage:install-sqlite` before enabling the `sqlite` backend.
 
 ## Other Settings
 
@@ -226,12 +245,18 @@ thumbnails:
 requestInspector:
   ttlMs: 7200000
   cleanupIntervalMs: 300000
+  byteBudgetBytes: 268435456
+
+disableUpdateCheck: false
+generationAckGraceMs: 15000
 ```
 
 - `logging`: Log configuration; `minLogLevel` controls the minimum log level
 - `rateLimiting`: Rate limiting; `preferRealIpHeader` uses the real IP behind a reverse proxy
 - `thumbnails`: Thumbnail generation configuration
 - `requestInspector`: In-memory request record retention; see [Request Inspector](/improvements/request-inspector#record-retention)
+- `disableUpdateCheck`: Skips the startup and client update check for installs whose version is managed elsewhere, such as Nix or a system package manager
+- `generationAckGraceMs`: Grace period in milliseconds before a completed generation is persisted when the client has not acknowledged it yet; minimum 1000
 
 ## Plugin and Extension Paths
 

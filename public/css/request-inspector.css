@@ -95,6 +95,33 @@
     to { transform: rotate(360deg); }
 }
 
+/* ---- Abort Request ---- */
+
+.ri-abort,
+.ri-abort-btn {
+    color: #f44336;
+    border-color: color-mix(in srgb, #f44336 45%, transparent);
+}
+
+.ri-abort-btn {
+    padding: 1px 6px;
+    font-size: 0.78em;
+    line-height: 1.4;
+    vertical-align: middle;
+}
+
+.ri-abort:hover,
+.ri-abort-btn:hover {
+    background: color-mix(in srgb, #f44336 18%, transparent);
+    border-color: #f44336;
+}
+
+.ri-abort:disabled,
+.ri-abort-btn:disabled {
+    opacity: 0.5;
+    cursor: default;
+}
+
 /* ---- Detail View ---- */
 
 .ri-detail {
@@ -356,6 +383,330 @@
     word-break: break-word;
     max-height: 300px;
     overflow: auto;
+}
+
+/* ---- Plain-Text Function Call & Protocol Parse Error ---- */
+
+.ri-pt-call-region {
+    margin: 8px 0;
+    border: 1px solid color-mix(in srgb, var(--SmartThemeQuoteColor, #4fc3f7) 55%, transparent);
+    border-radius: 6px;
+    background: color-mix(in srgb, var(--SmartThemeBlurTintColor, #1a1a2e) 55%, transparent);
+    overflow: hidden;
+}
+
+.ri-pt-call-region-parse_failed,
+.ri-pt-call-region-network_error {
+    border-color: color-mix(in srgb, #f44336 60%, transparent);
+}
+
+.ri-pt-header {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    padding: 6px 10px;
+    background: color-mix(in srgb, var(--SmartThemeQuoteColor, #335) 18%, transparent);
+    border-bottom: 1px solid color-mix(in srgb, var(--SmartThemeBorderColor, #444) 35%, transparent);
+}
+
+.ri-pt-badge {
+    font-size: 0.78em;
+    font-weight: 600;
+    padding: 2px 7px;
+    border-radius: 3px;
+    background: color-mix(in srgb, #2196f3 30%, transparent);
+    color: #90caf9;
+    white-space: nowrap;
+}
+
+.ri-pt-status {
+    font-size: 0.75em;
+    font-weight: 600;
+    padding: 1px 6px;
+    border-radius: 3px;
+    white-space: nowrap;
+}
+
+.ri-pt-status-parsed {
+    background: color-mix(in srgb, #4caf50 25%, transparent);
+    color: #a5d6a7;
+}
+
+.ri-pt-status-failed {
+    background: color-mix(in srgb, #f44336 25%, transparent);
+    color: #ef9a9a;
+}
+
+.ri-pt-status-parsing {
+    background: color-mix(in srgb, #2196f3 25%, transparent);
+    color: #90caf9;
+}
+
+.ri-pt-status-aborted {
+    background: color-mix(in srgb, #ff9800 25%, transparent);
+    color: #ffcc80;
+}
+
+.ri-pt-raw-toggle {
+    margin-left: auto;
+    padding: 2px 8px;
+    font-size: 0.78em;
+    width: auto;
+}
+
+.ri-pt-parsed-view,
+.ri-pt-raw-view {
+    padding: 6px 10px;
+}
+
+.ri-pt-error-box {
+    padding: 6px 8px;
+    border-radius: 4px;
+    background: color-mix(in srgb, #f44336 12%, transparent);
+    border: 1px solid color-mix(in srgb, #f44336 35%, transparent);
+}
+
+.ri-pt-error-title {
+    font-weight: 600;
+    color: #ef9a9a;
+    margin-bottom: 4px;
+}
+
+.ri-pt-error-msg {
+    margin: 0;
+    font-size: 0.85em;
+    white-space: pre-wrap;
+    word-break: break-word;
+    color: var(--SmartThemeBodyColor, #eee);
+}
+
+.ri-pt-parsing-note {
+    font-size: 0.85em;
+    opacity: 0.8;
+    padding: 4px 2px;
+}
+
+.ri-parse-error-box {
+    padding: 10px;
+    border-radius: 6px;
+    border: 1px solid color-mix(in srgb, #f44336 55%, transparent);
+    background: color-mix(in srgb, #f44336 10%, transparent);
+}
+
+.ri-parse-error-header {
+    margin-bottom: 8px;
+}
+
+.ri-parse-error-kv {
+    margin-bottom: 8px;
+}
+
+.ri-jump-entry {
+    display: inline-flex;
+    padding: 1px 6px;
+    font-size: 0.8em;
+    font-family: var(--monoFontFamily, monospace);
+    width: auto;
+}
+
+.ri-list-badge {
+    display: inline-block;
+    font-size: 0.72em;
+    padding: 0 5px;
+    border-radius: 3px;
+    margin-left: 4px;
+    vertical-align: middle;
+}
+
+.ri-list-badge-pt {
+    background: color-mix(in srgb, #2196f3 25%, transparent);
+    color: #90caf9;
+}
+
+.ri-list-badge-err {
+    background: color-mix(in srgb, #f44336 25%, transparent);
+    color: #ef9a9a;
+}
+
+/* ---- Tools (request tool definitions) ---- */
+
+.ri-tools-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 8px;
+}
+
+.ri-tools-head h4 {
+    margin: 0;
+}
+
+.ri-tool-choice {
+    font-family: var(--monoFontFamily, ui-monospace, monospace);
+    font-size: 0.75em;
+    padding: 1px 7px;
+    border-radius: 10px;
+    background: color-mix(in srgb, var(--SmartThemeQuoteColor, #557) 18%, transparent);
+    border: 1px solid color-mix(in srgb, var(--SmartThemeQuoteColor, #557) 40%, transparent);
+    opacity: 0.85;
+    white-space: nowrap;
+}
+
+.ri-tool-name {
+    font-family: var(--monoFontFamily, ui-monospace, monospace);
+    font-weight: 600;
+    color: var(--SmartThemeQuoteColor, #4fc3f7);
+}
+
+/* Tool summaries put the name and param count on the first line and give the
+   description the full second line on narrow screens, so a long tool name
+   cannot squeeze the description to zero width. */
+@media (max-width: 600px) {
+    .ri-tool .ri-msg-summary {
+        flex-wrap: wrap;
+    }
+
+    .ri-tool .ri-tool-name { order: 1; }
+    .ri-tool .ri-tool-count { order: 2; }
+    .ri-tool .ri-tool-desc {
+        order: 3;
+        flex: 1 0 100%;
+        max-height: 4.5em;
+        overflow-y: auto;
+        overscroll-behavior: contain;
+        white-space: normal;
+        text-overflow: clip;
+        line-height: 1.5;
+        word-break: break-word;
+    }
+}
+
+/* Expanded tools already show the complete description below the summary. */
+.ri-tool[open] .ri-tool-desc {
+    display: none;
+}
+
+.ri-tool-desc {
+    flex: 1;
+    min-width: 0;
+    opacity: 0.75;
+    font-size: 0.88em;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+/* Full tool description in the expanded body. Capped at six lines at 1.5
+   line-height; the complete text stays in the block's own scroll area. */
+.ri-tool-desc-full {
+    max-height: 9em;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding: 6px 10px;
+    border-top: 1px solid color-mix(in srgb, var(--SmartThemeBorderColor, #444) 30%, transparent);
+    font-size: 0.85em;
+    line-height: 1.5;
+    white-space: pre-wrap;
+    word-break: break-word;
+    opacity: 0.8;
+}
+
+.ri-tool-count {
+    margin-left: auto;
+    font-family: var(--monoFontFamily, monospace);
+    font-size: 0.78em;
+    opacity: 0.55;
+    border: 1px solid color-mix(in srgb, var(--SmartThemeBorderColor, #444) 45%, transparent);
+    border-radius: 10px;
+    padding: 0 7px;
+    white-space: nowrap;
+}
+
+.ri-tool-schema {
+    padding: 7px 10px 9px;
+    border-top: 1px solid color-mix(in srgb, var(--SmartThemeBorderColor, #444) 30%, transparent);
+    background: color-mix(in srgb, var(--SmartThemeBlurTintColor, #111) 70%, transparent);
+    overflow-x: auto;
+}
+
+.ri-tool-empty {
+    font-size: 0.8em;
+    font-style: italic;
+    opacity: 0.6;
+}
+
+.ri-params {
+    width: 100%;
+    table-layout: fixed;
+    border-collapse: collapse;
+}
+
+/* Fixed column shares keep long parameter names from squeezing the description
+   into a sliver and forcing it to wrap into an extremely tall cell. */
+.ri-params th:nth-child(1) { width: 30%; }
+.ri-params th:nth-child(2) { width: 16%; }
+.ri-params th:nth-child(3) { width: 54%; }
+
+.ri-params th {
+    text-align: left;
+    font-size: 0.72em;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    opacity: 0.5;
+    font-weight: 600;
+    padding: 1px 12px 5px 0;
+    overflow-wrap: anywhere;
+}
+
+.ri-params td {
+    padding: 3px 12px 3px 0;
+    font-size: 0.85em;
+    vertical-align: top;
+}
+
+@media (max-width: 600px) {
+    /* Narrow popups need enough room for the type values to stay on one line. */
+    .ri-params th:nth-child(2) { width: 22%; }
+    .ri-params th:nth-child(3) { width: 48%; }
+    .ri-params th,
+    .ri-params td {
+        padding-right: 6px;
+    }
+}
+
+.ri-param-name {
+    font-family: var(--monoFontFamily, ui-monospace, monospace);
+    overflow-wrap: anywhere;
+}
+
+.ri-param-req {
+    color: #f44336;
+}
+
+.ri-param-type {
+    font-family: var(--monoFontFamily, monospace);
+    color: var(--SmartThemeQuoteColor, #4fc3f7);
+    opacity: 0.85;
+    overflow-wrap: anywhere;
+}
+
+.ri-param-desc {
+    opacity: 0.7;
+    word-break: break-word;
+}
+
+.ri-param-desc-empty {
+    opacity: 0.45;
+}
+
+/* Long descriptions scroll inside the cell instead of stretching the row.
+   Nine lines keeps one parameter from pushing the rest of the table out of
+   view; the full text stays available in the cell's own scroll area. */
+.ri-param-desc-text {
+    max-height: 9em;
+    overflow-y: auto;
+    overscroll-behavior: contain;
 }
 
 .ri-filter-btn {
@@ -665,4 +1016,27 @@
     background: color-mix(in srgb, #9c27b0 30%, transparent);
     color: #ce93d8;
     opacity: 0.9;
+}
+
+/* ---- Image previews (request + response sides) ---- */
+
+.ri-msg-images {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 6px 8px 8px;
+}
+
+.ri-msg-images img.ri-img,
+img.ri-img {
+    max-width: 100%;
+    max-height: 280px;
+    object-fit: contain;
+    border-radius: 6px;
+    border: 1px solid color-mix(in srgb, var(--SmartThemeBorderColor, #444) 40%, transparent);
+    background: color-mix(in srgb, var(--SmartThemeBlurTintColor, #111) 60%, transparent);
+}
+
+.ri-response-images {
+    padding: 6px 0;
 }

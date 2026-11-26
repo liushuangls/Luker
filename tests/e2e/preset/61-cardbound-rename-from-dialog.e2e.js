@@ -16,10 +16,10 @@
 //      (c) ghost <option> textContent === NEW_NAME;
 //      (d) 全局目录无僵尸。
 
-import { test, expect } from '@playwright/test';
+import { test, expect } from '../../harness/playwright.js';
 import fs from 'node:fs';
 import path from 'node:path';
-import { startServer, tearDownServer } from '../_lib/server.js';
+import { startServer } from '../../harness/server.js';
 import { startMockLLM } from '../_lib/mockLLM.js';
 import { bootstrapCustomBackend, appendConnectionProfile, markOnboarded } from '../_lib/fixtures.js';
 import { awaitMainUI, selectCharacterByName } from '../_lib/page.js';
@@ -34,12 +34,13 @@ const OLD_NAME = 'DialogSlotX';
 const NEW_NAME = 'DialogSlotZ';
 const SLOT_TEMPERATURE = 0.55;
 
-test.beforeAll(async () => {
+test.beforeAll(async ({ workerResources }, testInfo) => {
+    const scope = await workerResources.scenario(testInfo.file);
     mock = await startMockLLM({});
-    server = await startServer({
+    server = await startServer({ scope,
         batchKey: 'preset',
         scenarioId: 'cardbound-rename-from-dialog',
-        extraConfig: { 'storage.mode': 'fs' },
+        extraConfig: { storage: { mode: 'fs' } },
     });
     markOnboarded({ dataRoot: server.dataRoot });
     bootstrapCustomBackend({ dataRoot: server.dataRoot, baseURL: mock.baseURL });
@@ -66,7 +67,7 @@ test.beforeAll(async () => {
 });
 
 test.afterAll(async () => {
-    await tearDownServer(server);
+
     await mock?.stop();
 });
 
@@ -140,10 +141,10 @@ test.describe('#61 — 从 dialog 触发 rename', () => {
         expect(cardPresets.defaultPresetName).toBe(NEW_NAME);
 
         // (b) dialog 内旧名行已消失。
-        const rowStillOld = await page.locator(
+        const rowStillOld = page.locator(
             `#luker_manage_bound_presets_dialog .luker-mbp-row[data-preset-name="${OLD_NAME}"]`,
-        ).count();
-        expect(rowStillOld).toBe(0);
+        );
+        await expect(rowStillOld).toHaveCount(0);
 
         // (c) ghost optgroup 重建后 option textContent === 新名。
         const ghostText = await page.evaluate(() => {

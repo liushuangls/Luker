@@ -5,6 +5,10 @@
  * resolveChatCompletionRequestProfile.
  */
 
+import { acquireActivityLease, resolveRequestActivityLeaseOptions, withActivityLease } from './activity-guard.js';
+import { regexAgentPluginOutput } from './lib/chat-regex.js';
+import { transientSessionHeaders } from './lib/transient-session.js';
+
 function getDefaultResolver() {
     const ctx = typeof globalThis.Luker?.getContext === 'function'
         ? globalThis.Luker.getContext()
@@ -48,6 +52,66 @@ function getDefaultSubstituteParams() {
         ? globalThis.Luker.getContext()
         : null;
     return typeof ctx?.substituteParams === 'function' ? ctx.substituteParams : null;
+}
+
+function getDefaultCapturedSubstituteParams() {
+    const ctx = typeof globalThis.Luker?.getContext === 'function'
+        ? globalThis.Luker.getContext()
+        : null;
+    return typeof ctx?.substituteCapturedMacros === 'function' ? ctx.substituteCapturedMacros : null;
+}
+
+function getDefaultCapturedReplyRegex() {
+    const ctx = typeof globalThis.Luker?.getContext === 'function'
+        ? globalThis.Luker.getContext()
+        : null;
+    if (!ctx?.regex || typeof ctx.regex.applyRegex !== 'function' || typeof ctx.substituteCapturedMacros !== 'function') {
+        return null;
+    }
+    return (text, promptContext) => {
+        const raw = String(text ?? '');
+        if (!raw) return '';
+        return ctx.regex.applyRegex(raw, ctx.regex.placement.AI_OUTPUT, {
+            isPluginOutput: true,
+            scripts: Array.isArray(promptContext.regexScripts) ? promptContext.regexScripts : [],
+            substitute: (value, options) => ctx.substituteCapturedMacros(value, promptContext.macroEnv, options),
+            isolated: true,
+        });
+    };
+}
+
+/**
+ * Capture a serializable prompt-context snapshot through the active Luker runtime.
+ * Delegated lazily through `Luker.getContext()` so this module remains importable
+ * outside the browser bootstrap chain.
+ *
+ * @param {{ scope: 'preset' | 'chat', llmPresetName?: string, apiPresetName?: string }} [options]
+ * @param {{ _injected?: { captureTaskPromptContext?: Function } | null }} [internal]
+ * @returns {Promise<object>}
+ */
+export async function captureTaskPromptContext(options = {}, { _injected = null } = {}) {
+    const impl = typeof _injected?.captureTaskPromptContext === 'function'
+        ? _injected.captureTaskPromptContext
+        : globalThis.Luker?.getContext?.()?.captureTaskPromptContext;
+    if (typeof impl !== 'function') {
+        throw new GenerateTaskError(
+            'unknown',
+            'captureTaskPromptContext is unavailable (Luker.getContext().captureTaskPromptContext missing).',
+        );
+    }
+    return await impl(options);
+}
+
+function validatePromptContext(promptContext) {
+    if (promptContext === null || promptContext === undefined) {
+        return null;
+    }
+    if (typeof promptContext !== 'object'
+        || !promptContext.envelope || typeof promptContext.envelope !== 'object'
+        || !promptContext.macroEnv || typeof promptContext.macroEnv !== 'object') {
+        throw new GenerateTaskError('invalid_input', 'promptContext must be a captured TaskPromptContext object.');
+    }
+    return promptContext;
 }
 
 /**
@@ -107,6 +171,24 @@ export function applyMacroSubstitution(taskMessages, substituteParamsFn) {
     return taskMessages.map(message => {
         if (!message || typeof message !== 'object') {
             return message;
+        }
+        if (message.substituteMacros === false) {
+            const { substituteMacros: _skip, ...rest } = message;
+            return rest;
+        }
+        if (Array.isArray(message.content)) {
+            let changed = false;
+            const nextParts = message.content.map(part => {
+                if (part && typeof part === 'object' && part.type === 'text' && typeof part.text === 'string' && part.text) {
+                    const replaced = substituteParamsFn(part.text, { skipSideEffects: true });
+                    if (replaced !== part.text) {
+                        changed = true;
+                        return { ...part, text: replaced };
+                    }
+                }
+                return part;
+            });
+            return changed ? { ...message, content: nextParts } : message;
         }
         if (typeof message.content !== 'string' || !message.content) {
             return message;
@@ -247,6 +329,7 @@ export function resolveProfile(apiPresetName, {
  * @param {object|null} [args.runtimeWorldInfo]
  * @param {boolean} [args.forceWorldInfoResimulate]
  * @param {string} [args.worldInfoType]
+ * @param {function} [args.postActivationHook] - transform the activated snapshot before injection
  * @param {object} [options]
  * @param {function} [options.worldInfoResolver] - resolveWorldInfoForMessages-shaped function (msgs, opts) => snapshot
  * @returns {Promise<object>}
@@ -258,9 +341,17 @@ export async function resolveWorldInfo({
     runtimeWorldInfo = null,
     forceWorldInfoResimulate = false,
     worldInfoType = 'quiet',
+    postActivationHook = null,
+    promptContext = null,
 } = {}, {
     worldInfoResolver = null,
 } = {}) {
+    if (promptContext && typeof promptContext === 'object') {
+        return promptContext.runtimeWorldInfo && typeof promptContext.runtimeWorldInfo === 'object'
+            ? promptContext.runtimeWorldInfo
+            : {};
+    }
+
     const hasSnapshot = runtimeWorldInfo && typeof runtimeWorldInfo === 'object'
         && Object.keys(runtimeWorldInfo).length > 0;
     if (hasSnapshot && !forceWorldInfoResimulate) {
@@ -273,7 +364,7 @@ export async function resolveWorldInfo({
     if (worldInfoSource === 'custom' && !Array.isArray(customWorldInfoMessages)) {
         throw new GenerateTaskError(
             'invalid_input',
-            "worldInfoSource='custom' requires customWorldInfoMessages to be an array",
+            'worldInfoSource=\'custom\' requires customWorldInfoMessages to be an array',
         );
     }
     if (typeof worldInfoResolver !== 'function') {
@@ -305,6 +396,7 @@ export async function resolveWorldInfo({
     return await worldInfoResolver(messages, {
         type: String(worldInfoType || 'quiet'),
         fallbackToCurrentChat,
+        postActivationHook,
     });
 }
 
@@ -331,6 +423,7 @@ export function assembleMessages({
     llmPresetName = '',
     requestApi = 'openai',
     runtimeWorldInfo = null,
+    promptContext = null,
 } = {}, { builder } = {}) {
     if (typeof builder !== 'function') {
         throw new GenerateTaskError(
@@ -342,8 +435,11 @@ export function assembleMessages({
     const envelopeApi = presetName ? 'openai' : (String(requestApi || 'openai').trim() || 'openai');
     return builder({
         messages: Array.isArray(taskMessages) ? taskMessages : [],
+        ...(promptContext ? { envelope: promptContext.envelope, promptContext } : {}),
         envelopeOptions: {
-            includeCharacterCard: includeCharacterCard !== false,
+            includeCharacterCard: promptContext
+                ? Boolean(promptContext.envelope?.characterCard)
+                : includeCharacterCard !== false,
             api: envelopeApi,
             promptPresetName: presetName,
         },
@@ -418,6 +514,9 @@ export async function dispatchToSender({
     functionCallMode = 'auto',
     functionCallOptions = null,
     abortSignal = undefined,
+    transientSessionId = undefined,
+    onPreparedRequest = null,
+    promptNames = null,
 } = {}, { senders = null } = {}) {
     if (!SUPPORTED_APIS.has(requestApi)) {
         throw new GenerateTaskError(
@@ -425,6 +524,7 @@ export async function dispatchToSender({
             `requestApi '${requestApi}' is not supported by dispatchToSender`,
         );
     }
+    const sessionHeaders = transientSessionHeaders(transientSessionId);
     const s = senders && typeof senders === 'object' ? senders : {};
 
     if (requestApi === 'openai') {
@@ -449,6 +549,9 @@ export async function dispatchToSender({
             requestScope: 'extension_internal',
             functionCallMode: String(functionCallMode || 'auto'),
             functionCallOptions: functionCallOptions || null,
+            ...(transientSessionId !== undefined ? { transientSessionId } : {}),
+            ...(typeof onPreparedRequest === 'function' ? { onPreparedRequest } : {}),
+            ...(promptNames ? { promptNames } : {}),
         });
     }
 
@@ -461,7 +564,12 @@ export async function dispatchToSender({
             ? rt.koboldai_settings[rt.koboldai_setting_names[rt.kai_settings?.preset_settings]]
             : null;
         const data = s.getKoboldGenerationData(String(payload), settings, rt?.amount_gen, rt?.max_context, true, 'quiet');
-        return await s.generateHorde(String(payload), data, abortSignal, false);
+        const hordeOptions = {};
+        if (transientSessionId !== undefined) hordeOptions.transientSessionId = transientSessionId;
+        if (typeof onPreparedRequest === 'function') hordeOptions.onPreparedRequest = onPreparedRequest;
+        return Object.keys(hordeOptions).length > 0
+            ? await s.generateHorde(String(payload), data, abortSignal, false, hordeOptions)
+            : await s.generateHorde(String(payload), data, abortSignal, false);
     }
 
     let body;
@@ -504,9 +612,12 @@ export async function dispatchToSender({
         throw new GenerateTaskError('unknown', `dispatchToSender ${requestApi} path requires senders.getGenerateUrl / getRequestHeaders / fetchImpl`);
     }
     const url = s.getGenerateUrl(requestApi);
+    if (typeof onPreparedRequest === 'function') {
+        onPreparedRequest({ requestApi, payload: JSON.parse(JSON.stringify(body)) });
+    }
     const response = await s.fetchImpl(url, {
         method: 'POST',
-        headers: s.getRequestHeaders(),
+        headers: { ...s.getRequestHeaders(), ...sessionHeaders },
         cache: 'no-cache',
         body: JSON.stringify(body),
         signal: abortSignal,
@@ -514,9 +625,10 @@ export async function dispatchToSender({
     if (!response.ok) {
         let errBody = null;
         try { errBody = await response.json(); } catch { /* swallow */ }
+        const detail = errBody?.error?.message || errBody?.message || (typeof errBody?.error === 'string' ? errBody.error : '');
         throw new GenerateTaskError(
             'network',
-            `${requestApi} sender HTTP ${response.status}`,
+            detail ? `${requestApi} sender HTTP ${response.status}: ${detail}` : `${requestApi} sender HTTP ${response.status}`,
             { details: { status: response.status, body: errBody } },
         );
     }
@@ -545,6 +657,9 @@ export function dispatchToSenderStreaming({
     functionCallMode = 'auto',
     functionCallOptions = null,
     abortSignal = undefined,
+    transientSessionId = undefined,
+    onPreparedRequest = null,
+    promptNames = null,
 } = {}, { senders = null } = {}) {
     if (requestApi !== 'openai') {
         throw new GenerateTaskError(
@@ -552,6 +667,7 @@ export function dispatchToSenderStreaming({
             `streaming is not available for requestApi '${requestApi}'`,
         );
     }
+    transientSessionHeaders(transientSessionId);
     const s = senders && typeof senders === 'object' ? senders : {};
     if (typeof s.sendOpenAIRequest !== 'function') {
         throw new GenerateTaskError('unknown', 'dispatchToSenderStreaming requires senders.sendOpenAIRequest');
@@ -585,6 +701,9 @@ export function dispatchToSenderStreaming({
                 functionCallMode: String(functionCallMode || 'auto'),
                 functionCallOptions: functionCallOptions || null,
                 allowStreamingForQuiet: true,
+                ...(transientSessionId !== undefined ? { transientSessionId } : {}),
+                ...(typeof onPreparedRequest === 'function' ? { onPreparedRequest } : {}),
+                ...(promptNames ? { promptNames } : {}),
             });
             if (typeof genFactory !== 'function') {
                 throw new GenerateTaskError('no_response', 'openai streaming sender did not return a generator factory');
@@ -650,6 +769,24 @@ export function dispatchToSenderStreaming({
             // Gemini/Cohere/etc. (and is a no-op when the call is
             // already OpenAI-shaped), and drops sparse holes /
             // unnameable entries before publishing the final result.
+            const finalSignature = typeof lastFrame?.state?.signature === 'string' && lastFrame.state.signature.length > 0
+                ? lastFrame.state.signature
+                : null;
+            const finalNativeParts = Array.isArray(lastFrame?.state?.nativeParts)
+                ? lastFrame.state.nativeParts.filter(Boolean)
+                : [];
+            const finalNativeContentBlocks = Array.isArray(lastFrame?.state?.nativeContentBlocks)
+                ? lastFrame.state.nativeContentBlocks.filter(Boolean)
+                : [];
+            const finalResponsesOutputItems = Array.isArray(lastFrame?.state?.responsesOutputItems)
+                ? lastFrame.state.responsesOutputItems.filter(Boolean)
+                : [];
+            const finalCitations = Array.isArray(lastFrame?.state?.citations)
+                ? lastFrame.state.citations.filter(Boolean)
+                : [];
+            const finalRefusal = typeof lastFrame?.state?.refusal === 'string' && lastFrame.state.refusal.length > 0
+                ? lastFrame.state.refusal
+                : null;
             const finalToolCalls = choiceToolCalls
                 .map(tc => _normalizeToolCallToOpenAiShape(tc))
                 .filter(tc => tc && typeof tc?.function?.name === 'string' && tc.function.name.length > 0);
@@ -658,11 +795,20 @@ export function dispatchToSenderStreaming({
                     message: {
                         content: finalText,
                         ...(finalReasoning ? { reasoning_content: finalReasoning } : {}),
+                        ...(finalSignature ? { signature: finalSignature } : {}),
                         ...(finalReasoningBlocks.length > 0 ? { reasoning_blocks: finalReasoningBlocks } : {}),
                         ...(finalReasoningDetails.length > 0 ? { reasoning_details: finalReasoningDetails } : {}),
+                        ...(finalNativeParts.length > 0 ? { native_parts: finalNativeParts } : {}),
+                        ...(finalNativeContentBlocks.length > 0 ? { native_content_blocks: finalNativeContentBlocks } : {}),
+                        ...(finalResponsesOutputItems.length > 0 ? { responses_output_items: finalResponsesOutputItems } : {}),
+                        ...(finalCitations.length > 0 ? { citations: finalCitations } : {}),
+                        ...(finalRefusal ? { refusal: finalRefusal } : {}),
                         tool_calls: finalToolCalls,
                     },
                     finish_reason: lastFrame?.state?.finishReason || 'stop',
+                    ...(lastFrame?.state?.nativeFinishReason ? { native_finish_reason: lastFrame.state.nativeFinishReason } : {}),
+                    ...(lastFrame?.state?.stopSequence ? { stop_sequence: lastFrame.state.stopSequence } : {}),
+                    ...(lastFrame?.state?.stopDetails ? { stop_details: lastFrame.state.stopDetails } : {}),
                 }],
                 usage: lastFrame?.state?.usage || null,
             });
@@ -701,9 +847,22 @@ export function dispatchToSenderStreaming({
  */
 function _normalizeToolCallToOpenAiShape(tc) {
     if (!tc || typeof tc !== 'object') return null;
+    const signature = typeof tc.signature === 'string' && tc.signature.length > 0
+        ? tc.signature
+        : (typeof tc.thoughtSignature === 'string' && tc.thoughtSignature.length > 0 ? tc.thoughtSignature : undefined);
+    const extraContent = tc.extra_content && typeof tc.extra_content === 'object'
+        ? structuredClone(tc.extra_content)
+        : undefined;
     // Fast path: already OpenAI-shaped.
     if (tc.function && typeof tc.function === 'object'
         && typeof tc.function.name === 'string' && tc.function.name.length > 0) {
+        if ((signature && tc.signature !== signature) || (extraContent && !tc.extra_content)) {
+            return {
+                ...tc,
+                ...(signature ? { signature } : {}),
+                ...(extraContent ? { extra_content: extraContent } : {}),
+            };
+        }
         return tc;
     }
     const name = tc?.function?.name || tc?.name || '';
@@ -713,8 +872,7 @@ function _normalizeToolCallToOpenAiShape(tc) {
     if (typeof argsCandidate === 'string') {
         argsStr = argsCandidate;
     } else if (argsCandidate && typeof argsCandidate === 'object') {
-        try { argsStr = JSON.stringify(argsCandidate); }
-        catch { argsStr = ''; }
+        try { argsStr = JSON.stringify(argsCandidate); } catch { argsStr = ''; }
     } else {
         argsStr = '';
     }
@@ -726,10 +884,10 @@ function _normalizeToolCallToOpenAiShape(tc) {
             name: String(name),
             arguments: argsStr,
         },
+        ...(signature ? { signature } : {}),
+        ...(extraContent ? { extra_content: extraContent } : {}),
     };
 }
-
-const VALID_FINISH_REASONS = new Set(['stop', 'length', 'tool_calls', 'content_filter', 'abort', 'error']);
 
 function emptyResultShape(raw) {
     return {
@@ -737,9 +895,17 @@ function emptyResultShape(raw) {
         toolCalls: [],
         jsonData: null,
         reasoning: null,
+        signature: null,
         reasoningBlocks: null,
         reasoningDetails: null,
+        nativeParts: null,
+        nativeContentBlocks: null,
+        responsesOutputItems: null,
+        citations: null,
+        refusal: null,
         finishReason: 'stop',
+        nativeFinishReason: null,
+        stopDetails: null,
         usage: null,
         raw: raw ?? null,
     };
@@ -749,22 +915,36 @@ function extractOpenAiUsage(rawUsage) {
     if (!rawUsage || typeof rawUsage !== 'object') {
         return null;
     }
-    const promptTokens = Number(rawUsage.prompt_tokens);
-    const completionTokens = Number(rawUsage.completion_tokens);
-    const totalTokens = Number(rawUsage.total_tokens);
+    const promptTokens = Number(rawUsage.prompt_tokens ?? rawUsage.input_tokens);
+    const completionTokens = Number(rawUsage.completion_tokens ?? rawUsage.output_tokens);
+    const totalRaw = Number(rawUsage.total_tokens);
+    const totalTokens = Number.isFinite(totalRaw)
+        ? totalRaw
+        : ((Number.isFinite(promptTokens) || Number.isFinite(completionTokens))
+            ? (Number.isFinite(promptTokens) ? promptTokens : 0) + (Number.isFinite(completionTokens) ? completionTokens : 0)
+            : NaN);
     if (!Number.isFinite(promptTokens) && !Number.isFinite(completionTokens) && !Number.isFinite(totalTokens)) {
         return null;
     }
-    return {
+    const out = {
         promptTokens: Number.isFinite(promptTokens) ? promptTokens : 0,
         completionTokens: Number.isFinite(completionTokens) ? completionTokens : 0,
         totalTokens: Number.isFinite(totalTokens) ? totalTokens : 0,
     };
+    const cachedTokens = Number(rawUsage.prompt_tokens_details?.cached_tokens ?? rawUsage.input_tokens_details?.cached_tokens ?? rawUsage.cache_read_input_tokens);
+    const cacheCreationTokens = Number(rawUsage.prompt_tokens_details?.cache_creation_tokens ?? rawUsage.cache_creation_input_tokens);
+    const reasoningTokens = Number(rawUsage.completion_tokens_details?.reasoning_tokens ?? rawUsage.output_tokens_details?.reasoning_tokens);
+    const toolUsePromptTokens = Number(rawUsage.prompt_tokens_details?.tool_use_prompt_tokens ?? rawUsage.tool_use_prompt_tokens);
+    if (Number.isFinite(cachedTokens)) out.cachedTokens = cachedTokens;
+    if (Number.isFinite(cacheCreationTokens)) out.cacheCreationTokens = cacheCreationTokens;
+    if (Number.isFinite(reasoningTokens)) out.reasoningTokens = reasoningTokens;
+    if (Number.isFinite(toolUsePromptTokens)) out.toolUsePromptTokens = toolUsePromptTokens;
+    return out;
 }
 
 function coerceFinishReason(value, fallback = 'stop') {
     const v = String(value || '').trim();
-    return VALID_FINISH_REASONS.has(v) ? v : fallback;
+    return v || fallback;
 }
 
 /**
@@ -785,17 +965,46 @@ export function normalizeResponse({ requestApi, mode, raw }) {
             jsonString = raw;
         } else if (raw && typeof raw === 'object' && Array.isArray(raw.choices) && raw.choices.length > 0) {
             // openai chat-completion shape — sendOpenAIRequest returns the full data object
-            const content = raw.choices[0]?.message?.content;
-            if (typeof content !== 'string') {
+            const msg = raw.choices[0]?.message;
+            const content = msg?.content;
+            // In json mode (`tools` and `jsonSchema` are mutually exclusive), any tool_calls
+            // present came from a forced schema tool; check it before prose preamble text.
+            if (Array.isArray(msg?.tool_calls) && msg.tool_calls.length > 0) {
+                const toolArgs = msg.tool_calls[0]?.function?.arguments;
+                if (typeof toolArgs === 'string' && toolArgs.trim().length > 0) {
+                    jsonString = toolArgs;
+                } else if (toolArgs && typeof toolArgs === 'object') {
+                    jsonString = JSON.stringify(toolArgs);
+                }
+            }
+            if (typeof jsonString !== 'string' && typeof content === 'string') {
+                jsonString = content;
+            }
+            if (typeof jsonString !== 'string') {
                 throw new GenerateTaskError(
                     'json_schema_violation',
                     'jsonSchema response: choices[0].message.content is not a string',
                     { details: { rawShape: 'chat_completion_no_content_string' } },
                 );
             }
-            jsonString = content;
             // Also extract metadata available on the openai chat-completion shape.
             result.finishReason = coerceFinishReason(raw.choices[0].finish_reason);
+            result.usage = extractOpenAiUsage(raw.usage);
+        } else if (raw && typeof raw === 'object' && Array.isArray(raw.content)) {
+            // Native Anthropic Messages JSON response (forced schema tool_use.input before preamble text).
+            const toolUseBlock = raw.content.find(b => b?.type === 'tool_use' && b.input !== undefined);
+            const textBlock = raw.content.find(b => b?.type === 'text' && typeof b.text === 'string' && b.text.trim().length > 0);
+            if (toolUseBlock) {
+                jsonString = typeof toolUseBlock.input === 'string' ? toolUseBlock.input : JSON.stringify(toolUseBlock.input);
+            } else if (textBlock) {
+                jsonString = textBlock.text;
+            } else {
+                throw new GenerateTaskError(
+                    'json_schema_violation',
+                    'jsonSchema response: native content contains neither JSON text nor tool_use input',
+                    { details: { rawShape: 'native_content_no_json' } },
+                );
+            }
             result.usage = extractOpenAiUsage(raw.usage);
         } else {
             throw new GenerateTaskError(
@@ -826,13 +1035,37 @@ export function normalizeResponse({ requestApi, mode, raw }) {
         result.reasoning = message.reasoning_content
             ? String(message.reasoning_content)
             : (message.reasoning ? String(message.reasoning) : null);
+        result.signature = typeof message.signature === 'string' && message.signature.length > 0
+            ? message.signature
+            : null;
         result.reasoningBlocks = Array.isArray(message.reasoning_blocks) && message.reasoning_blocks.length > 0
             ? message.reasoning_blocks
             : null;
         result.reasoningDetails = Array.isArray(message.reasoning_details) && message.reasoning_details.length > 0
             ? message.reasoning_details
             : null;
+        result.nativeParts = Array.isArray(message.native_parts) && message.native_parts.length > 0
+            ? message.native_parts
+            : (Array.isArray(raw?.responseContent?.parts) && raw.responseContent.parts.length > 0 ? raw.responseContent.parts : null);
+        result.nativeContentBlocks = Array.isArray(message.native_content_blocks) && message.native_content_blocks.length > 0
+            ? message.native_content_blocks
+            : (Array.isArray(raw?.content) && raw.content.length > 0 ? raw.content : null);
+        result.responsesOutputItems = Array.isArray(message.responses_output_items) && message.responses_output_items.length > 0
+            ? message.responses_output_items
+            : null;
+        result.citations = Array.isArray(message.citations) && message.citations.length > 0
+            ? message.citations
+            : null;
+        result.refusal = typeof message.refusal === 'string' && message.refusal.length > 0
+            ? message.refusal
+            : null;
         result.finishReason = coerceFinishReason(choice.finish_reason);
+        result.nativeFinishReason = typeof choice.native_finish_reason === 'string' && choice.native_finish_reason.length > 0
+            ? choice.native_finish_reason
+            : (typeof choice.finish_reason === 'string' && choice.finish_reason.length > 0 ? choice.finish_reason : null);
+        result.stopDetails = choice.stop_details && typeof choice.stop_details === 'object'
+            ? choice.stop_details
+            : (typeof choice.stop_sequence === 'string' ? { stop_sequence: choice.stop_sequence } : null);
         result.usage = extractOpenAiUsage(raw.usage);
 
         if (mode === 'tool' && Array.isArray(message.tool_calls)) {
@@ -851,9 +1084,17 @@ export function normalizeResponse({ requestApi, mode, raw }) {
                         );
                     }
                 }
+                const callSig = typeof call?.signature === 'string' && call.signature.length > 0
+                    ? call.signature
+                    : (typeof call?.thoughtSignature === 'string' && call.thoughtSignature.length > 0 ? call.thoughtSignature : undefined);
+                const callExtra = call?.extra_content && typeof call.extra_content === 'object'
+                    ? structuredClone(call.extra_content)
+                    : undefined;
                 return {
                     name: String(fn?.name || ''),
                     args: parsedArgs,
+                    ...(callSig ? { signature: callSig } : {}),
+                    ...(callExtra ? { extra_content: callExtra } : {}),
                     raw: call,
                 };
             });
@@ -888,6 +1129,12 @@ function _wrapSenderError(error, abortSignal) {
     if (isAbort) {
         return new GenerateTaskError('aborted', 'request aborted', { cause: error });
     }
+    if (error?.nonRetryable === true || error?.code === 'capability_conflict') {
+        const wrapped = new GenerateTaskError('capability_conflict', msg, { cause: error });
+        wrapped.nonRetryable = true;
+        if (error?.status) wrapped.status = error.status;
+        return wrapped;
+    }
     if (error?.code === 'ENOTFOUND' || /fetch|network|ENETUNREACH|ECONNREFUSED/i.test(msg)) {
         return new GenerateTaskError('network', `network error: ${msg}`, { cause: error });
     }
@@ -918,12 +1165,13 @@ const RESPONSE_MODES = { TEXT: 'text', TOOL: 'tool', JSON: 'json' };
  * @param {object|null} [params.runtimeWorldInfo]
  * @param {boolean} [params.forceWorldInfoResimulate]
  * @param {string}  [params.worldInfoType='quiet']
+ * @param {function} [params.postActivationHook] - transform the activated snapshot before injection
  * @param {string}  [params.llmPresetName]
  * @param {string}  [params.apiPresetName]
  * @param {Array|null} [params.tools]
  * @param {string|object} [params.toolChoice='auto']
  * @param {object|null} [params.jsonSchema]
- * @param {'auto'|'native'|'prompt_xml'|'prompt_json'} [params.functionCallMode='auto']
+ * @param {'auto'|'native'|'prompt_xml'} [params.functionCallMode='auto']
  * @param {object|null} [params.functionCallOptions]
  * @param {AbortSignal} [params.abortSignal]
  * @param {boolean} [params.substituteMacros=true] - Apply `substituteParams` (with
@@ -936,6 +1184,10 @@ const RESPONSE_MODES = { TEXT: 'text', TOOL: 'tool', JSON: 'json' };
  *   editor, character card editor, lorebook diff analysis); see the
  *   "When to opt out" section in
  *   `docs/development/extension-api/generation.md`.
+ * @param {object} [params.promptContext]
+ * @param {string} [params.transientSessionId]
+ * @param {function} [params.onPreparedRequest]
+ * @param {boolean|object} [params.activity=true] - Activity guard lease override or `false` to opt out
  * @param {object} [internal] - injection seam for tests; do not pass from extension code
  * @returns {Promise<object>} unified result shape (see spec)
  */
@@ -947,6 +1199,7 @@ export async function generateTask({
     runtimeWorldInfo = null,
     forceWorldInfoResimulate = false,
     worldInfoType = 'quiet',
+    postActivationHook = null,
     llmPresetName = '',
     apiPresetName = '',
     tools = null,
@@ -956,6 +1209,10 @@ export async function generateTask({
     functionCallOptions = null,
     abortSignal = undefined,
     substituteMacros = true,
+    promptContext = null,
+    transientSessionId = undefined,
+    onPreparedRequest = null,
+    activity = true,
 } = {}, { _injected = null } = {}) {
     // ── 1. Input validation ──
     const hasTools = Array.isArray(tools) && tools.length > 0;
@@ -963,6 +1220,8 @@ export async function generateTask({
     if (hasTools && hasJsonSchema) {
         throw new GenerateTaskError('invalid_input', 'tools and jsonSchema are mutually exclusive');
     }
+    const validatedPromptContext = validatePromptContext(promptContext);
+    transientSessionHeaders(transientSessionId);
 
     const profileResolver = _injected?.profileResolver || null;
     const worldInfoResolver = _injected?.worldInfoResolver || getDefaultWorldInfoResolver();
@@ -971,106 +1230,156 @@ export async function generateTask({
     const senders = _injected?.senders || getDefaultSenders();
     const substituteParamsFn = _injected?.substituteParams || getDefaultSubstituteParams();
 
-    // ── 2. Profile resolution ──
-    const profile = resolveProfile(apiPresetName, {
-        resolver: profileResolver,
-        defaultApi: _injected?.defaultApi || 'openai',
-        defaultSource: _injected?.defaultSource || '',
-    });
+    const leaseOptions = resolveRequestActivityLeaseOptions(activity, 'core:generate-task');
+    const runTask = async () => {
+        // ── 2. Profile resolution ──
+        const profile = resolveProfile(apiPresetName, {
+            resolver: profileResolver,
+            defaultApi: _injected?.defaultApi || 'openai',
+            defaultSource: _injected?.defaultSource || '',
+        });
 
-    // ── 3. llmPresetName cross-family check ──
-    let effectiveLlmPresetName = String(llmPresetName || '').trim();
-    if (effectiveLlmPresetName && profile.requestApi !== 'openai') {
-        console.warn(`[generate-task] llmPresetName='${effectiveLlmPresetName}' ignored on non-openai requestApi='${profile.requestApi}'`);
-        effectiveLlmPresetName = '';
-    }
-
-    // ── 4. World info ──
-    const wi = await resolveWorldInfo({
-        worldInfoSource,
-        taskMessages,
-        customWorldInfoMessages,
-        runtimeWorldInfo,
-        forceWorldInfoResimulate,
-        worldInfoType,
-    }, { worldInfoResolver });
-
-    // ── 4.5 Macro substitution on caller-supplied task messages ──
-    // Preset-supplied prompt entries are substituted later inside
-    // buildPresetAwarePromptMessages, but caller-supplied taskMessages bypass
-    // that path; without this step, plugin requests ship `{{user}}` /
-    // `{{getvar::}}` / etc. as literal text. skipSideEffects:true is mandatory
-    // — otherwise every plugin call would re-fire setvar/addvar macros and
-    // mutate chat_metadata.variables on each dispatch.
-    const effectiveTaskMessages = substituteMacros
-        ? applyMacroSubstitution(taskMessages, substituteParamsFn)
-        : taskMessages;
-
-    // ── 5. Assemble messages (envelope-aware, chat-completion shape) ──
-    const messages = assembleMessages({
-        taskMessages: effectiveTaskMessages,
-        includeCharacterCard,
-        llmPresetName: effectiveLlmPresetName,
-        requestApi: profile.requestApi,
-        runtimeWorldInfo: wi,
-    }, { builder });
-
-    // ── 6. Render per-family ──
-    const payload = renderForApi(profile.requestApi, messages, { rawPromptBuilder });
-
-    // ── 7. Dispatch ──
-    // OpenAI-family: when the resolved preset has `stream_openai: true`, run
-    // the streaming sender and accumulate frames into the same chat-completion
-    // shape `normalizeResponse` expects. This keeps the wire-level transport
-    // tied to the user-selected preset while leaving `generateTask`'s contract
-    // — `Promise<terminal>` — unchanged. `generateTaskStream` remains the
-    // entry point for callers that want chunk-by-chunk delivery.
-    const mode = hasJsonSchema ? RESPONSE_MODES.JSON : (hasTools ? RESPONSE_MODES.TOOL : RESPONSE_MODES.TEXT);
-    const useStreamingTransport = profile.requestApi === 'openai'
-        && resolveOpenAiStreamFlag(senders?.getOpenAiRuntime?.(), effectiveLlmPresetName);
-    let raw;
-    try {
-        if (useStreamingTransport) {
-            const { stream: innerStream, rawTerminal } = dispatchToSenderStreaming({
-                requestApi: profile.requestApi,
-                payload,
-                tools,
-                toolChoice,
-                jsonSchema,
-                llmPresetName: effectiveLlmPresetName,
-                apiPresetName,
-                apiSettingsOverride: profile.apiSettingsOverride,
-                functionCallMode,
-                functionCallOptions,
-                abortSignal,
-            }, { senders });
-            // Drain inner stream so the producer is not blocked waiting for a
-            // consumer (chunks are dropped per channel spec when no consumer
-            // attaches, but we attach defensively to avoid back-pressure
-            // surprises if that contract ever changes).
-            (async () => { try { for await (const _ of innerStream) { /* drop */ } } catch { /* surfaced via rawTerminal */ } })();
-            raw = await rawTerminal;
-        } else {
-            raw = await dispatchToSender({
-                requestApi: profile.requestApi,
-                payload,
-                tools,
-                toolChoice,
-                jsonSchema,
-                llmPresetName: effectiveLlmPresetName,
-                apiPresetName,
-                apiSettingsOverride: profile.apiSettingsOverride,
-                functionCallMode,
-                functionCallOptions,
-                abortSignal,
-            }, { senders });
+        // ── 3. llmPresetName cross-family check ──
+        let effectiveLlmPresetName = String(llmPresetName || '').trim();
+        if (effectiveLlmPresetName && profile.requestApi !== 'openai') {
+            console.warn(`[generate-task] llmPresetName='${effectiveLlmPresetName}' ignored on non-openai requestApi='${profile.requestApi}'`);
+            effectiveLlmPresetName = '';
         }
-    } catch (e) {
-        throw _wrapSenderError(e, abortSignal);
-    }
 
-    // ── 8. Normalize response ──
-    return normalizeResponse({ requestApi: profile.requestApi, mode, raw });
+        // ── 4. World info ──
+        const wi = await resolveWorldInfo({
+            worldInfoSource,
+            taskMessages,
+            customWorldInfoMessages,
+            runtimeWorldInfo,
+            forceWorldInfoResimulate,
+            worldInfoType,
+            postActivationHook,
+            promptContext: validatedPromptContext,
+        }, { worldInfoResolver });
+
+        // ── 4.5 Macro substitution on caller-supplied task messages ──
+        // Preset-supplied prompt entries are substituted later inside
+        // buildPresetAwarePromptMessages, but caller-supplied taskMessages bypass
+        // that path; without this step, plugin requests ship `{{user}}` /
+        // `{{getvar::}}` / etc. as literal text. skipSideEffects:true is mandatory
+        // — otherwise every plugin call would re-fire setvar/addvar macros and
+        // mutate chat_metadata.variables on each dispatch.
+        const effectiveSubstituteFn = validatedPromptContext
+            ? (content, options) => {
+                const capturedSubstitute = _injected?.substituteCapturedMacros || getDefaultCapturedSubstituteParams();
+                if (typeof capturedSubstitute !== 'function') {
+                    throw new GenerateTaskError('unknown', 'Captured task macro substitution is unavailable.');
+                }
+                return capturedSubstitute(content, validatedPromptContext.macroEnv, options);
+            }
+            : substituteParamsFn;
+        const effectiveTaskMessages = substituteMacros
+            ? applyMacroSubstitution(taskMessages, effectiveSubstituteFn)
+            : taskMessages;
+
+        // ── 5. Assemble messages (envelope-aware, chat-completion shape) ──
+        const messages = assembleMessages({
+            taskMessages: effectiveTaskMessages,
+            includeCharacterCard: validatedPromptContext
+                ? Boolean(validatedPromptContext.envelope?.characterCard)
+                : includeCharacterCard,
+            llmPresetName: effectiveLlmPresetName,
+            requestApi: profile.requestApi,
+            runtimeWorldInfo: wi,
+            promptContext: validatedPromptContext,
+        }, { builder });
+
+        // ── 6. Render per-family ──
+        const payload = renderForApi(profile.requestApi, messages, { rawPromptBuilder });
+
+        // ── 7. Dispatch ──
+        // OpenAI-family: when the resolved preset has `stream_openai: true`, run
+        // the streaming sender and accumulate frames into the same chat-completion
+        // shape `normalizeResponse` expects. This keeps the wire-level transport
+        // tied to the user-selected preset while leaving `generateTask`'s contract
+        // — `Promise<terminal>` — unchanged. `generateTaskStream` remains the
+        // entry point for callers that want chunk-by-chunk delivery.
+        const mode = hasJsonSchema ? RESPONSE_MODES.JSON : (hasTools ? RESPONSE_MODES.TOOL : RESPONSE_MODES.TEXT);
+        const promptNames = validatedPromptContext
+            ? {
+                userName: String(validatedPromptContext.macroEnv?.names?.user ?? ''),
+                charName: String(validatedPromptContext.macroEnv?.names?.char ?? ''),
+                groupNames: Array.isArray(validatedPromptContext.macroEnv?.contextSnapshot?.groupNames)
+                    ? validatedPromptContext.macroEnv.contextSnapshot.groupNames
+                    : [],
+            }
+            : null;
+        const useStreamingTransport = profile.requestApi === 'openai'
+            && resolveOpenAiStreamFlag(senders?.getOpenAiRuntime?.(), effectiveLlmPresetName);
+        let raw;
+        try {
+            if (useStreamingTransport) {
+                const { stream: innerStream, rawTerminal } = dispatchToSenderStreaming({
+                    requestApi: profile.requestApi,
+                    payload,
+                    tools,
+                    toolChoice,
+                    jsonSchema,
+                    llmPresetName: effectiveLlmPresetName,
+                    apiPresetName,
+                    apiSettingsOverride: profile.apiSettingsOverride,
+                    functionCallMode,
+                    functionCallOptions,
+                    abortSignal,
+                    transientSessionId,
+                    onPreparedRequest,
+                    promptNames,
+                }, { senders });
+                // Drain inner stream so the producer is not blocked waiting for a
+                // consumer (chunks are dropped per channel spec when no consumer
+                // attaches, but we attach defensively to avoid back-pressure
+                // surprises if that contract ever changes).
+                (async () => { try { for await (const _ of innerStream) { /* drop */ } } catch { /* surfaced via rawTerminal */ } })();
+                raw = await rawTerminal;
+            } else {
+                raw = await dispatchToSender({
+                    requestApi: profile.requestApi,
+                    payload,
+                    tools,
+                    toolChoice,
+                    jsonSchema,
+                    llmPresetName: effectiveLlmPresetName,
+                    apiPresetName,
+                    apiSettingsOverride: profile.apiSettingsOverride,
+                    functionCallMode,
+                    functionCallOptions,
+                    abortSignal,
+                    transientSessionId,
+                    onPreparedRequest,
+                    promptNames,
+                }, { senders });
+            }
+        } catch (e) {
+            throw _wrapSenderError(e, abortSignal);
+        }
+
+        // ── 8. Normalize response ──
+        const result = normalizeResponse({ requestApi: profile.requestApi, mode, raw });
+
+        // ── 9. Plugin output-direction regex pass ──
+        // Rules with the plugin reply lane (`pluginLanes: ['reply']`) cook the
+        // assistant text a plugin request returns. toolCalls payloads are never touched.
+        if (_injected?.regexOutputApplier) {
+            result.assistantText = _injected.regexOutputApplier(result.assistantText);
+        } else if (validatedPromptContext) {
+            const capturedReplyRegex = _injected?.applyCapturedReplyRegex || getDefaultCapturedReplyRegex();
+            if (typeof capturedReplyRegex === 'function') {
+                result.assistantText = capturedReplyRegex(result.assistantText, validatedPromptContext);
+            }
+        } else {
+            result.assistantText = regexAgentPluginOutput(result.assistantText);
+        }
+
+        return result;
+    };
+
+    return leaseOptions ? await withActivityLease(leaseOptions, runTask) : await runTask();
 }
 
 /**
@@ -1089,6 +1398,7 @@ export function generateTaskStream({
     runtimeWorldInfo = null,
     forceWorldInfoResimulate = false,
     worldInfoType = 'quiet',
+    postActivationHook = null,
     llmPresetName = '',
     apiPresetName = '',
     tools = null,
@@ -1098,6 +1408,10 @@ export function generateTaskStream({
     functionCallOptions = null,
     abortSignal = undefined,
     substituteMacros = true,
+    promptContext = null,
+    transientSessionId = undefined,
+    onPreparedRequest = null,
+    activity = true,
 } = {}, { _injected = null } = {}) {
     // ── 1. Input validation ──
     const hasTools = Array.isArray(tools) && tools.length > 0;
@@ -1105,6 +1419,8 @@ export function generateTaskStream({
     if (hasTools && hasJsonSchema) {
         throw new GenerateTaskError('invalid_input', 'tools and jsonSchema are mutually exclusive');
     }
+    const validatedPromptContext = validatePromptContext(promptContext);
+    transientSessionHeaders(transientSessionId);
 
     const profileResolver = _injected?.profileResolver || null;
     const worldInfoResolver = _injected?.worldInfoResolver || getDefaultWorldInfoResolver();
@@ -1139,6 +1455,9 @@ export function generateTaskStream({
     const channel = _createAsyncChunkChannel();
     const stream = channel.iterable;
 
+    const leaseOptions = resolveRequestActivityLeaseOptions(activity, 'core:generate-task');
+    const releaseLease = leaseOptions ? acquireActivityLease(leaseOptions) : () => {};
+
     (async () => {
         try {
             // ── 4. World info ──
@@ -1149,26 +1468,49 @@ export function generateTaskStream({
                 runtimeWorldInfo,
                 forceWorldInfoResimulate,
                 worldInfoType,
+                postActivationHook,
+                promptContext: validatedPromptContext,
             }, { worldInfoResolver });
 
             // ── 4.5 Macro substitution ──
+            const effectiveSubstituteFn = validatedPromptContext
+                ? (content, options) => {
+                    const capturedSubstitute = _injected?.substituteCapturedMacros || getDefaultCapturedSubstituteParams();
+                    if (typeof capturedSubstitute !== 'function') {
+                        throw new GenerateTaskError('unknown', 'Captured task macro substitution is unavailable.');
+                    }
+                    return capturedSubstitute(content, validatedPromptContext.macroEnv, options);
+                }
+                : substituteParamsFn;
             const effectiveTaskMessages = substituteMacros
-                ? applyMacroSubstitution(taskMessages, substituteParamsFn)
+                ? applyMacroSubstitution(taskMessages, effectiveSubstituteFn)
                 : taskMessages;
 
             // ── 5. Assemble messages ──
             const messages = assembleMessages({
                 taskMessages: effectiveTaskMessages,
-                includeCharacterCard,
+                includeCharacterCard: validatedPromptContext
+                    ? Boolean(validatedPromptContext.envelope?.characterCard)
+                    : includeCharacterCard,
                 llmPresetName: effectiveLlmPresetName,
                 requestApi: profile.requestApi,
                 runtimeWorldInfo: wi,
+                promptContext: validatedPromptContext,
             }, { builder });
 
             // ── 6. Render per-family ──
             const payload = renderForApi(profile.requestApi, messages, { rawPromptBuilder });
 
             // ── 7. Dispatch (streaming) ──
+            const promptNames = validatedPromptContext
+                ? {
+                    userName: String(validatedPromptContext.macroEnv?.names?.user ?? ''),
+                    charName: String(validatedPromptContext.macroEnv?.names?.char ?? ''),
+                    groupNames: Array.isArray(validatedPromptContext.macroEnv?.contextSnapshot?.groupNames)
+                        ? validatedPromptContext.macroEnv.contextSnapshot.groupNames
+                        : [],
+                }
+                : null;
             const { stream: innerStream, rawTerminal } = dispatchToSenderStreaming({
                 requestApi: profile.requestApi,
                 payload,
@@ -1181,6 +1523,9 @@ export function generateTaskStream({
                 functionCallMode,
                 functionCallOptions,
                 abortSignal,
+                transientSessionId,
+                onPreparedRequest,
+                promptNames,
             }, { senders });
 
             // Forward inner chunks to outer stream.
@@ -1204,6 +1549,18 @@ export function generateTaskStream({
             // ── 8. Normalize ──
             try {
                 const normalized = normalizeResponse({ requestApi: profile.requestApi, mode, raw });
+                // ── 9. Plugin output-direction regex pass ──
+                // Terminal text only; streamed deltas stay raw.
+                if (_injected?.regexOutputApplier) {
+                    normalized.assistantText = _injected.regexOutputApplier(normalized.assistantText);
+                } else if (validatedPromptContext) {
+                    const capturedReplyRegex = _injected?.applyCapturedReplyRegex || getDefaultCapturedReplyRegex();
+                    if (typeof capturedReplyRegex === 'function') {
+                        normalized.assistantText = capturedReplyRegex(normalized.assistantText, validatedPromptContext);
+                    }
+                } else {
+                    normalized.assistantText = regexAgentPluginOutput(normalized.assistantText);
+                }
                 resolveResult(normalized);
             } catch (e) {
                 rejectResult(e);
@@ -1212,6 +1569,8 @@ export function generateTaskStream({
             const wrapped = _wrapSenderError(e, abortSignal);
             channel.fail(wrapped);
             rejectResult(wrapped);
+        } finally {
+            releaseLease();
         }
     })();
 

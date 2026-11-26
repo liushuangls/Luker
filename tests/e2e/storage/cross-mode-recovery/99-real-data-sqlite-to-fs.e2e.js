@@ -8,21 +8,19 @@
 //
 // This spec clones the developer's actual `~/Desktop/projects/open-source/
 // Luker/data` (or `LUKER_REAL_DATA_ROOT`), boots a sqlite server against
-// the clone, downloads a full backup ZIP via the Backup Manager UI, then
+// the clone, downloads a full backup ZIP via Account → Backup, then
 // boots a fresh fs server, restores the ZIP, and runs a per-category
 // fingerprint diff that asserts EVERY backed-up engine row + fs file
 // round-tripped exactly.
 //
-// Skipped automatically when no real dataRoot is available (CI envs etc).
-
-import { test, expect } from '@playwright/test';
-import { mkdtempSync, rmSync, existsSync, statSync } from 'node:fs';
-import os from 'node:os';
+import { test, expect } from '../../../harness/playwright.js';
+import { existsSync, statSync } from 'node:fs';
 import path from 'node:path';
 
-import { startServer, tearDownServer } from '../../_lib/server.js';
+import { startServer } from '../../../harness/server.js';
 import { awaitMainUI } from '../../_lib/page.js';
 import { markOnboarded } from '../../_lib/fixtures.js';
+import { accountWindow, answerWindowConfirm, closeAccountWindow, openAccountTab, pageHead } from '../../_lib/account-window.js';
 import {
     cloneRealDataForSpec,
     realDataLooksPopulated,
@@ -43,29 +41,43 @@ const SPEC_ID = '99-real-data-sqlite-to-fs';
 // extra wall-clock vs the fabricated-data specs.
 test.setTimeout(15 * 60 * 1000);
 
-test('cross-mode recovery: real sqlite data round-trips through fs restore with full category parity', async ({ page }) => {
+test('cross-mode recovery: real sqlite data round-trips through fs restore with full category parity', async ({ resources, page }) => {
     const realDataRoot = resolveRealDataRoot();
-    test.skip(
-        !realDataRoot || !realDataLooksPopulated(realDataRoot),
-        `no real Luker dataRoot found (set LUKER_REAL_DATA_ROOT to point at one); resolved: ${realDataRoot}`,
-    );
-
-    const tempDir = mkdtempSync(path.join(os.tmpdir(), `xmode-${SPEC_ID}-`));
+    const tempDir = (await resources.directory(`xmode-${SPEC_ID}`)).path;
     let sourceServer = null;
     let destServer = null;
     let sourceDataRoot = null;
 
-    try {
-        // Step 1: APFS-clone the real data into the scratch root, scrub
-        // secrets + dev prompt pollution.  This becomes the source server's
-        // dataRoot — the real data dir is never touched.
-        sourceDataRoot = cloneRealDataForSpec({ sourceDataRoot: realDataRoot, specId: SPEC_ID });
+    {
+        const data = await cloneRealDataForSpec({ scope: resources, sourceDataRoot: realDataRoot, specId: SPEC_ID });
+        sourceDataRoot = data.path;
         expect(realDataLooksPopulated(sourceDataRoot)).toBe(true);
 
-        // Step 2: snapshot the source BEFORE booting any server, so the
-        // fingerprint reflects the operator's real on-disk state and isn't
-        // polluted by anything the running server might write on boot
-        // (settings hydration, default-content seeding, etc).
+        // Step 2: boot a sqlite source server pointed at the cloned data.
+        sourceServer = await startServer({ scope: resources,
+            batchKey: 'xmode',
+            scenarioId: `${SPEC_ID}-src`,
+            data,
+            extraConfig: { storage: { mode: SOURCE_MODE } },
+        });
+        markOnboarded({ dataRoot: sourceServer.dataRoot });
+        await awaitMainUI(page, sourceServer.baseURL);
+        await completeFirstRunOnboardingIfVisible(page);
+
+        // Step 4: download a full backup ZIP via Account → Backup.
+        // We keep the page's default content selection and click Download.
+        const backupZipPath = path.join(tempDir, 'real-backup.zip');
+        await downloadBackupViaUI(page, backupZipPath);
+        expect(existsSync(backupZipPath)).toBe(true);
+        expect(statSync(backupZipPath).size).toBeGreaterThan(64 * 1024);
+
+        // Step 5: kill source before reading its on-disk state. A live sqlite
+        // server keeps boot-time settings writes in the WAL; an out-of-band
+        // read during that window sees the pre-boot value while the backup
+        // carries the current one. Stopping first checkpoints the WAL.
+        await sourceServer.stop();
+        sourceServer = null;
+
         const beforeSnap = await snapshotDataRoot({
             dataRoot: sourceDataRoot,
             engineMode: SOURCE_MODE,
@@ -77,60 +89,28 @@ test('cross-mode recovery: real sqlite data round-trips through fs restore with 
         // on a no-op round trip.
         expect(sourceCounts.totalRows, `source has no engine rows: ${JSON.stringify(sourceCounts)}`).toBeGreaterThan(0);
 
-        // Step 3: boot a sqlite source server pointed at the cloned data.
-        sourceServer = await startServer({
-            batchKey: 'xmode',
-            scenarioId: `${SPEC_ID}-src`,
-            useExistingDataRoot: sourceDataRoot,
-            extraConfig: { 'storage.mode': SOURCE_MODE },
-        });
-        markOnboarded({ dataRoot: sourceServer.dataRoot });
-        await awaitMainUI(page, sourceServer.baseURL);
-
-        // Step 4: download a full backup ZIP via the Backup Manager UI.
-        // ALL categories selected — that's the default of every checkbox in
-        // the Backup Manager popup; we just keep them and click Download.
-        const backupZipPath = path.join(tempDir, 'real-backup.zip');
-        await downloadBackupViaUI(page, backupZipPath);
-        expect(existsSync(backupZipPath)).toBe(true);
-        expect(statSync(backupZipPath).size).toBeGreaterThan(64 * 1024);
-
-        // Step 5: kill source.
-        await tearDownServer(sourceServer);
-        sourceServer = null;
-
-        // Step 6: boot a fresh fs dest server.  No useExistingDataRoot —
-        // we want a clean dest so the restored data has nothing to merge
-        // against.
-        destServer = await startServer({
+        // Step 6: boot a fresh fs destination before restoring the selected bytes.
+        destServer = await startServer({ scope: resources,
             batchKey: 'xmode',
             scenarioId: `${SPEC_ID}-dst`,
-            extraConfig: { 'storage.mode': DEST_MODE },
+            extraConfig: { storage: { mode: DEST_MODE } },
         });
         markOnboarded({ dataRoot: destServer.dataRoot });
         await awaitMainUI(page, destServer.baseURL);
 
-        // Step 7: open Backup Manager, attach the ZIP, click Restore in
-        // OVERWRITE mode, accept the confirm popup.  Same flow as the
+        // Step 7: open Account → Restore, attach the ZIP, restore in
+        // Replace mode, accept the confirm.  Same flow as the
         // fabricated specs use, lifted here without dragging in the
         // mock-LLM and character-select scaffolding the parameterized
         // flow imposes.
         await restoreBackupViaUI(page, backupZipPath);
 
-        // Step 8: wait until the migrated data lands.  The cross-mode
-        // orchestrator runs synchronously inside the POST handler, but the
-        // fs writes flush after the HTTP response; poll the dest dataRoot
-        // until it carries at least as many rows as the source had.
-        await waitForDestPopulated(destServer.dataRoot, sourceCounts.totalRows);
+        // Step 8: wait until every backed-up category matches. The restore
+        // response streams progress before the fs writes settle, so polling
+        // for parity is the completion condition rather than a row floor.
+        const report = await waitForRestoredParity(destServer.dataRoot, beforeSnap);
 
-        // Step 9: snapshot the dest and diff.
-        const afterSnap = await snapshotDataRoot({
-            dataRoot: destServer.dataRoot,
-            engineMode: DEST_MODE,
-        });
-        const report = compareSnapshots(beforeSnap, afterSnap);
-
-        // Step 10: assert no missing / changed items in ANY backed-up
+        // Step 9: assert no missing / changed items in ANY backed-up
         // category.  Extras on dest are tolerated (the fs server's boot
         // re-seeds a couple of default themes that the operator may have
         // overwritten in their real install; the backup ZIP carries the
@@ -139,21 +119,17 @@ test('cross-mode recovery: real sqlite data round-trips through fs restore with 
         // The failure message embeds the full per-category diff so the
         // developer can see exactly which row didn't round-trip.
         expect(hasParityFailures(report), formatParityReport(report)).toBe(false);
-    } finally {
-        if (sourceServer) {
-            try { await tearDownServer(sourceServer); } catch { /* best-effort cleanup */ }
-        }
-        if (destServer) {
-            try { await tearDownServer(destServer); } catch { /* best-effort cleanup */ }
-        }
-        if (sourceDataRoot && existsSync(sourceDataRoot)) {
-            try { rmSync(sourceDataRoot, { recursive: true, force: true }); } catch { /* best-effort cleanup */ }
-        }
-        try { rmSync(tempDir, { recursive: true, force: true }); } catch { /* best-effort cleanup */ }
     }
 });
 
 // ----- helpers -----------------------------------------------------------
+
+async function completeFirstRunOnboardingIfVisible(page) {
+    const onboarding = page.locator('dialog.popup[open]', { hasText: /Welcome to Luker|欢迎使用|歡迎使用/ }).first();
+    if (!(await onboarding.isVisible())) return;
+    await onboarding.locator('.popup-button-ok').click();
+    await onboarding.waitFor({ state: 'detached', timeout: 5_000 });
+}
 
 function describeCounts(label, snap) {
     const out = { label, totalRows: 0, perCategory: {} };
@@ -170,22 +146,19 @@ function describeCounts(label, snap) {
     return out;
 }
 
-async function waitForDestPopulated(dataRoot, expectedMinRows) {
+async function waitForRestoredParity(dataRoot, sourceSnapshot) {
     const deadline = Date.now() + 180_000;
-    let lastSnap = null;
+    let lastReport = null;
     while (Date.now() < deadline) {
         try {
-            lastSnap = await snapshotDataRoot({ dataRoot, engineMode: DEST_MODE });
-            const counts = describeCounts('dest', lastSnap);
-            if (counts.totalRows >= expectedMinRows) return;
-        } catch { /* dest dir may not exist yet */ }
+            const snapshot = await snapshotDataRoot({ dataRoot, engineMode: DEST_MODE });
+            lastReport = compareSnapshots(sourceSnapshot, snapshot);
+            if (!hasParityFailures(lastReport)) return lastReport;
+        } catch { /* dest dir may not exist or be readable yet */ }
         await new Promise(r => setTimeout(r, 500));
     }
-    const lastCounts = lastSnap ? describeCounts('dest', lastSnap) : { totalRows: 0, perCategory: {} };
-    throw new Error(
-        `dest dataRoot did not reach ${expectedMinRows} rows within 180s; ` +
-        `last counts = ${JSON.stringify(lastCounts.perCategory)} (total ${lastCounts.totalRows})`,
-    );
+    const detail = lastReport ? formatParityReport(lastReport) : 'no destination snapshot could be read';
+    throw new Error(`dest dataRoot did not reach source parity within 180s: ${detail}`);
 }
 
 // ----- DOM helpers (duplicated from recovery-flow.js, scaled down) ------
@@ -194,75 +167,27 @@ async function waitForDestPopulated(dataRoot, expectedMinRows) {
 // LLM + character select + scratch-creds prompt path none of which apply
 // here (sqlite → fs needs no scratch creds; no LLM call happens).
 
-async function ensureUserSettingsDrawerOpen(page) {
-    const settingsDrawer = page.locator('#user-settings-button');
-    if (await settingsDrawer.count() === 0) return;
-    const drawerClosed = await page
-        .locator('#user-settings-button .drawer-icon.closedIcon').count().then(n => n > 0);
-    if (drawerClosed) {
-        await page.locator('#user-settings-button .drawer-toggle').click();
-        await page.waitForFunction(() => {
-            const el = document.getElementById('user-settings-block');
-            return el && !el.classList.contains('closedDrawer');
-        }, { timeout: 5_000 });
-    }
-}
-
-async function openBackupManagerViaUI(page) {
-    await ensureUserSettingsDrawerOpen(page);
-    const accountBtn = page.locator('#account_button');
-    await accountBtn.waitFor({ state: 'visible', timeout: 10_000 });
-    await accountBtn.click();
-    const backupBtn = page.locator('.userBackupButton').last();
-    await backupBtn.waitFor({ state: 'visible', timeout: 10_000 });
-    await backupBtn.click();
-    await page.locator('.userBackupManager').last().waitFor({ state: 'visible', timeout: 10_000 });
+async function openBackupManagerViaUI(page, tab) {
+    await openAccountTab(page, tab);
+    await expect(pageHead(page)).toHaveAttribute('data-view', tab);
 }
 
 async function downloadBackupViaUI(page, destPath) {
-    await openBackupManagerViaUI(page);
+    await openBackupManagerViaUI(page, 'backup');
     const [download] = await Promise.all([
         page.waitForEvent('download', { timeout: 120_000 }),
-        page.locator('.backupDownloadButton').last().click(),
+        accountWindow(page).locator('[data-act="backup-go"]').click(),
     ]);
     await download.saveAs(destPath);
-    await page.keyboard.press('Escape').catch(() => {});
-    await page.keyboard.press('Escape').catch(() => {});
+    await closeAccountWindow(page);
 }
 
 async function restoreBackupViaUI(page, zipPath) {
-    await openBackupManagerViaUI(page);
-    await page.locator('input[name="backupRestoreMode"][value="overwrite"]').last().click();
-    const fileInput = page.locator('.backupRestoreFileInput').last();
-    await fileInput.setInputFiles(zipPath);
-    const baseOpenCount = await openPopupCount(page);
-    await page.locator('.backupRestoreButton').last().click();
-    await resolveTopmostPopupAffirmative(page, baseOpenCount + 1);
-}
-
-async function openPopupCount(page) {
-    return await page.evaluate(async () => {
-        const mod = await import('/scripts/popup.js');
-        return (mod?.Popup?.util?.popups || []).filter(p => p?.dlg?.hasAttribute('open')).length;
-    });
-}
-
-async function resolveTopmostPopupAffirmative(page, expectedMinOpenCount) {
-    await page.waitForFunction(async (minOpen) => {
-        const mod = await import('/scripts/popup.js');
-        const open = (mod?.Popup?.util?.popups || []).filter(p => p?.dlg?.hasAttribute('open'));
-        return open.length >= minOpen;
-    }, expectedMinOpenCount, { timeout: 15_000 });
-    const beforeCount = await openPopupCount(page);
-    await page.evaluate(async () => {
-        const mod = await import('/scripts/popup.js');
-        const open = (mod?.Popup?.util?.popups || []).filter(p => p?.dlg?.hasAttribute('open'));
-        if (open.length === 0) throw new Error('no open popup');
-        await open[open.length - 1].complete(1);
-    });
-    await page.waitForFunction(async (expected) => {
-        const mod = await import('/scripts/popup.js');
-        const open = (mod?.Popup?.util?.popups || []).filter(p => p?.dlg?.hasAttribute('open'));
-        return open.length === expected;
-    }, beforeCount - 1, { timeout: 10_000 }).catch(() => {});
+    await openBackupManagerViaUI(page, 'restore');
+    const win = accountWindow(page);
+    await win.locator('[data-act="mode"][data-set="restore"][data-mode="replace"]').click();
+    await win.locator('input[data-role="file"]').setInputFiles(zipPath);
+    await win.locator('.dw-file').waitFor({ state: 'visible', timeout: 10_000 });
+    await win.locator('[data-act="restore-go"]').click();
+    await answerWindowConfirm(page);
 }

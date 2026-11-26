@@ -1,10 +1,35 @@
-import { renderPresetHelpButton } from '../preset-help.js';
+import { importPresetExample, openPresetDerivation, PRESET_EXAMPLES } from '../../lens-shared/preset-examples.js';
+import { normalizeToolCallRetryMax } from '/scripts/lib/iter-tool-calling.js';
+import { mountBehaviorSummary } from '../../lens-shared/behavior-summary.js';
+import { buildSearchToolsLorebookSummary, buildSearchToolsMainSummary } from './behavior-summary-models.js';
+
+const MAIN_SUMMARY_FIELDS = Object.freeze({
+    enabled: { selector: '#search_tools_enabled', highlight: '.checkbox_label' },
+    preRequestEnabled: { selector: '#search_tools_pre_request_enabled', highlight: '.checkbox_label' },
+    provider: '#search_tools_provider',
+    searxngBaseUrl: '#search_tools_field_baseUrl',
+    defaultMaxResults: '#search_tools_default_max_results',
+    defaultVisitMaxChars: '#search_tools_default_visit_max_chars',
+    agentApiPresetName: '#search_tools_agent_api_preset_name',
+    agentPresetName: '#search_tools_agent_preset_name',
+    includeWorldInfoWithPreset: { selector: '#search_tools_include_world_info_with_preset', highlight: '.checkbox_label' },
+    toolCallRetryMax: '#search_tools_tool_call_retry_max',
+    agentSystemPrompt: '#search_tools_agent_system_prompt',
+});
+
+const LOREBOOK_SUMMARY_FIELDS = Object.freeze({
+    enabled: { selector: '#search_tools_enabled', highlight: '.checkbox_label' },
+    preRequestEnabled: { selector: '#search_tools_pre_request_enabled', highlight: '.checkbox_label' },
+    lorebookPosition: '#search_tools_lorebook_position',
+    lorebookDepth: { selector: '#search_tools_lorebook_depth', highlight: '#search_tools_lorebook_depth_block' },
+    lorebookRole: { selector: '#search_tools_lorebook_role', highlight: '#search_tools_lorebook_role_block' },
+    lorebookEntryOrder: '#search_tools_lorebook_entry_order',
+});
 
 export function createSearchToolsSettingsUi(deps) {
     const {
         DEFAULT_SETTINGS,
         MODULE_NAME,
-        SECRET_KEYS,
         STATUS_ID,
         STYLE_ID,
         UI_BLOCK_ID,
@@ -16,28 +41,29 @@ export function createSearchToolsSettingsUi(deps) {
         getConnectionProfileOptions,
         getContext,
         getOpenAIPresetOptions,
+        getProviderDefinition,
         getProviderSettings,
         getSettings,
         hasConfiguredSecret,
         i18n,
+        i18nFormat,
         listManagedEntries,
         manuallyDeleteManagedEntries,
         manuallyResetManagedEntries,
         getManagedEntriesSnapshot,
         POPUP_TYPE,
         Popup,
+        normalizeFieldValue,
         normalizeLorebookPosition,
         normalizeLorebookRole,
         normalizeProvider,
-        normalizeSafeSearch,
         normalizeWhitespace,
         saveSettingsDebounced,
+        showRunPanel,
         syncSharedLorebookForCurrentChat,
         syncSharedLorebookForLoadedChat,
         world_info_position,
     } = deps;
-
-    let activeAgentRunInfoToast = null;
 
     // Toggle the depth/role input blocks based on the current position
     // select — these settings only apply when position === atDepth
@@ -60,54 +86,46 @@ export function createSearchToolsSettingsUi(deps) {
             .join('');
     }
 
-    function renderSafeSearchOptions(selectedValue = '') {
-        const selected = normalizeSafeSearch(selectedValue);
-        const options = [
-            ['off', 'Off'],
-            ['moderate', 'Moderate'],
-            ['strict', 'Strict'],
-        ];
-        return options
-            .map(([value, label]) => `<option value="${escapeHtml(value)}"${value === selected ? ' selected' : ''}>${escapeHtml(i18n(label))}</option>`)
-            .join('');
+    function renderProviderField(field, value) {
+        const id = `search_tools_field_${field.key}`;
+        const label = escapeHtml(i18n(field.label));
+        if (field.type === 'select') {
+            const options = field.options
+                .map(([optionValue, optionLabel]) => `<option value="${escapeHtml(optionValue)}"${optionValue === value ? ' selected' : ''}>${escapeHtml(i18n(optionLabel))}</option>`)
+                .join('');
+            return `<label for="${id}">${label}</label>
+        <select id="${id}" class="text_pole" data-provider-field="${escapeHtml(field.key)}" data-field-type="select">
+            ${options}
+        </select>`;
+        }
+        if (field.type === 'text') {
+            return `<label for="${id}">${label}</label>
+        <input id="${id}" class="text_pole" type="text" data-provider-field="${escapeHtml(field.key)}" data-field-type="text" placeholder="${escapeHtml(field.placeholder || '')}" value="${escapeHtml(value || '')}" />`;
+        }
+        if (field.type === 'number') {
+            return `<label for="${id}">${label}</label>
+        <input id="${id}" class="text_pole" type="number" min="${field.min ?? 0}" max="${field.max ?? 0}" data-provider-field="${escapeHtml(field.key)}" data-field-type="number" value="${escapeHtml(String(value ?? ''))}" />`;
+        }
+        return `<label class="checkbox_label"><input id="${id}" type="checkbox" data-provider-field="${escapeHtml(field.key)}" data-field-type="checkbox"${value ? ' checked' : ''} />${label}</label>`;
     }
 
     function buildProviderSettingsPanelHtml(settings = getSettings()) {
-        const providerId = normalizeProvider(settings.provider);
-        if (providerId === 'ddg') {
-            const providerSettings = getProviderSettings(settings, providerId);
-            return `
-        <label for="search_tools_ddg_safe_search">${escapeHtml(i18n('Default safe search'))}</label>
-        <select id="search_tools_ddg_safe_search" class="text_pole">
-            ${renderSafeSearchOptions(providerSettings.safeSearch)}
-        </select>`;
-        }
-        if (providerId === 'searxng') {
-            const providerSettings = getProviderSettings(settings, providerId);
-            return `
-        <label for="search_tools_searxng_base_url">${escapeHtml(i18n('SearXNG instance URL'))}</label>
-        <input id="search_tools_searxng_base_url" class="text_pole" type="text" placeholder="https://your-searxng.example" value="${escapeHtml(providerSettings.baseUrl || '')}" />
-        <label for="search_tools_searxng_safe_search">${escapeHtml(i18n('Default safe search'))}</label>
-        <select id="search_tools_searxng_safe_search" class="text_pole">
-            ${renderSafeSearchOptions(providerSettings.safeSearch)}
-        </select>`;
-        }
-        if (providerId === 'brave') {
-            const providerSettings = getProviderSettings(settings, providerId);
-            const hasApiKey = hasConfiguredSecret(SECRET_KEYS.BRAVE_SEARCH);
-            return `
-        <label>${escapeHtml(i18n('Brave API key'))}</label>
+        const definition = getProviderDefinition(normalizeProvider(settings.provider));
+        const config = getProviderSettings(settings, definition.id);
+        const parts = [];
+        if (definition.secretKey) {
+            const hasApiKey = hasConfiguredSecret(definition.secretKey);
+            parts.push(`
+        <label>${escapeHtml(i18n('API key'))}</label>
         <div class="flex-container alignitemscenter">
             <span class="text_muted">${escapeHtml(i18n(hasApiKey ? 'Configured' : 'Not configured'))}</span>
-            <div class="menu_button menu_button_small manage-api-keys" data-key="${escapeHtml(SECRET_KEYS.BRAVE_SEARCH)}">${escapeHtml(i18n('Manage API key'))}</div>
-        </div>
-        <label for="search_tools_brave_safe_search">${escapeHtml(i18n('Default safe search'))}</label>
-        <select id="search_tools_brave_safe_search" class="text_pole">
-            ${renderSafeSearchOptions(providerSettings.safeSearch)}
-        </select>`;
+            <div class="menu_button menu_button_small manage-api-keys" data-key="${escapeHtml(definition.secretKey)}">${escapeHtml(i18n('Manage API key'))}</div>
+        </div>`);
         }
-
-        return '';
+        for (const field of definition.fields) {
+            parts.push(renderProviderField(field, config[field.key]));
+        }
+        return parts.join('\n');
     }
 
     function refreshProviderSettingsUi(root, settings = getSettings()) {
@@ -140,16 +158,18 @@ export function createSearchToolsSettingsUi(deps) {
         <input id="search_tools_default_visit_max_chars" class="text_pole" type="number" min="0" max="50000" step="100" />
         <label for="search_tools_agent_api_preset_name">${escapeHtml(i18n('Agent API preset (Connection profile)'))}</label>
         <select id="search_tools_agent_api_preset_name" class="text_pole"></select>
-        <label for="search_tools_agent_preset_name">${escapeHtml(i18n('Agent preset (params + prompt)'))}${renderPresetHelpButton({ kind: 'agent' })}</label>
+        <label for="search_tools_agent_preset_name">${escapeHtml(i18n('Agent preset (params + prompt)'))}</label>
         <select id="search_tools_agent_preset_name" class="text_pole"></select>
+        <div class="flex-container" style="margin-top: 6px;">
+            <div class="menu_button menu_button_small" id="search_tools_import_preset_example">${escapeHtml(i18n('Import example'))}</div>
+            <div class="menu_button menu_button_small" id="search_tools_derive_preset">${escapeHtml(i18n('Derive from an existing preset'))}</div>
+        </div>
         <label class="checkbox_label">
             <input id="search_tools_include_world_info_with_preset" type="checkbox" />
             ${escapeHtml(i18n('Include world info'))}
         </label>
-        <label for="search_tools_agent_max_rounds">${escapeHtml(i18n('Agent max rounds'))}</label>
-        <input id="search_tools_agent_max_rounds" class="text_pole" type="number" min="1" max="8" step="1" />
         <label for="search_tools_tool_call_retry_max">${escapeHtml(i18n('Tool call retry count'))}</label>
-        <input id="search_tools_tool_call_retry_max" class="text_pole" type="number" min="0" max="5" step="1" />
+        <input id="search_tools_tool_call_retry_max" class="text_pole" type="number" min="0" step="1" />
         <label for="search_tools_lorebook_position">${escapeHtml(i18n('Injection position'))}</label>
         <select id="search_tools_lorebook_position" class="text_pole">
             <option value="${world_info_position.before}">${escapeHtml(i18n('Before Character Definitions'))}</option>
@@ -174,16 +194,26 @@ export function createSearchToolsSettingsUi(deps) {
         </div>
         <label for="search_tools_lorebook_entry_order">${escapeHtml(i18n('Injection order'))}</label>
         <input id="search_tools_lorebook_entry_order" class="text_pole" type="number" min="0" max="20000" step="1" />
-        <label for="search_tools_agent_system_prompt">${escapeHtml(i18n('Search-stage agent system prompt'))}</label>
+        <label for="search_tools_agent_system_prompt">${escapeHtml(i18n('Agent system prompt'))}</label>
         <textarea id="search_tools_agent_system_prompt" class="text_pole" rows="12"></textarea>
-        <label for="search_tools_agent_final_stage_prompt">${escapeHtml(i18n('Final-stage agent system prompt'))}</label>
-        <textarea id="search_tools_agent_final_stage_prompt" class="text_pole" rows="12"></textarea>
         <div class="flex-container">
-            <div id="search_tools_reset_agent_prompt" class="menu_button menu_button_small">${escapeHtml(i18n('Reset search-stage agent prompt'))}</div>
-            <div id="search_tools_reset_agent_final_stage_prompt" class="menu_button menu_button_small">${escapeHtml(i18n('Reset final-stage agent prompt'))}</div>
+            <div id="search_tools_reset_agent_prompt" class="menu_button menu_button_small">${escapeHtml(i18n('Reset agent prompt'))}</div>
         </div>
         <div class="flex-container" style="margin-top: 8px;">
             <div id="search_tools_manage_entries" class="menu_button menu_button_small">${escapeHtml(i18n('Manage stored search entries'))}</div>
+        </div>
+        <hr />
+        <label class="checkbox_label">
+            <input id="search_tools_dock_auto_open" type="checkbox" />
+            ${escapeHtml(i18n('Open automatically on run'))}
+        </label>
+        <label for="search_tools_dock_default_size">${escapeHtml(i18n('Run panel default size'))}</label>
+        <select id="search_tools_dock_default_size" class="text_pole">
+            <option value="small">${escapeHtml(i18n('Small window'))}</option>
+            <option value="large">${escapeHtml(i18n('Large window'))}</option>
+        </select>
+        <div class="flex-container" style="margin-top: 8px;">
+            <div id="search_tools_show_run_panel" class="menu_button menu_button_small">${escapeHtml(i18n('Show search run panel'))}</div>
         </div>
         <div id="${STATUS_ID}" class="wide100p text_muted" style="margin-top: 8px;"></div>
     </div>
@@ -314,50 +344,6 @@ export function createSearchToolsSettingsUi(deps) {
         element.text(String(text || ''));
     }
 
-    function showAgentRunInfoToast(message, { stopLabel = '', onStop = null } = {}) {
-        if (typeof toastr === 'undefined') {
-            return;
-        }
-        if (activeAgentRunInfoToast) {
-            toastr.clear(activeAgentRunInfoToast);
-            activeAgentRunInfoToast = null;
-        }
-        activeAgentRunInfoToast = toastr.info(String(message || ''), '', {
-            timeOut: 0,
-            extendedTimeOut: 0,
-            tapToDismiss: false,
-            closeButton: true,
-            progressBar: false,
-        });
-        if (activeAgentRunInfoToast && typeof onStop === 'function') {
-            const toastBody = activeAgentRunInfoToast.find('.toast-message');
-            if (toastBody.length > 0) {
-                const button = jQuery('<button type="button" class="menu_button menu_button_small luker-toast-stop-button"></button>');
-                button.text(String(stopLabel || i18n('Stop')));
-                button.on('click', (event) => {
-                    event.preventDefault();
-                    event.stopPropagation();
-                    button.prop('disabled', true);
-                    const toastElement = button.closest('.toast');
-                    clearAgentRunInfoToast();
-                    if (toastElement && toastElement.length > 0) {
-                        toastElement.remove();
-                    }
-                    onStop();
-                });
-                toastBody.append(button);
-            }
-        }
-    }
-
-    function clearAgentRunInfoToast() {
-        if (typeof toastr === 'undefined' || !activeAgentRunInfoToast) {
-            return;
-        }
-        toastr.clear(activeAgentRunInfoToast);
-        activeAgentRunInfoToast = null;
-    }
-
     async function refreshUiStatusForCurrentChat() {
         const context = getContext();
         if (!context?.chatId && !context?.getCurrentChatId?.()) {
@@ -371,7 +357,7 @@ export function createSearchToolsSettingsUi(deps) {
                 updateUiStatus(i18n('No shared search lorebook yet.'));
                 return;
             }
-            updateUiStatus(i18n(`Shared lorebook: ${lorebook.bookName} | Managed search entries: ${entryCount}`));
+            updateUiStatus(i18nFormat('Shared lorebook: ${0} | Managed search entries: ${1}', lorebook.bookName, entryCount));
         } catch (error) {
             console.warn(`[${MODULE_NAME}] Failed to refresh UI status`, error);
             updateUiStatus(i18n('Failed to inspect shared search lorebook.'));
@@ -557,16 +543,140 @@ export function createSearchToolsSettingsUi(deps) {
         await popup.show();
     }
 
+    let unsubscribeDockPrefs = null;
+    let mountedSummaries = [];
+
+    function teardownDockPrefsSubscription() {
+        if (unsubscribeDockPrefs) {
+            unsubscribeDockPrefs();
+            unsubscribeDockPrefs = null;
+        }
+    }
+
+    function teardownSummaries() {
+        for (const handle of mountedSummaries) {
+            handle?.destroy?.();
+        }
+        mountedSummaries = [];
+    }
+
+    function refreshSummaries() {
+        for (const handle of mountedSummaries) {
+            handle?.refresh?.();
+        }
+    }
+
+    function readSummaryState(rootEl) {
+        const settings = getSettings();
+        const readCheckbox = (selector, fallback) => {
+            const el = rootEl.querySelector(selector);
+            return el ? Boolean(el.checked) : Boolean(fallback);
+        };
+        const readValue = (selector, fallback) => {
+            const el = rootEl.querySelector(selector);
+            return el ? String(el.value ?? '') : String(fallback ?? '');
+        };
+        const providerId = normalizeProvider(readValue('#search_tools_provider', settings.provider));
+        const definition = getProviderDefinition(providerId);
+        const hasApiKey = definition?.secretKey ? hasConfiguredSecret(definition.secretKey) : true;
+        const baseUrlEl = rootEl.querySelector('#search_tools_field_baseUrl');
+        const baseUrl = baseUrlEl
+            ? String(baseUrlEl.value ?? '')
+            : String(getProviderSettings(settings, 'searxng')?.baseUrl ?? '');
+
+        return {
+            enabled: readCheckbox('#search_tools_enabled', settings.enabled),
+            preRequestEnabled: readCheckbox('#search_tools_pre_request_enabled', settings.preRequestEnabled),
+            provider: providerId,
+            hasApiKey,
+            baseUrl,
+            defaultMaxResults: readValue('#search_tools_default_max_results', settings.defaultMaxResults),
+            defaultVisitMaxChars: readValue('#search_tools_default_visit_max_chars', settings.defaultVisitMaxChars),
+            agentApiPresetName: readValue('#search_tools_agent_api_preset_name', settings.agentApiPresetName),
+            agentPresetName: readValue('#search_tools_agent_preset_name', settings.agentPresetName),
+            includeWorldInfoWithPreset: readCheckbox('#search_tools_include_world_info_with_preset', settings.includeWorldInfoWithPreset),
+            toolCallRetryMax: readValue('#search_tools_tool_call_retry_max', settings.toolCallRetryMax),
+            agentSystemPrompt: readValue('#search_tools_agent_system_prompt', settings.agentSystemPrompt),
+            lorebookPosition: normalizeLorebookPosition(readValue('#search_tools_lorebook_position', settings.lorebookPosition)),
+            lorebookDepth: readValue('#search_tools_lorebook_depth', settings.lorebookDepth),
+            lorebookRole: normalizeLorebookRole(readValue('#search_tools_lorebook_role', settings.lorebookRole)),
+            lorebookEntryOrder: readValue('#search_tools_lorebook_entry_order', settings.lorebookEntryOrder),
+            positions: world_info_position,
+            roles: extension_prompt_roles,
+            i18n,
+        };
+    }
+
+    function mountSummaries(root) {
+        const rootEl = root?.[0];
+        if (typeof Element === 'undefined' || !(rootEl instanceof Element)) {
+            teardownSummaries();
+            return;
+        }
+        if (mountedSummaries.length === 2 && mountedSummaries.every((h) => h?.el && rootEl.contains(h.el))) {
+            refreshSummaries();
+            return;
+        }
+        teardownSummaries();
+        const drawerContent = rootEl.querySelector('.inline-drawer-content');
+        if (drawerContent) {
+            mountedSummaries.push(mountBehaviorSummary({
+                id: 'search-tools-main',
+                root: rootEl,
+                anchor: drawerContent,
+                position: 'prepend',
+                fields: MAIN_SUMMARY_FIELDS,
+                ariaLabel: i18n('Search Tools main behavior summary'),
+                readState: readSummaryState,
+                build: buildSearchToolsMainSummary,
+            }));
+        }
+        const lorebookLabel = rootEl.querySelector('label[for="search_tools_lorebook_position"]');
+        if (lorebookLabel) {
+            mountedSummaries.push(mountBehaviorSummary({
+                id: 'search-tools-lorebook',
+                root: rootEl,
+                anchor: lorebookLabel,
+                position: 'before',
+                fields: LOREBOOK_SUMMARY_FIELDS,
+                ariaLabel: i18n('Search Tools lorebook injection summary'),
+                readState: readSummaryState,
+                build: buildSearchToolsLorebookSummary,
+            }));
+        }
+    }
+
+    function syncDockPrefControls(root, prefs) {
+        if (!root?.length) return;
+        const p = prefs || getContext()?.runPanel?.getRunDockPrefs?.() || { autoOpen: true, defaultSize: 'small' };
+        root.find('#search_tools_dock_auto_open').prop('checked', p.autoOpen !== false);
+        root.find('#search_tools_dock_default_size').val(p.defaultSize === 'large' ? 'large' : 'small');
+    }
+
     function bindSettingsUi() {
         const root = jQuery(`#${UI_BLOCK_ID}`);
         if (!root.length) {
+            teardownDockPrefsSubscription();
             return;
         }
 
         const context = getContext();
         const settings = getSettings();
+        syncDockPrefControls(root);
+        teardownDockPrefsSubscription();
+        unsubscribeDockPrefs = context?.runPanel?.subscribeRunDockPrefs?.((next) => {
+            const liveRoot = jQuery(`#${UI_BLOCK_ID}`);
+            if (!liveRoot.length) {
+                teardownDockPrefsSubscription();
+                return;
+            }
+            syncDockPrefControls(liveRoot, next);
+        }) || null;
         root.find('#search_tools_agent_api_preset_name').html(getConnectionProfileOptions(settings.agentApiPresetName));
-        root.find('#search_tools_agent_preset_name').html(getOpenAIPresetOptions(context, settings.agentPresetName));
+        const presetSelect = root.find('#search_tools_agent_preset_name');
+        presetSelect.html(getOpenAIPresetOptions(context, settings.agentPresetName));
+        const presetInstalled = presetSelect.length > 0 && [...presetSelect[0].options].some(option => option.value === 'plugin-only');
+        root.find('#search_tools_import_preset_example').text(presetInstalled ? i18n('Re-import example') : i18n('Import example'));
         refreshProviderSettingsUi(root, settings);
         root.find('#search_tools_enabled').prop('checked', Boolean(settings.enabled));
         root.find('#search_tools_pre_request_enabled').prop('checked', Boolean(settings.preRequestEnabled));
@@ -576,15 +686,13 @@ export function createSearchToolsSettingsUi(deps) {
         root.find('#search_tools_agent_api_preset_name').val(String(settings.agentApiPresetName || ''));
         root.find('#search_tools_agent_preset_name').val(String(settings.agentPresetName || ''));
         root.find('#search_tools_include_world_info_with_preset').prop('checked', Boolean(settings.includeWorldInfoWithPreset));
-        root.find('#search_tools_agent_max_rounds').val(String(settings.agentMaxRounds));
         root.find('#search_tools_tool_call_retry_max').val(String(settings.toolCallRetryMax));
         root.find('#search_tools_lorebook_position').val(String(settings.lorebookPosition));
         root.find('#search_tools_lorebook_depth').val(String(settings.lorebookDepth));
         root.find('#search_tools_lorebook_role').val(String(settings.lorebookRole));
         root.find('#search_tools_lorebook_entry_order').val(String(settings.lorebookEntryOrder));
         updateLorebookPositionVisibility(root);
-        root.find('#search_tools_agent_system_prompt').val(String(settings.agentSystemPrompt || DEFAULT_SETTINGS.agentSystemPrompt));
-        root.find('#search_tools_agent_final_stage_prompt').val(String(settings.agentFinalStagePrompt || DEFAULT_SETTINGS.agentFinalStagePrompt));
+        root.find('#search_tools_agent_system_prompt').val(String(settings.agentSystemPrompt ?? ''));
 
         root.off('.searchTools');
         root.on('input.searchTools', '#search_tools_enabled', function () {
@@ -601,58 +709,91 @@ export function createSearchToolsSettingsUi(deps) {
             settings.provider = normalizeProvider(jQuery(this).val());
             refreshProviderSettingsUi(root, settings);
             saveSettingsDebounced();
+            refreshSummaries();
         });
         root.on('change.searchTools', '#search_tools_default_max_results', function () {
             settings.defaultMaxResults = clampInteger(jQuery(this).val(), 1, 20, DEFAULT_SETTINGS.defaultMaxResults);
             jQuery(this).val(String(settings.defaultMaxResults));
             saveSettingsDebounced();
+            refreshSummaries();
         });
         root.on('change.searchTools', '#search_tools_default_visit_max_chars', function () {
             settings.defaultVisitMaxChars = clampInteger(jQuery(this).val(), 0, 50000, DEFAULT_SETTINGS.defaultVisitMaxChars);
             jQuery(this).val(String(settings.defaultVisitMaxChars));
             saveSettingsDebounced();
+            refreshSummaries();
         });
-        root.on('change.searchTools', '#search_tools_ddg_safe_search', function () {
-            settings.providers.ddg.safeSearch = normalizeSafeSearch(jQuery(this).val());
-            settings.safeSearch = settings.providers.ddg.safeSearch;
+        root.on('change.searchTools input.searchTools', '#search_tools_provider_settings [data-provider-field]', function () {
+            const element = jQuery(this);
+            const definition = getProviderDefinition(normalizeProvider(settings.provider));
+            const field = definition.fields.find(candidate => candidate.key === String(element.data('provider-field')));
+            if (!field) {
+                return;
+            }
+            const type = String(element.data('field-type'));
+            let value;
+            if (type === 'select') {
+                value = element.val();
+            } else if (type === 'number') {
+                value = element.val();
+            } else if (type === 'checkbox') {
+                value = Boolean(element.prop('checked'));
+            } else {
+                value = element.val();
+            }
+            const normalized = normalizeFieldValue(field, value);
+            settings.providers[definition.id][field.key] = normalized;
+            if (type === 'text') {
+                element.val(normalized);
+            }
+            if (type === 'number') {
+                element.val(String(normalized));
+            }
             saveSettingsDebounced();
+            refreshSummaries();
         });
-        root.on('change.searchTools input.searchTools', '#search_tools_searxng_base_url', function () {
-            settings.providers.searxng.baseUrl = normalizeWhitespace(jQuery(this).val());
-            jQuery(this).val(settings.providers.searxng.baseUrl);
-            saveSettingsDebounced();
+        root.on('click.searchTools', '#search_tools_import_preset_example', async () => {
+            try {
+                const ok = await importPresetExample(PRESET_EXAMPLES.pluginOnly);
+                if (!ok) return;
+                settings.agentPresetName = PRESET_EXAMPLES.pluginOnly;
+                saveSettingsDebounced();
+                presetSelect.html(getOpenAIPresetOptions(context, settings.agentPresetName));
+                presetSelect.val(settings.agentPresetName);
+                root.find('#search_tools_import_preset_example').text(i18n('Re-import example'));
+                refreshSummaries();
+            } catch (err) {
+                if (typeof toastr !== 'undefined') toastr.error(String(err?.message || err));
+            }
         });
-        root.on('change.searchTools', '#search_tools_searxng_safe_search', function () {
-            settings.providers.searxng.safeSearch = normalizeSafeSearch(jQuery(this).val());
-            saveSettingsDebounced();
-        });
-        root.on('change.searchTools', '#search_tools_brave_safe_search', function () {
-            settings.providers.brave.safeSearch = normalizeSafeSearch(jQuery(this).val());
-            saveSettingsDebounced();
+        root.on('click.searchTools', '#search_tools_derive_preset', async () => {
+            try {
+                await openPresetDerivation('jailbreak-only');
+            } catch (err) {
+                if (typeof toastr !== 'undefined') toastr.error(String(err?.message || err));
+            }
         });
         root.on('change.searchTools', '#search_tools_agent_api_preset_name', function () {
             settings.agentApiPresetName = normalizeWhitespace(jQuery(this).val());
             jQuery(this).val(settings.agentApiPresetName);
             saveSettingsDebounced();
+            refreshSummaries();
         });
         root.on('change.searchTools', '#search_tools_agent_preset_name', function () {
             settings.agentPresetName = normalizeWhitespace(jQuery(this).val());
             jQuery(this).val(settings.agentPresetName);
             saveSettingsDebounced();
+            refreshSummaries();
         });
         root.on('input.searchTools', '#search_tools_include_world_info_with_preset', function () {
             settings.includeWorldInfoWithPreset = Boolean(jQuery(this).prop('checked'));
             saveSettingsDebounced();
         });
-        root.on('change.searchTools', '#search_tools_agent_max_rounds', function () {
-            settings.agentMaxRounds = clampInteger(jQuery(this).val(), 1, 8, DEFAULT_SETTINGS.agentMaxRounds);
-            jQuery(this).val(String(settings.agentMaxRounds));
-            saveSettingsDebounced();
-        });
         root.on('change.searchTools', '#search_tools_tool_call_retry_max', function () {
-            settings.toolCallRetryMax = clampInteger(jQuery(this).val(), 0, 5, DEFAULT_SETTINGS.toolCallRetryMax);
+            settings.toolCallRetryMax = normalizeToolCallRetryMax(jQuery(this).val(), DEFAULT_SETTINGS.toolCallRetryMax);
             jQuery(this).val(String(settings.toolCallRetryMax));
             saveSettingsDebounced();
+            refreshSummaries();
         });
         root.on('change.searchTools', '#search_tools_lorebook_position', function () {
             settings.lorebookPosition = normalizeLorebookPosition(jQuery(this).val());
@@ -660,58 +801,60 @@ export function createSearchToolsSettingsUi(deps) {
             updateLorebookPositionVisibility(root);
             void syncSharedLorebookForLoadedChat(getContext());
             saveSettingsDebounced();
+            refreshSummaries();
         });
         root.on('change.searchTools', '#search_tools_lorebook_depth', function () {
             settings.lorebookDepth = clampInteger(jQuery(this).val(), 0, 9999, DEFAULT_SETTINGS.lorebookDepth);
             jQuery(this).val(String(settings.lorebookDepth));
             void syncSharedLorebookForLoadedChat(getContext());
             saveSettingsDebounced();
+            refreshSummaries();
         });
         root.on('change.searchTools', '#search_tools_lorebook_role', function () {
             settings.lorebookRole = normalizeLorebookRole(jQuery(this).val());
             jQuery(this).val(String(settings.lorebookRole));
             void syncSharedLorebookForLoadedChat(getContext());
             saveSettingsDebounced();
+            refreshSummaries();
         });
         root.on('change.searchTools', '#search_tools_lorebook_entry_order', function () {
             settings.lorebookEntryOrder = clampInteger(jQuery(this).val(), 0, 20000, DEFAULT_SETTINGS.lorebookEntryOrder);
             jQuery(this).val(String(settings.lorebookEntryOrder));
             void syncSharedLorebookForLoadedChat(getContext());
             saveSettingsDebounced();
+            refreshSummaries();
         });
         root.on('change.searchTools input.searchTools', '#search_tools_agent_system_prompt', function () {
-            settings.agentSystemPrompt = String(jQuery(this).val() || '').trim() || DEFAULT_SETTINGS.agentSystemPrompt;
-            saveSettingsDebounced();
-        });
-        root.on('change.searchTools input.searchTools', '#search_tools_agent_final_stage_prompt', function () {
-            settings.agentFinalStagePrompt = String(jQuery(this).val() || '').trim() || DEFAULT_SETTINGS.agentFinalStagePrompt;
+            settings.agentSystemPrompt = String(jQuery(this).val() ?? '');
             saveSettingsDebounced();
         });
         root.on('click.searchTools', '#search_tools_reset_agent_prompt', function () {
-            if (!window.confirm(i18n('Reset search-stage agent prompt to default? This will overwrite the current search-stage system prompt.'))) {
+            if (!window.confirm(i18n('Reset agent prompt to default? This will overwrite the current agent system prompt.'))) {
                 return;
             }
             settings.agentSystemPrompt = DEFAULT_SETTINGS.agentSystemPrompt;
             root.find('#search_tools_agent_system_prompt').val(settings.agentSystemPrompt);
             saveSettingsDebounced();
+            refreshSummaries();
             if (typeof toastr !== 'undefined') {
-                toastr.success(i18n('Reset search-stage agent prompt'));
-            }
-        });
-        root.on('click.searchTools', '#search_tools_reset_agent_final_stage_prompt', function () {
-            if (!window.confirm(i18n('Reset final-stage agent prompt to default? This will overwrite the current final-stage system prompt.'))) {
-                return;
-            }
-            settings.agentFinalStagePrompt = DEFAULT_SETTINGS.agentFinalStagePrompt;
-            root.find('#search_tools_agent_final_stage_prompt').val(settings.agentFinalStagePrompt);
-            saveSettingsDebounced();
-            if (typeof toastr !== 'undefined') {
-                toastr.success(i18n('Reset final-stage agent prompt'));
+                toastr.success(i18n('Reset agent prompt'));
             }
         });
         root.on('click.searchTools', '#search_tools_manage_entries', function () {
             void openManageEntriesDialog();
         });
+        root.on('input.searchTools', '#search_tools_dock_auto_open', function () {
+            getContext()?.runPanel?.setRunDockPrefs?.({ autoOpen: Boolean(jQuery(this).prop('checked')) });
+        });
+        root.on('change.searchTools', '#search_tools_dock_default_size', function () {
+            const val = String(jQuery(this).val()) === 'large' ? 'large' : 'small';
+            getContext()?.runPanel?.setRunDockPrefs?.({ defaultSize: val });
+        });
+        root.on('click.searchTools', '#search_tools_show_run_panel', function () {
+            showRunPanel();
+        });
+
+        mountSummaries(root);
     }
 
     function ensureUi() {
@@ -729,12 +872,20 @@ export function createSearchToolsSettingsUi(deps) {
         void refreshUiStatusForCurrentChat();
     }
 
+    function destroy() {
+        teardownSummaries();
+        teardownDockPrefsSubscription();
+        const root = jQuery(`#${UI_BLOCK_ID}`);
+        if (root.length) {
+            root.off('.searchTools');
+        }
+    }
+
     return {
         bindSettingsUi,
-        clearAgentRunInfoToast,
+        destroy,
         ensureUi,
         refreshUiStatusForCurrentChat,
-        showAgentRunInfoToast,
         updateUiStatus,
     };
 }

@@ -8,6 +8,10 @@
 @import url(css/file-form.css);
 @import url(css/logprobs.css);
 @import url(css/accounts.css);
+@import url(css/luker-window.css);
+@import url(css/data-window.css);
+@import url(css/account-window.css);
+@import url(css/account-admin.css);
 @import url(css/tags.css);
 @import url(css/scrollable-button.css);
 @import url(css/welcome.css);
@@ -16,6 +20,7 @@
 @import url(css/backgrounds.css);
 @import url(css/chat-backups.css);
 @import url(css/streaming-display.css);
+@import url(css/theme-palettes.css);
 
 :root {
     interpolate-size: allow-keywords;
@@ -78,6 +83,8 @@
     --SmartThemeUserMesBlurTintColor: rgba(0, 0, 0, 0.3);
     --SmartThemeBotMesBlurTintColor: rgba(60, 60, 60, 0.3);
     --SmartThemeBlurStrength: calc(var(--blurStrength) * 1px);
+    --SmartThemeBackdropFilter: blur(var(--SmartThemeBlurStrength));
+    --SmartThemeBackdropFilter2x: blur(calc(var(--SmartThemeBlurStrength) * 2));
     --SmartThemeShadowColor: rgba(0, 0, 0, 0.5);
     --SmartThemeBorderColor: rgba(0, 0, 0, 0.5);
     --SmartThemeCheckboxBgColorR: 220;
@@ -631,6 +638,7 @@ input[type='checkbox']:focus-visible {
 
 .mes_translate,
 .sd_message_gen,
+.sd_illustration_gen,
 .mes_ghost,
 .mes_narrate {
     display: none;
@@ -764,9 +772,9 @@ hr {
     position: absolute;
     /* border-bottom: 1px solid var(--SmartThemeBorderColor); */
     box-shadow: 0 2px 20px 0 var(--black70a);
-    backdrop-filter: blur(var(--SmartThemeBlurStrength));
+    backdrop-filter: var(--SmartThemeBackdropFilter);
     background-color: var(--SmartThemeBlurTintColor);
-    -webkit-backdrop-filter: blur(var(--SmartThemeBlurStrength));
+    -webkit-backdrop-filter: var(--SmartThemeBackdropFilter);
     z-index: 3005;
 }
 
@@ -870,9 +878,9 @@ body .panelControlBar {
     /*     border-bottom: 1px solid var(--SmartThemeBorderColor);
     border-left: 1px solid var(--SmartThemeBorderColor);
     border-right: 1px solid var(--SmartThemeBorderColor); */
-    backdrop-filter: blur(var(--SmartThemeBlurStrength));
+    backdrop-filter: var(--SmartThemeBackdropFilter);
     background-color: var(--SmartThemeChatTintColor);
-    -webkit-backdrop-filter: blur(var(--SmartThemeBlurStrength));
+    -webkit-backdrop-filter: var(--SmartThemeBackdropFilter);
     text-shadow: 0px 0px calc(var(--shadowWidth) * 1px) var(--SmartThemeShadowColor);
     flex-direction: column;
     z-index: 30;
@@ -895,7 +903,7 @@ body .panelControlBar {
     border: 1px solid var(--SmartThemeBorderColor);
     border-radius: 10px 10px 0 0;
     background-color: var(--SmartThemeBlurTintColor);
-    backdrop-filter: blur(var(--SmartThemeBlurStrength));
+    backdrop-filter: var(--SmartThemeBackdropFilter);
     white-space: normal;
 }
 
@@ -1015,7 +1023,7 @@ body .panelControlBar {
     border: 1px solid var(--SmartThemeBorderColor);
     border-radius: 0 0 10px 10px;
     background-color: var(--SmartThemeBlurTintColor);
-    backdrop-filter: blur(var(--SmartThemeBlurStrength));
+    backdrop-filter: var(--SmartThemeBackdropFilter);
 }
 
 /* #send_form.no-connection {
@@ -1202,8 +1210,8 @@ body .panelControlBar {
     display: flex;
     z-index: 29999;
     background-color: var(--SmartThemeBlurTintColor);
-    -webkit-backdrop-filter: blur(var(--SmartThemeBlurStrength));
-    backdrop-filter: blur(var(--SmartThemeBlurStrength));
+    -webkit-backdrop-filter: var(--SmartThemeBackdropFilter);
+    backdrop-filter: var(--SmartThemeBackdropFilter);
     box-shadow: 0 0 10px rgba(0, 0, 0, 0.5);
     flex-flow: column;
     border-radius: 10px;
@@ -2038,7 +2046,7 @@ body {
 
     --bottom: 50vh;
     background: var(--ac-color-background);
-    backdrop-filter: blur(var(--SmartThemeBlurStrength));
+    backdrop-filter: var(--SmartThemeBackdropFilter);
     border: 1px solid var(--ac-color-border);
     border-radius: 3px;
     color: var(--ac-color-text);
@@ -4000,8 +4008,8 @@ grammarly-extension {
 }
 
 #shadow_popup {
-    backdrop-filter: blur(calc(var(--SmartThemeBlurStrength) * 2));
-    -webkit-backdrop-filter: blur(calc(var(--SmartThemeBlurStrength) * 2));
+    backdrop-filter: var(--SmartThemeBackdropFilter2x);
+    -webkit-backdrop-filter: var(--SmartThemeBackdropFilter2x);
     background-color: var(--black30a);
     display: none;
     opacity: 0.0;
@@ -4158,71 +4166,7 @@ grammarly-extension {
 }
 
 
-/* Override toastr default styles */
-body #toast-container {
-    margin-top: var(--topBarBlockSize);
-}
-
-body #toast-container>div {
-    opacity: 1;
-    filter: unset;
-    -ms-filter: unset;
-    padding: 10px 10px 10px 50px;
-    font-size: calc(var(--mainFontSize) * 0.95);
-    width: 300px;
-}
-
-body #toast-container>div.luker-persistent-toast {
-    cursor: pointer;
-}
-
-body #toast-container .toast.toast-non-interactable {
-    cursor: default;
-}
-
-body #toast-container .toast-success {
-    background-color: #5d9e5d;
-}
-
-body #toast-container .toast-error {
-    background-color: #a83c36;
-}
-
-body #toast-container .toast-info {
-    background-color: #4092aa;
-}
-
-body #toast-container .toast-warning {
-    background-color: #e29325;
-}
-
-/* Global `small { color: var(--SmartThemeBodyColor); opacity: 0.7 }` renders
-   as low-contrast grey on the colored toast backgrounds. Override inside
-   toasts so detail lines stay readable across themes. */
-body #toast-container > div small {
-    color: #fff;
-    opacity: 0.92;
-}
-
-button.toast-close-button {
-    padding-right: 5px;
-    padding-top: 3px;
-}
-
-.menu_button.prompt-manager-toggle-undo-button,
-.menu_button.luker-toast-stop-button {
-    width: auto;
-    min-width: max-content;
-    max-width: 100%;
-    white-space: nowrap;
-    display: inline-flex;
-    writing-mode: horizontal-tb;
-    text-orientation: mixed;
-}
-
-.menu_button.luker-toast-stop-button {
-    margin-top: 8px;
-}
+/* Toast presentation lives in public/css/luker-toast.css. */
 
 #debug-export-btn {
     width: auto;
@@ -4811,9 +4755,9 @@ body:is([data-generating="true"], [data-swiping="true"]) :is(
 }
 
 #shadow_character_popup {
-    backdrop-filter: blur(var(--SmartThemeBlurStrength));
+    backdrop-filter: var(--SmartThemeBackdropFilter);
     background-color: var(--black70a);
-    -webkit-backdrop-filter: blur(var(--SmartThemeBlurStrength));
+    -webkit-backdrop-filter: var(--SmartThemeBackdropFilter);
     display: none;
     opacity: 1.0;
     position: absolute;
@@ -4826,8 +4770,8 @@ body:is([data-generating="true"], [data-swiping="true"]) :is(
 #character_popup {
     display: none;
     background-color: var(--SmartThemeBlurTintColor);
-    backdrop-filter: blur(calc(var(--SmartThemeBlurStrength)*2));
-    -webkit-backdrop-filter: blur(calc(var(--SmartThemeBlurStrength)*2));
+    backdrop-filter: var(--SmartThemeBackdropFilter2x);
+    -webkit-backdrop-filter: var(--SmartThemeBackdropFilter2x);
 
     min-width: 100px;
     max-width: var(--sheldWidth);
@@ -4902,9 +4846,9 @@ h5 {
     height: 40px;
     margin-top: 15px;
     margin-left: 36px;
-    backdrop-filter: blur(var(--SmartThemeBlurStrength));
+    backdrop-filter: var(--SmartThemeBackdropFilter);
     background-color: var(--black70a);
-    -webkit-backdrop-filter: blur(var(--SmartThemeBlurStrength));
+    -webkit-backdrop-filter: var(--SmartThemeBackdropFilter);
     width: 110px;
     text-align: center;
 }
@@ -4919,8 +4863,8 @@ h5 {
     z-index: 4100;
     top: 0;
     background-color: var(--black70a);
-    backdrop-filter: blur(var(--SmartThemeBlurStrength));
-    -webkit-backdrop-filter: blur(var(--SmartThemeBlurStrength));
+    backdrop-filter: var(--SmartThemeBackdropFilter);
+    -webkit-backdrop-filter: var(--SmartThemeBackdropFilter);
 }
 
 #select_chat_popup {
@@ -5151,7 +5095,7 @@ body .ui-widget-content {
     border-radius: 10px;
     box-shadow: 0 0 3px var(--black50a);
     text-shadow: 0px 0px calc(var(--shadowWidth) * 1px) var(--SmartThemeShadowColor);
-    backdrop-filter: blur(calc(var(--SmartThemeBlurStrength)*2));
+    backdrop-filter: var(--SmartThemeBackdropFilter2x);
     color: var(--SmartThemeBodyColor);
 }
 
@@ -5332,7 +5276,7 @@ a:hover {
     margin-top: 0;
     overflow: hidden;
     background-color: var(--SmartThemeBlurTintColor);
-    backdrop-filter: blur(calc(var(--SmartThemeBlurStrength)*2));
+    backdrop-filter: var(--SmartThemeBackdropFilter2x);
     border: 1px solid var(--SmartThemeBorderColor);
     border-radius: 10px;
     box-shadow: 0 0 5px black;
@@ -5357,6 +5301,63 @@ a:hover {
 
 #hidden-divs {
     display: none;
+}
+
+/* Message citations */
+.mes .mes_citations_wrapper:empty {
+    display: none;
+}
+
+.mes .mes_citations_wrapper {
+    margin-top: 0.45em;
+    padding-right: var(--mes-right-spacing);
+}
+
+.mes .mes_citations {
+    border: 1px solid var(--SmartThemeBorderColor);
+    border-radius: 6px;
+    padding: 0.3em 0.6em;
+    font-size: 0.85em;
+    opacity: 0.9;
+}
+
+.mes .mes_citations_summary {
+    cursor: pointer;
+    user-select: none;
+    font-weight: 600;
+    list-style: none;
+    display: flex;
+    align-items: center;
+    gap: 0.4em;
+}
+
+.mes .mes_citations_summary::-webkit-details-marker {
+    display: none;
+}
+
+.mes .mes_citations_list {
+    margin: 0.4em 0 0.1em;
+    padding-left: 1.3em;
+    display: flex;
+    flex-direction: column;
+    gap: 0.25em;
+}
+
+.mes .mes_citation_item {
+    line-height: 1.35;
+}
+
+.mes .mes_citation_link {
+    text-decoration: underline;
+    word-break: break-word;
+}
+
+.mes .mes_citation_excerpt {
+    display: block;
+    font-size: 0.92em;
+    opacity: 0.78;
+    margin-top: 0.1em;
+    word-break: break-word;
 }
 
 /* Message images/video */
@@ -5634,6 +5635,18 @@ body:not(.caption) .mes_img_caption {
     min-height: 20dvh;
 }
 
+#customCSS:disabled {
+    opacity: 0.6;
+    cursor: not-allowed;
+}
+
+#customCSS_builtin_notice {
+    padding: 8px 10px;
+    border: 1px solid var(--SmartThemeBorderColor);
+    border-radius: 6px;
+    align-items: flex-start;
+}
+
 #ui_language_select {
     width: 8em;
 }
@@ -5831,8 +5844,8 @@ body:has(#character_popup.open) #top-settings-holder:has(.drawer-content.openDra
     right: 0;
     margin: 0 auto;
     height: 0;
-    backdrop-filter: blur(calc(var(--SmartThemeBlurStrength)));
-    -webkit-backdrop-filter: blur(calc(var(--SmartThemeBlurStrength)));
+    backdrop-filter: var(--SmartThemeBackdropFilter);
+    -webkit-backdrop-filter: var(--SmartThemeBackdropFilter);
     /* z-index: 1000 !important; */
     transition-property: height, display;
     transition-duration: var(--animation-duration-2x);
@@ -6145,8 +6158,13 @@ body:not(.movingUI) .drawer-content.maximized {
     display: none;
 }
 
+#reverse_proxy_conflict_warning {
+    display: none;
+}
+
 /* --- Reverse proxy warning --- */
-.reverse_proxy_warning:not(small) {
+.reverse_proxy_warning:not(small),
+.reverse_proxy_conflict_warning {
     color: var(--warning);
     background-color: color-mix(in srgb, var(--SmartThemeBlurTintColor) 85%, transparent);
     text-shadow: none !important;
@@ -6198,7 +6216,7 @@ body:not(.movingUI) .drawer-content.maximized {
     border-radius: 10px;
     border: 1px solid var(--SmartThemeBorderColor);
     aspect-ratio: unset;
-    backdrop-filter: blur(var(--SmartThemeBlurStrength));
+    backdrop-filter: var(--SmartThemeBackdropFilter);
     background-color: var(--SmartThemeBlurTintColor);
     padding: 5px;
 }
@@ -6768,8 +6786,8 @@ body:not(.movingUI) .drawer-content.maximized {
     border-left: 5px solid;
     background-color: var(--SmartThemeBlurTintColor);
     color: var(--SmartThemeBodyColor);
-    backdrop-filter: blur(calc(var(--SmartThemeBlurStrength)));
-    -webkit-backdrop-filter: blur(calc(var(--SmartThemeBlurStrength)));
+    backdrop-filter: var(--SmartThemeBackdropFilter);
+    -webkit-backdrop-filter: var(--SmartThemeBackdropFilter);
 }
 
 .info-block.hint {
@@ -6980,3 +6998,57 @@ body:not(.movingUI) .drawer-content.maximized {
 .cms-dialog-split .cms-split-segment-row { display: grid; grid-template-columns: 22px 1fr auto; align-items: center; gap: 6px; padding: 4px 6px; background-color: var(--SmartThemeBlurTintColor); border-radius: 4px; }
 .cms-dialog-split .cms-split-segment-name { width: 100%; }
 .luker-no-android .luker-android-only { display: none !important; }
+
+/* Diagnostics dropdown anchored to the User Settings debug button. */
+.debug-menu { position: relative; display: inline-flex; }
+.debug-menu-list {
+    position: absolute;
+    top: calc(100% + 4px);
+    left: 0;
+    z-index: 3000;
+    display: block;
+    min-width: 220px;
+    max-width: calc(100vw - 16px);
+    box-sizing: border-box;
+    padding: 4px 0;
+    border: 1px solid var(--SmartThemeBorderColor);
+    border-radius: 6px;
+    background-color: var(--SmartThemeBlurTintColor);
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.35);
+}
+.debug-menu-list.debug-menu-list--align-right { left: auto; right: 0; }
+.debug-menu-list[hidden] { display: none; }
+.debug-menu-item {
+    display: block;
+    padding: 6px 14px;
+    cursor: pointer;
+    white-space: nowrap;
+}
+@media (max-width: 720px) {
+    .debug-menu-list { min-width: min(220px, calc(100vw - 16px)); }
+    .debug-menu-item { white-space: normal; overflow-wrap: anywhere; }
+}
+.debug-menu-item:hover { background-color: var(--white30a); }
+.debug-menu-item[hidden] { display: none; }
+.debug-menu-toggle::before { content: '\2713'; display: inline-block; width: 1.1em; visibility: hidden; }
+.debug-menu-toggle[aria-checked="true"]::before { visibility: visible; }
+
+/* Web-only diagnostics entries hide on the native clients, which capture
+   through their own bridge instead. */
+.luker-native-client .luker-web-only { display: none !important; }
+
+/* Persistent marker while a performance recording is running, so the session
+   is not forgotten while the settings drawer is closed. */
+#debug-recording-indicator {
+    position: fixed;
+    right: 12px;
+    bottom: 12px;
+    z-index: 3001;
+    padding: 4px 10px;
+    border: 1px solid var(--SmartThemeBorderColor);
+    border-radius: 999px;
+    background-color: var(--SmartThemeBlurTintColor);
+    color: var(--SmartThemeBodyColor);
+    font-size: calc(var(--mainFontSize) * 0.85);
+    pointer-events: none;
+}

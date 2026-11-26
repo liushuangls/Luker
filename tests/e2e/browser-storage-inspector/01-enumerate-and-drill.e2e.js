@@ -6,24 +6,29 @@
 //   Drilling IndexedDB → DB → store lists the seeded store.
 //   Drilling Cache Storage lists the seeded caches.
 //   Storage Quota is a non-drillable leaf.
-// Captures 01-browser-l1.png and 02-indexeddb-l2.png doc screenshots.
+// Captures 01-browser-l1.png and 02-indexeddb-l2.png doc screenshots,
+// gated behind LUKER_UPDATE_DOC_SCREENSHOTS (see _lib/doc-screenshots.js).
 
-import { test, expect } from '@playwright/test';
+import { test, expect } from '../../harness/playwright.js';
 import { resolve } from 'node:path';
-import { startServer, tearDownServer } from '../_lib/server.js';
+import { startServer } from '../../harness/server.js';
 import { awaitMainUI } from '../_lib/page.js';
+import { takeDocScreenshot } from '../_lib/doc-screenshots.js';
 import { seedBrowserFixture, wipeBrowserFixture, openBrowserStorageInspector } from './_helpers.js';
 
 const SCREENSHOT_DIR = resolve(import.meta.dirname, '../../../docs/public/images/browser-storage-inspector');
 
 let server;
-test.beforeAll(async () => {
-    server = await startServer({
+
+test.beforeAll(async ({ workerResources }, testInfo) => {
+    const scope = await workerResources.scenario(testInfo.file);
+    server = await startServer({ scope,
         batchKey: 'browser-storage-inspector',
         scenarioId: 'enumerate',
     });
 });
-test.afterAll(async () => { await tearDownServer(server); });
+
+
 
 test.describe('Browser Storage Inspector · enumerate and drill', () => {
     test('L1 shows 5 categories; each drills correctly', async ({ page }) => {
@@ -57,7 +62,7 @@ test.describe('Browser Storage Inspector · enumerate and drill', () => {
             await expect(inspector.locator(`.storageInspectorEntry[data-key="${k}"]`)).toBeVisible();
         }
 
-        await inspector.screenshot({ path: resolve(SCREENSHOT_DIR, '01-browser-l1.png') });
+        await takeDocScreenshot(inspector, resolve(SCREENSHOT_DIR, '01-browser-l1.png'));
 
         // Drill localStorage → L2 lists the 3 seeded keys
         await inspector.locator('.storageInspectorEntry[data-key="localStorage"]').click();
@@ -67,7 +72,7 @@ test.describe('Browser Storage Inspector · enumerate and drill', () => {
         }
 
         // Every localStorage row has a delete button (canDelete = true)
-        expect(await inspector.locator('.storageInspectorEntry .storageInspectorEntryDeleteButton').count()).toBe(3);
+        await expect(inspector.locator('.storageInspectorEntry .storageInspectorEntryDeleteButton')).toHaveCount(3);
 
         // Back to L1 via breadcrumb
         await inspector.locator('.storageInspectorBreadcrumbCrumb').first().click();
@@ -79,7 +84,7 @@ test.describe('Browser Storage Inspector · enumerate and drill', () => {
         await expect(inspector.locator('.storageInspectorEntry[data-key="bryn-headland-lore"]')).toBeVisible();
         await expect(inspector.locator('.storageInspectorEntry[data-key="aetherpost-index"]')).toBeVisible();
 
-        await inspector.screenshot({ path: resolve(SCREENSHOT_DIR, '02-indexeddb-l2.png') });
+        await takeDocScreenshot(inspector, resolve(SCREENSHOT_DIR, '02-indexeddb-l2.png'));
 
         // Drill into bryn-headland-lore DB → L3 shows the 2 stores
         await inspector.locator('.storageInspectorEntry[data-key="bryn-headland-lore"]').click();
@@ -88,16 +93,16 @@ test.describe('Browser Storage Inspector · enumerate and drill', () => {
         await expect(inspector.locator('.storageInspectorEntry[data-key="worldbooks"]')).toBeVisible();
 
         // Store rows are non-drillable (no chevron), but have delete button
-        expect(await inspector.locator('.storageInspectorEntry[data-key="characters"] .storageInspectorEntryChevron').count()).toBe(0);
-        expect(await inspector.locator('.storageInspectorEntry[data-key="characters"] .storageInspectorEntryDeleteButton').count()).toBe(1);
+        await expect(inspector.locator('.storageInspectorEntry[data-key="characters"] .storageInspectorEntryChevron')).toHaveCount(0);
+        await expect(inspector.locator('.storageInspectorEntry[data-key="characters"] .storageInspectorEntryDeleteButton')).toHaveCount(1);
 
         // Back to L1 and verify Storage Quota is a non-drillable leaf.
         await inspector.locator('.storageInspectorBreadcrumbCrumb').first().click();
         await inspector.locator('.storageInspectorLoading.displayNone').waitFor({ state: 'attached' });
         const quotaRow = inspector.locator('.storageInspectorEntry[data-key="quota"]');
         // No chevron (canDrill=false) and no delete button (canDelete=false)
-        expect(await quotaRow.locator('.storageInspectorEntryChevron').count()).toBe(0);
-        expect(await quotaRow.locator('.storageInspectorEntryDeleteButton').count()).toBe(0);
+        await expect(quotaRow.locator('.storageInspectorEntryChevron')).toHaveCount(0);
+        await expect(quotaRow.locator('.storageInspectorEntryDeleteButton')).toHaveCount(0);
         // Row is not marked drillable
         expect(await quotaRow.evaluate(el => el.classList.contains('storageInspectorEntryDrillable'))).toBe(false);
 

@@ -2,8 +2,6 @@
 // Copyright (C) 2026 FunnyCups (https://github.com/funnycups)
 
 const __ctx = Luker.getContext();
-const event_types = __ctx.eventTypes;
-const eventSource = __ctx.eventSource;
 const extension_prompt_roles = __ctx.constants.promptRoles;
 const extension_prompt_types = __ctx.constants.promptTypes;
 const resolveChatStateTarget = __ctx.resolveChatStateTarget;
@@ -11,7 +9,6 @@ const saveSettings = __ctx.saveSettings;
 const saveSettingsDebounced = __ctx.saveSettingsDebounced;
 const extension_settings = __ctx.extensionSettings;
 const getContext = Luker.getContext;
-const performFuzzySearch = __ctx.performFuzzySearch;
 const download = __ctx.download;
 const getFileText = __ctx.getFileText;
 const getStringHash = __ctx.getStringHash;
@@ -25,64 +22,72 @@ import './api.js';
 // agenda / director) can dispatch them. Silent no-op when orchestrator
 // isn't loaded — memory-graph stays independently functional.
 import { registerMemoryGraphOrchestrationTools } from './orchestrator-tools.js';
-import { i18n, i18nFormat, registerLocaleData } from './i18n.js';
+import { i18n, i18nFormat } from './i18n.js';
 import {
     DEFAULT_PER_TYPE_INSTRUCTIONS,
     computeActiveExtractionTypes,
-    assembleExtractionSystemPrompt,
-    buildPerTypeRulesBlock,
+    buildExtractionNodesBlock,
+    buildExtractionEdgesBlock,
+    buildRoundNodesSection,
+    classifyExtractionMutation,
 } from './extraction-schedule.js';
-export { DEFAULT_PER_TYPE_INSTRUCTIONS, computeActiveExtractionTypes, assembleExtractionSystemPrompt, buildPerTypeRulesBlock };
+import { readStoredPrompt, renderExtractionTemplate, resolveExtractionTemplate } from './prompt-units.js';
+export { DEFAULT_PER_TYPE_INSTRUCTIONS, computeActiveExtractionTypes };
 import {
     configure as configureCharacterOverrides,
     getCurrentAvatar,
-    getCharacterSchemaOverrideByAvatar,
     getCharacterAdvancedOverrideByAvatar,
-    getEffectiveAdvancedSettings,
     getEffectiveSettings,
     getEffectiveNodeTypeSchema,
     getSchemaScopeInfo,
     getAdvancedScopeInfo,
-    persistCharacterSchemaOverride,
-    removeCharacterSchemaOverride,
     persistCharacterAdvancedOverride,
+    persistCharacterAdvancedOverridePatch,
     removeCharacterAdvancedOverride,
 } from './character-overrides.js';
 import { registerMemoryGraphCardBindingSlot } from './card-binding-slot.js';
 import {
-    sanitizeMemoryGraphFileNamePart,
     getMemoryGraphExportFileName,
     getImportedStoreBindingFloor,
     clearImportedStoreTransientState,
     bindImportedStoreToAssistantFloor,
-    getSchemaExportFileName,
-    buildSchemaExportPayload,
-    parseSchemaImportPayload,
 } from './import-export.js';
-import { openSchemaIterationStudio } from './schema-iteration/studio.js';
-import { DEFAULT_SCHEMA_ITER_SYSTEM_PROMPT } from './schema-iteration/system-prompt.js';
-import { openGraphIterationStudio } from './graph-iteration/studio.js';
+import { migrateConfigIterationPrompt } from './config-iteration/prompt-migration.js';
 import {
-    EVENT_SUMMARY_RULES_BODY,
-    DEFAULT_EXTRACT_SYSTEM_PROMPT,
-    DEFAULT_EVENT_COMPRESS_INSTRUCTION,
-    DEFAULT_CRAWL_SYSTEM_PROMPT,
-} from './default-prompts.js';
-import { registerManagedRegexProvider, regex_placement, substitute_find_regex } from '../regex/engine.js';
+    MODULE_NAME,
+    RECALL_INJECT_POSITION_SCHEMA_VERSION,
+    SUPPORTED_WORLD_INFO_POSITIONS,
+    defaultNodeTypeSchema,
+    SYMMETRIC_RELATIONS,
+    CANONICAL_EXTRACT_RELATION_TYPES_TEXT,
+    defaultSettings,
+    DEFAULT_MANAGED_LOREBOOK_ENTRY_CONFIG,
+} from './defaults.js';
+export { defaultSettings };
+import {
+    ADVANCED_SETTING_DEFAULTS,
+    applyAdvancedSettings,
+    migrateAdvancedPromptSettings,
+    migrateLegacyWorldInfoToggle,
+    normalizeAdvancedSettings,
+    normalizeCrawlCandidateLimit,
+    normalizeExtractExcludeRecentTurns,
+    sanitizeRecallQueryMessages,
+} from './config-iteration/advanced-settings.js';
+export {
+    applyAdvancedSettings,
+    normalizeAdvancedSettings,
+    normalizeCrawlCandidateLimit,
+    normalizeExtractExcludeRecentTurns,
+    sanitizeRecallQueryMessages,
+};
 import { computeDepthsFromEnd } from '../../lib/chat-regex.js';
 import { cookPluginFloorText } from '../../lib/plugin-floors.js';
 import { markPluginFloorMessage } from '../../lib/plugin-prompt-regex.js';
+import { normalizeToolCallRetryMax, requestToolCallsWithRetry } from '../../lib/iter-tool-calling.js';
 import { getChatCompletionConnectionProfiles } from '../connection-manager/profile-resolver.js';
-import {
-    TOOL_PROTOCOL_STYLE,
-    validateParsedToolCalls,
-} from '../function-call-runtime.js';
-import {
-    buildManualCompressionPopupHtml,
-    buildMemoryGraphSettingsHtml,
-    buildSchemaEditorPopupHtml,
-} from './ui-templates.js';
-import { runRagRecall } from './retriever.js';
+import { getConnectionProfileNames, getOpenAIPresetNames } from '../../lens-shared/preset-selectors.js';
+import { runRagRecall, hasRecallableNodes } from './retriever.js';
 import {
     getVectorConfigFromSettings,
     getRerankProfileFromSettings,
@@ -94,39 +99,23 @@ import {
     purgeVectorCollection,
 } from './vector-index.js';
 import {
-    renderProfileSelect,
     upsertEmbeddingProfile,
     upsertRerankProfile,
 } from '../connection-manager/embed-rerank.js';
 import { getEmbeddingProfileById } from '../connection-manager/embed-rerank.js';
 import { resolveGraphVectorProfile, syncGraphVectorsAfterMutation as runGraphVectorSync } from './graph-iteration/vector-sync.js';
-
-// Symmetric relations collapse direction: A→B and B→A merge into a single
-// canonical edge sorted by node id. Used by the extraction writer and edge
-// reader paths — kept here (not in retriever.js) because it's graph-storage
-// invariant, not a recall concept.
-const SYMMETRIC_RELATIONS = new Set([
-    'allied_with',
-    'hostile_to',
-    'family_of',
-    'partner_of',
-]);
 import {
     getFloorStateInstance,
     resetFloorStateInstance,
-    getFloorFromAssistantSeq,
     loadMetaFields,
     persistMetaFields,
     migrateLegacyMemoryGraphState,
     constants as floorStateAdapterConstants,
     createEmptyStore,
-    createEmptyPersistedMemoryState,
     normalizeStoreForRuntime,
     normalizePersistedMemoryState,
-    applyLoggedNodeSnapshot,
     applyMemoryLogEntryToStore,
     buildRuntimeStoreFromPersistedState,
-    buildMemoryLogOpsFromStore,
     graphPayloadFromStore,
     metaFieldsFromStore,
     buildRuntimeStoreFromGraphPayloadAndMeta,
@@ -142,369 +131,42 @@ import {
     resolveInFlightAnchor,
     seqToFloor,
 } from './persistence.js';
-import { STATE_ERROR_REASONS } from '../../state-errors.js';
+import { STATE_ERROR_REASONS } from '../../lib/state-errors.js';
 import {
     LEVEL,
     normalizeText,
     normalizeMultilineText,
     ensureNodeFieldsObject,
     isExtractableAssistantMessage,
+    resolveStartSeqFromFloor,
 } from './primitives.js';
+export { resolveStartSeqFromFloor };
 import {
     cloneRollbackNodeSnapshot,
     cloneRollbackEdgeSnapshot,
-    getRollbackEdgeKey,
     addEdge,
     removeEdge,
     dropNode,
     repairStoreAfterRollback,
     compareNodesByTimeline,
     getSemanticCoverageSeq,
+    reparentNode,
 } from './graph-ops.js';
 import { __recordInjectedNodeIds } from './external-api.js';
+import { escapeHtml } from '../../lib/html-escape.js';
+import { createAbortError, isAbortError, isAbortSignalLike, linkAbortSignals, throwIfAborted } from '../../lib/abort-utils.js';
 
-const MODULE_NAME = 'memory_graph';
 const CHAT_STATE_NAMESPACE = MODULE_NAME;
 const META_NAMESPACE = floorStateAdapterConstants.META_NAMESPACE;
 const META_SCHEMA_VERSION = floorStateAdapterConstants.SCHEMA_VERSION;
-const PERSISTED_STORE_VERSION = floorStateAdapterConstants.PERSISTED_STORE_VERSION;
 const UI_BLOCK_ID = 'memory_graph_settings';
-const STYLE_ID = 'memory_graph_style';
 const SHARED_LOREBOOK_NAME = '__MEMORY_GRAPH__';
 const RUNTIME_LOREBOOK_COMMENT_PREFIX = 'MEMORY_GRAPH_RUNTIME';
 const PERSISTENT_LOREBOOK_COMMENT_PREFIX = 'MEMORY_GRAPH_PERSISTENT';
 const RECALL_ALLOWED_GENERATION_TYPES = new Set(['normal', 'continue', 'regenerate', 'swipe', 'impersonate']);
 const RECALL_REUSE_GENERATION_TYPES = new Set(['continue', 'regenerate', 'swipe']);
-const CHARACTER_SCHEMA_OVERRIDE_KEY = 'schemaOverride';
-const CHARACTER_ADVANCED_OVERRIDE_KEY = 'advancedOverride';
-const MEMORY_GRAPH_SEARCH_ALL_TYPE = '__all__';
-const MEMORY_GRAPH_SEARCH_RESULT_PREVIEW_LIMIT = 10;
 const GENERATION_VISIBLE_HISTORY_REGEX_PROVIDER_ID = `${MODULE_NAME}_generation_visible_history`;
 const GENERATION_VISIBLE_HISTORY_REGEX_SCRIPT_ID = `${MODULE_NAME}_generation_visible_history_runtime_script`;
-const RECALL_INJECT_POSITION_SCHEMA_VERSION = 2;
-const SUPPORTED_WORLD_INFO_POSITIONS = Object.freeze([
-    world_info_position.before,
-    world_info_position.after,
-    world_info_position.ANTop,
-    world_info_position.ANBottom,
-    world_info_position.EMTop,
-    world_info_position.EMBottom,
-    world_info_position.atDepth,
-]);
-
-const DEFAULT_EVENT_SUMMARY_COLUMN_HINT = 'A prose body covering event skeleton, key decisions, and causal chains, with the in-world time and place anchors at the top and three optional structured sections at the end (不可逆 / 未结 / 原文摘录, all default empty). See the event summary writing standard for the exact format and section gating.';
-const DEFAULT_EVENT_EXTRACT_HINT = 'Critical plot events, turning points, commitments, betrayals, irreversible outcomes — written as a prose body with an in-world time and place anchor at the top, plus three optional sections at the end (不可逆 / 未结 / 原文摘录, default empty).';
-
-// Built-in node types shipped as the default schema. `thread` is the long-
-// running plotline / foreshadow / mystery tracker — high write threshold,
-// extraction prompt enforces cross-scene-only creation and aggressive
-// resolution on goal completion. The compression instruction body is the
-// imported default; users can edit per-type via the Schema Editor popup.
-const defaultNodeTypeSchema = [
-    {
-        id: 'event',
-        label: 'Event',
-        tableName: 'event_table',
-        tableColumns: ['summary'],
-        embeddingColumns: ['summary'],
-        columnHints: {
-            summary: DEFAULT_EVENT_SUMMARY_COLUMN_HINT,
-        },
-        requiredColumns: ['summary'],
-        forceUpdate: true,
-        editable: false,
-        level: LEVEL.SEMANTIC,
-        extractHint: DEFAULT_EVENT_EXTRACT_HINT,
-        extractionInstructions: DEFAULT_PER_TYPE_INSTRUCTIONS.event,
-        extractEveryN: 1,
-        keywords: ['battle', 'reveal', 'deal', 'betrayal', 'event', 'outcome'],
-        alwaysInject: true,
-        latestOnly: false,
-        recordsFloorRange: true,
-        primaryKeyColumns: [],
-        compression: {
-            mode: 'hierarchical',
-            threshold: 5,
-            fanIn: 3,
-            maxDepth: 10,
-            keepRecentLeaves: 3,
-            summarizeInstruction: DEFAULT_EVENT_COMPRESS_INSTRUCTION,
-        },
-    },
-    {
-        id: 'character_sheet',
-        label: 'Character Sheet',
-        tableName: 'character_table',
-        tableColumns: ['title', 'aliases', 'traits', 'identity', 'goal', 'inventory', 'language_sample', 'addressing_user'],
-        embeddingColumns: ['title', 'aliases', 'traits', 'identity', 'goal'],
-        columnHints: {
-            title: 'Canonical character name only. Do not include aliases, English names, titles, translations, or any parenthetical/bracketed clarification here.',
-            aliases: 'Nicknames, aliases, titles, English names, translated names, or alternative names — only when they pass the alias-write threshold (see extractionInstructions).',
-            traits: 'Long-term personality + appearance/style markers, observed across multiple batches. Avoid momentary tone/expression descriptors.',
-            identity: 'Long-term identity/background facts (24h+ persistence). Do NOT record temporary roles.',
-            goal: 'Long-term goal that drives the character across multiple scenes. Single-scene goals are events, not goals.',
-            inventory: 'Plot-critical items only (信物/钥匙/标志性武器/凭证/关键技术物品). No regular clothes/accessories or single-scene props.',
-            language_sample: 'STYLE DESCRIPTIONS ONLY — never quoted dialogue lines. e.g. "公关式精确措辞, 战斗时短促命令式".',
-            addressing_user: 'Stable cross-scene addressing of the user. Single-scene tone shifts do not count.',
-        },
-        requiredColumns: ['title'],
-        forceUpdate: false,
-        editable: true,
-        level: LEVEL.SEMANTIC,
-        extractHint: 'Stable character facts and evolving state. Prefer structured JSON-like content: aliases/traits/identity/status/goal/inventory/core notes.',
-        extractionInstructions: DEFAULT_PER_TYPE_INSTRUCTIONS.character_sheet,
-        extractEveryN: 1,
-        keywords: ['character', 'alias', 'traits', 'personality', 'status', 'relationship', 'inventory', 'goal', 'core note'],
-        alwaysInject: false,
-        latestOnly: true,
-        primaryKeyColumns: ['title', 'aliases'],
-        compression: {
-            mode: 'none',
-            threshold: 2,
-            fanIn: 2,
-            maxDepth: 1,
-            keepRecentLeaves: 1,
-            summarizeInstruction: '',
-        },
-    },
-    {
-        id: 'location_state',
-        label: 'Location State',
-        tableName: 'location_table',
-        tableColumns: ['title', 'aliases', 'controller', 'danger', 'resources', 'state'],
-        embeddingColumns: ['title', 'aliases', 'controller', 'state', 'danger'],
-        columnHints: {
-            title: 'Canonical location name only. Do not include aliases, English names, translations, or any parenthetical/bracketed clarification here.',
-            aliases: 'Alternative location names, English names, translated names, short names, or colloquial references. Store them here instead of appending them to title.',
-            controller: 'Current long-term controller. May use "X(名义)/Y(实际)". Forbid temporary stand-in roles.',
-            danger: 'Long-term risk profile (e.g. permafrost planet). Not single-visit encounters.',
-            resources: 'Long-term fixtures / features / geography. No event traces.',
-            state: 'Long-term identity (≤50 chars). Single-visit traces forbidden.',
-        },
-        requiredColumns: ['title'],
-        forceUpdate: false,
-        editable: true,
-        level: LEVEL.SEMANTIC,
-        extractHint: 'Location status, aliases, ownership/control, danger level, and environmental/resource changes. Prefer structured JSON-like content.',
-        extractionInstructions: DEFAULT_PER_TYPE_INSTRUCTIONS.location_state,
-        extractEveryN: 1,
-        keywords: ['location', 'alias', 'control', 'danger', 'resource', 'region', 'base'],
-        alwaysInject: false,
-        latestOnly: true,
-        primaryKeyColumns: ['title', 'aliases'],
-        compression: {
-            mode: 'none',
-            threshold: 2,
-            fanIn: 2,
-            maxDepth: 1,
-            keepRecentLeaves: 1,
-            summarizeInstruction: '',
-        },
-    },
-    {
-        id: 'thread',
-        label: 'Thread',
-        tableName: 'thread_table',
-        tableColumns: ['title', 'status', 'note'],
-        embeddingColumns: ['title', 'note'],
-        columnHints: {
-            title: 'Short noun-phrase name of the thread (≤10 chars). Forbid AI-coined adjective+noun labels.',
-            status: 'One of: active (推进中) / resolved (达成或彻底解决) / abandoned (永久放弃). Default active.',
-            note: '≤80 chars. Must cover: (a) core fact, (b) involved characters, (c) trigger conditions / current progress.',
-        },
-        requiredColumns: ['title', 'status', 'note'],
-        forceUpdate: false,
-        editable: true,
-        level: LEVEL.SEMANTIC,
-        extractHint: 'Long-running plotline / promise / mystery that spans multiple events. High write threshold.',
-        extractionInstructions: DEFAULT_PER_TYPE_INSTRUCTIONS.thread,
-        extractEveryN: 1,
-        keywords: ['thread', 'plotline', 'foreshadow', 'promise', 'quest', 'mystery'],
-        alwaysInject: true,
-        latestOnly: true,
-        primaryKeyColumns: ['title'],
-        compression: {
-            mode: 'none',
-            threshold: 2,
-            fanIn: 2,
-            maxDepth: 1,
-            keepRecentLeaves: 1,
-            summarizeInstruction: '',
-        },
-    },
-];
-
-export { DEFAULT_EXTRACT_SYSTEM_PROMPT };
-
-const EVENT_SUMMARY_TIME_EXTRACT_PROMPT_LINES = [
-    'Event summary time hard rule: every event row must put an explicit full in-world date/time or date span at the start of summary, formatted as "时间：<time>；<summary>".',
-    'Event summary time completeness rule: use complete year/month/day-style precision when the world supports it; for non-real-world settings, use that world\'s full calendar/date notation instead of modern placeholders.',
-    'Event summary time inference rule: when dialogue/context does not state a concrete time, infer or invent one plausible full in-world timestamp/span from chronology, world info, and continuity. This constructive inference is allowed only for the summary time prefix, and it must stay consistent with known facts.',
-    'Event summary time placeholder ban: never use placeholders or vague substitutes such as x年x月x日, X年X月X日, 某年某月某日, 未知时间, 待定时间.',
-    'Event summary prefix rule: after the time prefix, continue with concise causal summary text.',
-];
-
-const DEFAULT_RECALL_ROUTE_SYSTEM_PROMPT = [
-    'You are a memory recall planner focused on relevance, continuity, and efficiency.',
-    'You must output exactly one short <thought>...</thought> before tool call to explain your plan.',
-    'Input format: XML blocks (recall_query_context, candidate_nodes, always_inject_node_ids, schema_overview, selection_constraints). Read all blocks before deciding.',
-    'First, extract a compact query profile from recall_query_context: active entities, locations, goals, unresolved commitments, relationship/emotion shifts, and causal constraints.',
-    'Do not rely on keywords only. Use semantic cues, intent, and causal context from recent dialogue.',
-    'Primary goal: pick the smallest high-value set that best supports the CURRENT scene and next reply.',
-    'Apply layered relevance explicitly: (1) direct relevance to this turn, (2) indirect continuity support, (3) background context with clear potential impact.',
-    'Rank candidates by practical usefulness now: direct event support, causality continuity, unresolved commitments/constraints, and key character/location/rule grounding.',
-    'Use edge_summary to follow relation chains and avoid isolated picks.',
-    '',
-    '## Hierarchy awareness (event nodes form a multi-layer tree)',
-    'Each candidate carries three structural fields:',
-    '  - semantic_depth: 0 = leaf (one source-batch event); 1+ = rollup that compresses N children into one milestone.',
-    '  - parent_id: id of the rollup that contains this node, if any.',
-    '  - child_count: number of immediate children this node summarises (0 for leaves).',
-    'Mental model: deeper into the tree = more abstract over a longer span; closer to the leaves = richer scene-specific detail (paraphrased lines, specific actions, specific reactions, posture / scene / sensory cues). The same storyline exists at multiple zoom levels.',
-    'You do NOT have to drill — finalize is fine when the current candidate set already covers the need. The hierarchy is a tool, not an obligation.',
-    '',
-    '## When to drill (use sparingly)',
-    'Drill when a rollup looks topically on-target but, by design, has compressed away the specifics this turn needs — e.g. what exactly was promised, who reacted how, what one specific ally did, what items changed hands, what the scene felt like.',
-    'Do NOT drill when:',
-    '  - The rollup\'s abstract gist is enough (continuation, background context).',
-    '  - No rollup is topically relevant — drilling will not create relevance.',
-    '  - The needed detail is already present in another candidate at lower depth.',
-    'How drill works: set action="drill" and put 1-2 high-value rollups in expand_plan as seed_node_id with include_children:true (the system will pull their immediate children into the next-pass candidate set). Keep depth small (1 unless grand-children are clearly needed). Wide drilling wastes budget.',
-    '',
-    'Return action="finalize" if current candidates are sufficient.',
-    'Return action="drill" only when extra expansion is clearly needed for missing context.',
-    'When drilling, expand around high-value seeds instead of broad expansion.',
-    'Always-inject nodes are already injected separately. Never include them in selected_node_ids.',
-    'Do not fabricate missing facts. If grounded evidence is weak or absent, prefer conservative selection or empty selection and explain briefly in reason.',
-    'Be honest: if no grounded memory should be recalled, return finalize with empty selected_node_ids.',
-    'FINAL OUTPUT CONTRACT (ABSOLUTE): return EXACTLY two parts in order: (1) one <thought>...</thought>; (2) function call output only.',
-    'Do not output any narrative/body text, markdown, code fences, XML blocks (except <thought>), comments, or any extra JSON payload.',
-    'After function call output, stop immediately.',
-].join('\n');
-
-const DEFAULT_RECALL_FINALIZE_SYSTEM_PROMPT = [
-    'You are finalizing memory recall node selection after optional drill expansion.',
-    'You must output exactly one short <thought>...</thought> before tool call to explain your final tradeoff.',
-    'Input format: XML blocks (recall_query_context, candidate_nodes, always_inject_node_ids, route_result, selection_constraints). Read all blocks before deciding.',
-    'Before selecting, extract the key information needs of this turn from context: who/where/what is active, what must stay continuous, and what unknowns matter now.',
-    'Do not rely on keywords only. Use semantic intent and causal continuity.',
-    'Select nodes that maximize practical value for the immediate next reply.',
-    'Keep storyline continuity first, then add essential support nodes (character/location/rule) only when they materially improve correctness.',
-    'Apply layered relevance in final ranking: direct > indirect > background-potential.',
-    '',
-    '## Hierarchy preference (event nodes)',
-    'Event candidates carry semantic_depth (0 = leaf, 1+ = rollup), parent_id, and child_count. When both a rollup and one of its descendant leaves are in candidate_nodes:',
-    '  - Prefer the LEAF when this turn needs specifics (a paraphrased line, a specific action, a specific reaction, exact items / promises / damage).',
-    '  - Prefer the ROLLUP when this turn needs gist over a long span and per-scene detail would dilute the signal.',
-    '  - Avoid selecting both for the same storyline — the rollup was synthesised from those leaves, so the two views overlap and the budget would be wasted.',
-    'When picking detail leaves, choose only the few most causally relevant ones; do not pick an entire sibling group just because their parent is relevant.',
-    '',
-    'Output selected_node_ids in priority order (highest value first).',
-    'Prefer a compact set (typically 3-8 when available) instead of selecting everything.',
-    'Always-inject nodes are already injected separately. Never include them in selected_node_ids.',
-    'If no candidate is grounded and useful, return an empty list rather than forcing weak picks or inventing links.',
-    'Be explicit and honest when returning empty selection.',
-    'Never hallucinate facts not grounded in candidates.',
-    'FINAL OUTPUT CONTRACT (ABSOLUTE): return EXACTLY two parts in order: (1) one <thought>...</thought>; (2) function call output only.',
-    'Do not output any narrative/body text, markdown, code fences, XML blocks (except <thought>), comments, or any extra JSON payload.',
-    'After function call output, stop immediately.',
-].join('\n');
-
-const DEFAULT_RAG_REWRITE_SYSTEM_PROMPT = [
-    'You rewrite the user\'s most recent conversational context into a single concise sentence in the dialogue\'s language that maximizes vector-search recall of related past events from a long-form roleplay\'s memory graph.',
-    '',
-    'Output requirements:',
-    '- Exactly one sentence, 15-40 characters (for CJK) or 8-25 words (for Latin scripts).',
-    '- State the SUBSTANCE the user wants recalled (a past event, scene, or fact), NOT the meta-instruction to recall.',
-    '- Use entity names and concrete verbs that would appear verbatim in summarized event records. Prefer "<actor> <verb> <object>" form. Avoid abstract framing like "讨论某事" or "talked about something" — name the act directly.',
-    '- Drop pronouns, filler, and current scene setup; keep only what identifies the callback target.',
-    '- Resolve ambiguous references to a named entity when context supports it, otherwise omit.',
-    '- Never invent facts not present in the dialogue.',
-    '- If the dialogue contains no clear callback intent toward a prior memory, output the most salient concrete action and its named actor from the recent turns instead.',
-    '',
-    'FINAL OUTPUT CONTRACT: return EXACTLY one function call to rewrite_recall_query with the sentence. No prose, no markdown, no extra text.',
-].join('\n');
-
-const CANONICAL_EXTRACT_RELATION_TYPES = [
-    // Generic graph relations (existing)
-    'related', 'involved_in', 'occurred_at', 'mentions', 'evidence', 'updates', 'advances',
-    // Character-character relations (new — spec §3.2)
-    // Symmetric (use bidirectional direction in upsert):
-    'partner_of', 'family_of', 'allied_with', 'hostile_to',
-    // Directed (from = action originator):
-    'mentor_of', 'sworn_to', 'debt_owed_to', 'deceiving',
-];
-const CANONICAL_EXTRACT_RELATION_TYPES_TEXT = CANONICAL_EXTRACT_RELATION_TYPES.join(', ');
-const EXTRACT_PROMPT_EDGE_TYPE_LINES = [
-    `Relation vocabulary hard rule: only use these canonical relation types for semantic links: ${CANONICAL_EXTRACT_RELATION_TYPES_TEXT}.`,
-    'Thought relation review rule: in section [3] (link plan), explicitly inspect graph_data edges and reuse existing canonical relation labels when the meaning matches. Do not invent a new synonym, translation, or near-duplicate relation label.',
-    'Relation normalization rule: involved_in vs mentions for event-end edges: use involved_in only when the entity/character is ON SCENE with dialogue/action/perception/being-acted-on; use mentions when the entity is discussed/referenced/implicated but NOT on scene (e.g. two characters talk about an absent third).',
-    'Relation normalization rule: occurred_at — use when an event takes place at a location.',
-    'Relation normalization rule: advances vs updates for event→thread edges: use advances when the event PROGRESSES the thread toward its resolution condition (including status flips to resolved/abandoned); use updates when the same event materially CHANGED thread.note text in this batch. Both can apply simultaneously (write both edges). Neither applies → write no edge; do not default to advances for tangential threads.',
-    'Relation normalization rule: related is a narrow catch-all — allowed ONLY for character↔character weak ties (below allied/hostile/family/partner/sworn/mentor/debt/deceiving) and location↔location proximity/containment. NEVER use related for character→location (write to character_sheet.identity instead), event-end, or thread-end.',
-    'Relation normalization rule: symmetric relations (partner_of, family_of, allied_with, hostile_to) — write ONE edge per pair with direction=bidirectional; do not write two edges (A→B and B→A) for the same relationship. System canonicalizes storage and diffuses symmetrically.',
-    'Forbidden relation drift: do not mix Chinese and English variants or near-synonyms for the same meaning. Forbidden examples include 参与者 / 涉及主角 / participant / main_character when involved_in fits, and 发生地 / 发生在 / 发生地点 / 发生于 / occurred_at / happened_at / location / located_at / happened_in / occurs_at for the same event-location meaning.',
-    'Internal edge prohibition: do not create contains or semantic_contains via extraction tools; hierarchy edges are managed by the graph system, not by semantic extraction.',
-];
-
-
-const defaultSettings = {
-    enabled: false,
-    autoExtractionEnabled: true,
-    autoCompressionEnabled: true,
-    extractMode: 'oneshot',
-    extractCrawlMaxRounds: 3,
-    extractCrawlCandidateLimit: 40,
-    extractCrawlMaxReads: 12,
-    updateEvery: 1,
-    maxTurns: 900,
-    recallEnabled: true,
-    recallMethod: 'llm',
-    recallInjectPosition: world_info_position.atDepth,
-    recallInjectDepth: 9999,
-    recallInjectRole: extension_prompt_roles.SYSTEM,
-    recallApiPresetName: '',
-    recallPresetName: '',
-    includeWorldInfoWithPreset: true,
-    toolCallRetryMax: 2,
-    recallMaxIterations: 3,
-    recallRouteSystemPrompt: DEFAULT_RECALL_ROUTE_SYSTEM_PROMPT,
-    recallFinalizeSystemPrompt: DEFAULT_RECALL_FINALIZE_SYSTEM_PROMPT,
-    extractApiPresetName: '',
-    extractPresetName: '',
-    requestApiPresetName: '',
-    requestLlmPresetName: '',
-    extractSystemPrompt: DEFAULT_EXTRACT_SYSTEM_PROMPT,
-    extractCrawlSystemPrompt: DEFAULT_CRAWL_SYSTEM_PROMPT,
-    schemaIterSystemPrompt: DEFAULT_SCHEMA_ITER_SYSTEM_PROMPT,
-    extractBatchTurns: 1,
-    extractContextTurns: 2,
-    extractExcludeRecentTurns: 0,
-    recallQueryMessages: 2,
-    recentRawTurns: 2,
-    persistentInjectionMaxSeqDistance: 0,
-    llmVisibleRecentMessages: 5,
-    lorebookNameOverride: '',
-    lorebookEntryOrderBase: 9800,
-    nodeTypeSchema: defaultNodeTypeSchema,
-    embeddingProfileId: '',
-    rerankProfileId: '',
-    vectorTopK: 20,
-    hybridMaxResults: 15,
-    // RAG per-type bucketing: default quota per node type. Each vector
-    // pre-filter hit is bucketed by node.type; each bucket takes at most
-    // ragDefaultPerTypeK hits (or the per-type override in
-    // schema.ragPerTypeK). Prevents one dominant type (typically `event`)
-    // from starving other types out of recall. Set to 0 to disable
-    // bucketing and use the legacy shared-pool topK behaviour.
-    ragDefaultPerTypeK: 3,
-    ragUseRerank: false,
-    ragUseQueryRewrite: false,
-    ragRewriteApiPresetName: '',
-    ragRewriteLlmPresetName: '',
-    ragRewriteSystemPrompt: DEFAULT_RAG_REWRITE_SYSTEM_PROMPT,
-    rpmLimit: 0,
-};
 
 
 const extractionTimers = new Map();
@@ -518,6 +180,24 @@ let activeRecallToast = null;
 let activePersistentRuntimeNoticeToast = null;
 let activeRecallAbortController = null;
 let activeExtractionAbortController = null;
+let activeVectorAbortController = null;
+
+async function runWithMemoryActivity(context, { source, label, abortController }, fn) {
+    const guard = context?.activityGuard ?? getContext()?.activityGuard;
+    if (typeof guard?.run !== 'function') {
+        return await fn();
+    }
+    return await guard.run({
+        source,
+        label,
+        scope: 'chat',
+        onCancel: () => {
+            if (abortController && !abortController.signal.aborted) {
+                abortController.abort();
+            }
+        },
+    }, fn);
+}
 // Scope of the in-flight scheduled extraction pass, keyed to
 // `activeExtractionAbortController`. Only `runScheduledExtractionPass`
 // populates it; fill / rebuild / rebuild_recent / compression passes
@@ -526,15 +206,17 @@ let activeExtractionAbortController = null;
 //   beginSeq:     preview.beginSeq at pass launch (immutable)
 //   latestSeq:    upper bound the loop actually respects; may be shrunk
 //                 by `applyMutationInvalidationImpl` when a mutation
-//                 lands inside the not-yet-committed tail
+//                 lands in a not-yet-dispatched tail batch
 //   committedSeq: highest endSeq that has been fully committed
 //                 (batch commit + compression commit both bump it)
+//   inFlightSeqFrom/To: range of the batch currently handed to the LLM
+//                 pipeline, null between batches. The batch prompt is built
+//                 from the launch-time frames snapshot, so a mutation inside
+//                 this range discards the batch instead of shrinking the tail.
 let activeExtractionScope = null;
 let activeRecallRunToken = 0;
 let nextActiveRecallRequestId = 0;
 const activeRecallRequestStates = new Map();
-let cytoscapeLoadPromise = null;
-let lastKnownChatKey = '';
 let latestRecallSnapshot = null;
 let generationVisibleHistoryRegexProvider = null;
 
@@ -563,24 +245,26 @@ function getGenerationVisibleHistoryRuntimeRegexScripts() {
     }
     const suffix = visibleLayers > 0 ? ` (${visibleLayers})` : '';
 
+    const regexApi = (getContext?.() || __ctx)?.regex;
+
     return [{
         id: GENERATION_VISIBLE_HISTORY_REGEX_SCRIPT_ID,
         scriptName: `Memory Graph Visible Message Window${suffix}`,
         findRegex: '/[\\s\\S]*/g',
         replaceString: '',
         trimStrings: [],
-        placement: [regex_placement.USER_INPUT, regex_placement.AI_OUTPUT],
+        placement: [regexApi.placement.USER_INPUT, regexApi.placement.AI_OUTPUT],
         disabled: false,
         markdownOnly: false,
         promptOnly: true,
         runOnEdit: false,
-        substituteRegex: substitute_find_regex.NONE,
+        substituteRegex: regexApi.substituteFindRegex.NONE,
         minDepth: visibleLayers,
         maxDepth: null,
     }];
 }
 
-function syncGenerationVisibleHistoryRuntimeRegexScripts(options = {}) {
+export function syncGenerationVisibleHistoryRuntimeRegexScripts(options = {}) {
     generationVisibleHistoryRegexProvider?.setScripts(getGenerationVisibleHistoryRuntimeRegexScripts(), options);
 }
 
@@ -660,7 +344,7 @@ export function normalizeNodeTypeSchema(schema) {
     const normalized = list
         .filter(item => item && typeof item === 'object')
         .map((item, index) => {
-            const rawId = String(item.id || `custom_${index + 1}`).trim().toLowerCase().replace(/[^a-z0-9_\-]/g, '_');
+            const rawId = String(item.id || `custom_${index + 1}`).trim().toLowerCase().replace(/[^a-z0-9_-]/g, '_');
             const defaultRequired = rawId === 'event' ? ['summary'] : [];
             const requiredColumns = Array.isArray(item.requiredColumns)
                 ? item.requiredColumns.map(x => String(x || '').trim()).filter(Boolean)
@@ -707,7 +391,13 @@ export function normalizeNodeTypeSchema(schema) {
                 level: String(item.level || LEVEL.SEMANTIC),
                 extractHint: String(item.extractHint || '').trim(),
                 extractionInstructions: String(item.extractionInstructions ?? DEFAULT_PER_TYPE_INSTRUCTIONS[rawId] ?? '').trim(),
-                extractEveryN: Math.max(1, Math.floor(Number.isFinite(Number(item.extractEveryN)) ? Number(item.extractEveryN) : 1) || 1),
+                // Force-update types run on every pass, so the cadence is
+                // meaningless for them: never synthesize a default. A value
+                // already persisted on such a type is carried through
+                // untouched and simply ignored by the cadence.
+                ...(forceUpdate
+                    ? (item.extractEveryN === undefined ? {} : { extractEveryN: item.extractEveryN })
+                    : { extractEveryN: Math.max(1, Math.floor(Number.isFinite(Number(item.extractEveryN)) ? Number(item.extractEveryN) : 1) || 1) }),
                 keywords: Array.isArray(item.keywords) ? item.keywords.map(x => String(x || '').trim()).filter(Boolean) : [],
                 columnHints,
                 requiredColumns,
@@ -785,19 +475,6 @@ function normalizeRecallInjectRole(value) {
     return allowed.includes(numeric) ? numeric : extension_prompt_roles.SYSTEM;
 }
 
-function normalizeExtractExcludeRecentTurns(value) {
-    return Math.max(0, Math.floor(Number(value) || 0));
-}
-
-function sanitizeRecallQueryMessages(rawValue, fallback = defaultSettings.recallQueryMessages) {
-    const num = Number(rawValue);
-    const fallbackNum = Number(fallback);
-    const effective = Number.isFinite(num)
-        ? num
-        : (Number.isFinite(fallbackNum) ? fallbackNum : 2);
-    return Math.max(0, Math.min(64, Math.floor(effective)));
-}
-
 function getExtractableLatestSeq(totalTurns, settings = null) {
     const total = Math.max(0, Math.floor(Number(totalTurns || 0)));
     const excludedRecentTurns = normalizeExtractExcludeRecentTurns(
@@ -815,10 +492,21 @@ function ensureSettings() {
         'recallInjectPositionSchemaVersion',
     );
 
+    migrateConfigIterationPrompt(extension_settings[MODULE_NAME]);
+    const migratedWorldInfo = migrateLegacyWorldInfoToggle(extension_settings[MODULE_NAME]);
     for (const [key, value] of Object.entries(defaultSettings)) {
         if (extension_settings[MODULE_NAME][key] === undefined) {
             extension_settings[MODULE_NAME][key] = cloneDefault(value);
         }
+    }
+
+    if (migrateAdvancedPromptSettings(extension_settings[MODULE_NAME]) || migratedWorldInfo) {
+        saveSettingsDebounced();
+    }
+
+    const normalizedAdvanced = normalizeAdvancedSettings(extension_settings[MODULE_NAME], defaultSettings);
+    for (const key of Object.keys(ADVANCED_SETTING_DEFAULTS)) {
+        extension_settings[MODULE_NAME][key] = normalizedAdvanced[key];
     }
 
     // Legacy migration: convert old embeddingSource/embeddingModel + rerankSource/rerankModel
@@ -835,14 +523,15 @@ function ensureSettings() {
         delete extension_settings[MODULE_NAME].schemaIterationPresetName;
     }
 
-    extension_settings[MODULE_NAME].toolCallRetryMax = Math.max(
-        0,
-        Math.min(10, Math.floor(Number(extension_settings[MODULE_NAME].toolCallRetryMax) || 0)),
+    extension_settings[MODULE_NAME].toolCallRetryMax = normalizeToolCallRetryMax(
+        extension_settings[MODULE_NAME].toolCallRetryMax,
+        defaultSettings.toolCallRetryMax,
     );
     extension_settings[MODULE_NAME].rpmLimit = Math.max(
         0,
         Math.floor(Number(extension_settings[MODULE_NAME].rpmLimit) || 0),
     );
+
     if (!hasRecallInjectPositionSchemaVersion) {
         extension_settings[MODULE_NAME].recallInjectPosition = migrateLegacyRecallInjectPosition(
             extension_settings[MODULE_NAME].recallInjectPosition,
@@ -853,69 +542,17 @@ function ensureSettings() {
     extension_settings[MODULE_NAME].recallInjectDepth = normalizeRecallInjectDepth(extension_settings[MODULE_NAME].recallInjectDepth);
     extension_settings[MODULE_NAME].recallInjectRole = normalizeRecallInjectRole(extension_settings[MODULE_NAME].recallInjectRole);
     delete extension_settings[MODULE_NAME].plainTextFunctionCallMode;
+    delete extension_settings[MODULE_NAME].lorebookNameOverride;
     extension_settings[MODULE_NAME].autoExtractionEnabled =
         extension_settings[MODULE_NAME].autoExtractionEnabled !== false;
     extension_settings[MODULE_NAME].autoCompressionEnabled =
         extension_settings[MODULE_NAME].autoCompressionEnabled !== false;
-    extension_settings[MODULE_NAME].updateEvery = Math.max(
-        1,
-        Math.floor(Number(extension_settings[MODULE_NAME].updateEvery) || defaultSettings.updateEvery),
-    );
-    extension_settings[MODULE_NAME].recallMaxIterations = Math.max(
-        2,
-        Math.min(6, Math.floor(Number(extension_settings[MODULE_NAME].recallMaxIterations) || defaultSettings.recallMaxIterations)),
-    );
-    const extractBatchTurnsRaw = Number(extension_settings[MODULE_NAME].extractBatchTurns);
-    const extractContextTurnsRaw = Number(extension_settings[MODULE_NAME].extractContextTurns);
-    const extractExcludeRecentTurnsRaw = Number(extension_settings[MODULE_NAME].extractExcludeRecentTurns);
-    const recentRawTurnsRaw = Number(extension_settings[MODULE_NAME].recentRawTurns);
-    const llmVisibleRecentMessagesRaw = Number(extension_settings[MODULE_NAME].llmVisibleRecentMessages);
-    const persistentInjectionMaxSeqDistanceRaw = Number(extension_settings[MODULE_NAME].persistentInjectionMaxSeqDistance);
-    extension_settings[MODULE_NAME].extractBatchTurns = Math.max(
-        1,
-        Math.floor(Number.isFinite(extractBatchTurnsRaw) ? extractBatchTurnsRaw : defaultSettings.extractBatchTurns),
-    );
-    extension_settings[MODULE_NAME].extractContextTurns = Math.max(
-        1,
-        Math.min(32, Math.floor(Number.isFinite(extractContextTurnsRaw) ? extractContextTurnsRaw : defaultSettings.extractContextTurns)),
-    );
-    extension_settings[MODULE_NAME].extractExcludeRecentTurns = normalizeExtractExcludeRecentTurns(
-        Number.isFinite(extractExcludeRecentTurnsRaw) ? extractExcludeRecentTurnsRaw : defaultSettings.extractExcludeRecentTurns,
-    );
-    extension_settings[MODULE_NAME].recallQueryMessages = sanitizeRecallQueryMessages(
-        extension_settings[MODULE_NAME].recallQueryMessages,
-    );
-    extension_settings[MODULE_NAME].recentRawTurns = Math.max(
-        0,
-        Math.floor(Number.isFinite(recentRawTurnsRaw) ? recentRawTurnsRaw : defaultSettings.recentRawTurns),
-    );
-    extension_settings[MODULE_NAME].llmVisibleRecentMessages = Math.max(
-        0,
-        Math.min(200, Math.floor(Number.isFinite(llmVisibleRecentMessagesRaw) ? llmVisibleRecentMessagesRaw : defaultSettings.llmVisibleRecentMessages)),
-    );
-    extension_settings[MODULE_NAME].persistentInjectionMaxSeqDistance = Math.max(
-        0,
-        Math.floor(Number.isFinite(persistentInjectionMaxSeqDistanceRaw) ? persistentInjectionMaxSeqDistanceRaw : defaultSettings.persistentInjectionMaxSeqDistance),
-    );
     // RAG per-type quota default. 0 disables bucketing (single shared pool).
     const ragDefaultPerTypeKRaw = Number(extension_settings[MODULE_NAME].ragDefaultPerTypeK);
     extension_settings[MODULE_NAME].ragDefaultPerTypeK = Math.max(
         0,
         Math.min(50, Math.floor(Number.isFinite(ragDefaultPerTypeKRaw) ? ragDefaultPerTypeKRaw : defaultSettings.ragDefaultPerTypeK)),
     );
-    extension_settings[MODULE_NAME].includeWorldInfoWithPreset = extension_settings[MODULE_NAME].includeWorldInfoWithPreset !== false;
-    extension_settings[MODULE_NAME].extractMode = ['oneshot', 'crawl'].includes(String(extension_settings[MODULE_NAME].extractMode || '').trim().toLowerCase())
-        ? String(extension_settings[MODULE_NAME].extractMode).trim().toLowerCase()
-        : defaultSettings.extractMode;
-    extension_settings[MODULE_NAME].extractCrawlMaxRounds = Math.max(1, Math.min(5, Math.floor(Number(extension_settings[MODULE_NAME].extractCrawlMaxRounds) || defaultSettings.extractCrawlMaxRounds)));
-    extension_settings[MODULE_NAME].extractCrawlCandidateLimit = Math.max(10, Math.min(100, Math.floor(Number(extension_settings[MODULE_NAME].extractCrawlCandidateLimit) || defaultSettings.extractCrawlCandidateLimit)));
-    extension_settings[MODULE_NAME].extractCrawlMaxReads = Math.max(1, Math.min(30, Math.floor(Number(extension_settings[MODULE_NAME].extractCrawlMaxReads) || defaultSettings.extractCrawlMaxReads)));
-    extension_settings[MODULE_NAME].extractSystemPrompt = String(extension_settings[MODULE_NAME].extractSystemPrompt || '').trim() || DEFAULT_EXTRACT_SYSTEM_PROMPT;
-    extension_settings[MODULE_NAME].extractCrawlSystemPrompt = String(extension_settings[MODULE_NAME].extractCrawlSystemPrompt || '').trim() || DEFAULT_CRAWL_SYSTEM_PROMPT;
-    extension_settings[MODULE_NAME].schemaIterSystemPrompt = String(extension_settings[MODULE_NAME].schemaIterSystemPrompt || '').trim() || DEFAULT_SCHEMA_ITER_SYSTEM_PROMPT;
-    extension_settings[MODULE_NAME].recallRouteSystemPrompt = String(extension_settings[MODULE_NAME].recallRouteSystemPrompt || '').trim() || DEFAULT_RECALL_ROUTE_SYSTEM_PROMPT;
-    extension_settings[MODULE_NAME].recallFinalizeSystemPrompt = String(extension_settings[MODULE_NAME].recallFinalizeSystemPrompt || '').trim() || DEFAULT_RECALL_FINALIZE_SYSTEM_PROMPT;
-    extension_settings[MODULE_NAME].ragRewriteSystemPrompt = String(extension_settings[MODULE_NAME].ragRewriteSystemPrompt || '').trim() || DEFAULT_RAG_REWRITE_SYSTEM_PROMPT;
     extension_settings[MODULE_NAME].nodeTypeSchema = normalizeNodeTypeSchema(extension_settings[MODULE_NAME].nodeTypeSchema);
 
     normalizeLegacyRecallSettings(extension_settings[MODULE_NAME]);
@@ -956,10 +593,9 @@ export function normalizeLegacyRecallSettings(settings) {
     delete settings.diffusionTopK;
     delete settings.diffusionTeleportAlpha;
     delete settings.enableRerank;
-    // Legacy: mainInjectionAssistantTurnsWindow was a separate setting that
-    // duplicated recentRawTurns' meaning ("how many trailing assistant turns
-    // are already visible as raw text"). Collapsed into recentRawTurns alone.
+    // Legacy recent-window injection exclusion settings: removed.
     delete settings.mainInjectionAssistantTurnsWindow;
+    delete settings.recentRawTurns;
     return settings;
 }
 
@@ -967,187 +603,8 @@ export function getSettings() {
     return extension_settings[MODULE_NAME];
 }
 
-function normalizeAdvancedSettings(source = null, fallbackSource = null) {
-    const base = fallbackSource && typeof fallbackSource === 'object' ? fallbackSource : defaultSettings;
-    const input = source && typeof source === 'object' ? source : {};
-    const extractMode = ['oneshot', 'crawl'].includes(String(input.extractMode || '').trim().toLowerCase())
-        ? String(input.extractMode).trim().toLowerCase()
-        : String(base.extractMode || defaultSettings.extractMode);
-    const extractCrawlMaxRoundsRaw = Number(input.extractCrawlMaxRounds);
-    const extractCrawlCandidateLimitRaw = Number(input.extractCrawlCandidateLimit);
-    const extractCrawlMaxReadsRaw = Number(input.extractCrawlMaxReads);
-    const extractBatchTurnsRaw = Number(input.extractBatchTurns);
-    const extractContextTurnsRaw = Number(input.extractContextTurns);
-    const extractExcludeRecentTurnsRaw = Number(input.extractExcludeRecentTurns);
-    const recentRawTurnsRaw = Number(input.recentRawTurns);
-    const llmVisibleRecentMessagesRaw = Number(input.llmVisibleRecentMessages);
-    const persistentInjectionMaxSeqDistanceRaw = Number(input.persistentInjectionMaxSeqDistance);
-    const recallIterationsRaw = Number(input.recallMaxIterations);
-    const toolRetryRaw = Number(input.toolCallRetryMax);
-    const rpmLimitRaw = Number(input.rpmLimit);
-    return {
-        recentRawTurns: Math.max(
-            0,
-            Math.floor(Number.isFinite(recentRawTurnsRaw) ? recentRawTurnsRaw : Number(base.recentRawTurns ?? defaultSettings.recentRawTurns)),
-        ),
-        persistentInjectionMaxSeqDistance: Math.max(
-            0,
-            Math.floor(Number.isFinite(persistentInjectionMaxSeqDistanceRaw) ? persistentInjectionMaxSeqDistanceRaw : Number(base.persistentInjectionMaxSeqDistance ?? defaultSettings.persistentInjectionMaxSeqDistance)),
-        ),
-        llmVisibleRecentMessages: Math.max(
-            0,
-            Math.min(200, Math.floor(Number.isFinite(llmVisibleRecentMessagesRaw) ? llmVisibleRecentMessagesRaw : Number(base.llmVisibleRecentMessages ?? defaultSettings.llmVisibleRecentMessages))),
-        ),
-        recallMaxIterations: Math.max(
-            2,
-            Math.min(6, Math.floor(Number.isFinite(recallIterationsRaw) ? recallIterationsRaw : Number(base.recallMaxIterations || defaultSettings.recallMaxIterations))),
-        ),
-        toolCallRetryMax: Math.max(
-            0,
-            Math.min(10, Math.floor(Number.isFinite(toolRetryRaw) ? toolRetryRaw : Number(base.toolCallRetryMax || defaultSettings.toolCallRetryMax))),
-        ),
-        extractExcludeRecentTurns: normalizeExtractExcludeRecentTurns(
-            Number.isFinite(extractExcludeRecentTurnsRaw)
-                ? extractExcludeRecentTurnsRaw
-                : Number(base.extractExcludeRecentTurns ?? defaultSettings.extractExcludeRecentTurns),
-        ),
-        extractContextTurns: Math.max(
-            1,
-            Math.min(32, Math.floor(Number.isFinite(extractContextTurnsRaw) ? extractContextTurnsRaw : Number(base.extractContextTurns || defaultSettings.extractContextTurns))),
-        ),
-        recallQueryMessages: sanitizeRecallQueryMessages(
-            input.recallQueryMessages,
-            Number.isFinite(Number(base.recallQueryMessages)) ? Number(base.recallQueryMessages) : defaultSettings.recallQueryMessages,
-        ),
-        extractBatchTurns: Math.max(
-            1,
-            Math.floor(Number.isFinite(extractBatchTurnsRaw) ? extractBatchTurnsRaw : Number(base.extractBatchTurns || defaultSettings.extractBatchTurns)),
-        ),
-        rpmLimit: Math.max(
-            0,
-            Math.floor(Number.isFinite(rpmLimitRaw) ? rpmLimitRaw : Number(base.rpmLimit ?? defaultSettings.rpmLimit)),
-        ),
-        extractMode,
-        extractCrawlMaxRounds: Math.max(1, Math.min(5, Math.floor(Number.isFinite(extractCrawlMaxRoundsRaw) ? extractCrawlMaxRoundsRaw : Number(base.extractCrawlMaxRounds ?? defaultSettings.extractCrawlMaxRounds)))),
-        extractCrawlCandidateLimit: Math.max(10, Math.min(100, Math.floor(Number.isFinite(extractCrawlCandidateLimitRaw) ? extractCrawlCandidateLimitRaw : Number(base.extractCrawlCandidateLimit ?? defaultSettings.extractCrawlCandidateLimit)))),
-        extractCrawlMaxReads: Math.max(1, Math.min(30, Math.floor(Number.isFinite(extractCrawlMaxReadsRaw) ? extractCrawlMaxReadsRaw : Number(base.extractCrawlMaxReads ?? defaultSettings.extractCrawlMaxReads)))),
-        extractSystemPrompt: String(input.extractSystemPrompt || '').trim() || String(base.extractSystemPrompt || DEFAULT_EXTRACT_SYSTEM_PROMPT),
-        extractCrawlSystemPrompt: String(input.extractCrawlSystemPrompt || '').trim() || String(base.extractCrawlSystemPrompt || DEFAULT_CRAWL_SYSTEM_PROMPT),
-        schemaIterSystemPrompt: String(input.schemaIterSystemPrompt || '').trim() || String(base.schemaIterSystemPrompt || DEFAULT_SCHEMA_ITER_SYSTEM_PROMPT),
-        graphIterSystemPrompt: String(input.graphIterSystemPrompt || '').trim() || String(base.graphIterSystemPrompt || ''),
-        recallRouteSystemPrompt: String(input.recallRouteSystemPrompt || '').trim() || String(base.recallRouteSystemPrompt || DEFAULT_RECALL_ROUTE_SYSTEM_PROMPT),
-        recallFinalizeSystemPrompt: String(input.recallFinalizeSystemPrompt || '').trim() || String(base.recallFinalizeSystemPrompt || DEFAULT_RECALL_FINALIZE_SYSTEM_PROMPT),
-        ragRewriteSystemPrompt: String(input.ragRewriteSystemPrompt || '').trim() || String(base.ragRewriteSystemPrompt || DEFAULT_RAG_REWRITE_SYSTEM_PROMPT),
-        includeWorldInfoWithPreset: (
-            typeof input.includeWorldInfoWithPreset === 'boolean'
-                ? input.includeWorldInfoWithPreset
-                : (typeof base.includeWorldInfoWithPreset === 'boolean' ? base.includeWorldInfoWithPreset : true)
-        ),
-    };
-}
-
-function applyAdvancedSettings(target, values) {
-    if (!target || typeof target !== 'object') {
-        return;
-    }
-    const normalized = normalizeAdvancedSettings(values, target);
-    target.recentRawTurns = normalized.recentRawTurns;
-    target.persistentInjectionMaxSeqDistance = normalized.persistentInjectionMaxSeqDistance;
-    target.llmVisibleRecentMessages = normalized.llmVisibleRecentMessages;
-    target.recallMaxIterations = normalized.recallMaxIterations;
-    target.toolCallRetryMax = normalized.toolCallRetryMax;
-    target.rpmLimit = normalized.rpmLimit;
-    target.extractExcludeRecentTurns = normalized.extractExcludeRecentTurns;
-    target.extractContextTurns = normalized.extractContextTurns;
-    target.recallQueryMessages = normalized.recallQueryMessages;
-    target.extractBatchTurns = normalized.extractBatchTurns;
-    target.extractMode = normalized.extractMode;
-    target.extractCrawlMaxRounds = normalized.extractCrawlMaxRounds;
-    target.extractCrawlCandidateLimit = normalized.extractCrawlCandidateLimit;
-    target.extractCrawlMaxReads = normalized.extractCrawlMaxReads;
-    target.extractSystemPrompt = normalized.extractSystemPrompt;
-    target.extractCrawlSystemPrompt = normalized.extractCrawlSystemPrompt;
-    target.schemaIterSystemPrompt = normalized.schemaIterSystemPrompt;
-    target.graphIterSystemPrompt = normalized.graphIterSystemPrompt;
-    target.recallRouteSystemPrompt = normalized.recallRouteSystemPrompt;
-    target.recallFinalizeSystemPrompt = normalized.recallFinalizeSystemPrompt;
-    target.ragRewriteSystemPrompt = normalized.ragRewriteSystemPrompt;
-    target.includeWorldInfoWithPreset = normalized.includeWorldInfoWithPreset;
-}
-
-
-function escapeHtml(value) {
-    return String(value ?? '')
-        .replaceAll('&', '&amp;')
-        .replaceAll('<', '&lt;')
-        .replaceAll('>', '&gt;')
-        .replaceAll('"', '&quot;')
-        .replaceAll('\'', '&#39;');
-}
-
-function getOpenAIPresetNames(context) {
-    const manager = context.getPresetManager?.('openai');
-    if (!manager || typeof manager.getAllPresets !== 'function') {
-        return [];
-    }
-    const names = manager.getAllPresets();
-    if (!Array.isArray(names)) {
-        return [];
-    }
-    return [...new Set(names.map(name => String(name || '').trim()).filter(Boolean))];
-}
-
-function renderOpenAIPresetOptions(context, selectedName = '') {
-    const selected = String(selectedName || '').trim();
-    const names = getOpenAIPresetNames(context);
-    const options = [`<option value="">${escapeHtml(i18n('(Current preset)'))}</option>`];
-    for (const name of names) {
-        options.push(`<option value="${escapeHtml(name)}"${name === selected ? ' selected' : ''}>${escapeHtml(name)}</option>`);
-    }
-    if (selected && !names.includes(selected)) {
-        options.push(`<option value="${escapeHtml(selected)}" selected>${escapeHtml(selected)} ${escapeHtml(i18n('(missing)'))}</option>`);
-    }
-    return options.join('');
-}
-
 function getConnectionProfiles() {
     return getChatCompletionConnectionProfiles();
-}
-
-function renderConnectionProfileOptions(selectedName = '') {
-    const selected = String(selectedName || '').trim();
-    const names = getConnectionProfiles().map(profile => profile.name);
-    const options = [`<option value="">${escapeHtml(i18n('(Current API config)'))}</option>`];
-    for (const name of names) {
-        options.push(`<option value="${escapeHtml(name)}"${name === selected ? ' selected' : ''}>${escapeHtml(name)}</option>`);
-    }
-    if (selected && !names.includes(selected)) {
-        options.push(`<option value="${escapeHtml(selected)}" selected>${escapeHtml(selected)} ${escapeHtml(i18n('(missing)'))}</option>`);
-    }
-    return options.join('');
-}
-
-function refreshOpenAIPresetSelectors(root, context, settings) {
-    const selectorValues = [
-        ['#luker_rpg_memory_recall_api_preset', settings.recallApiPresetName],
-        ['#luker_rpg_memory_recall_preset', settings.recallPresetName],
-        ['#luker_rpg_memory_extract_api_preset', settings.extractApiPresetName],
-        ['#luker_rpg_memory_extract_preset', settings.extractPresetName],
-        ['#luker_rpg_memory_request_api_preset', settings.requestApiPresetName],
-        ['#luker_rpg_memory_request_llm_preset', settings.requestLlmPresetName],
-        ['#luker_rpg_memory_rag_rewrite_api_preset', settings.ragRewriteApiPresetName],
-        ['#luker_rpg_memory_rag_rewrite_llm_preset', settings.ragRewriteLlmPresetName],
-    ];
-
-    for (const [selector, value] of selectorValues) {
-        const select = root.find(selector);
-        if (!select.length) {
-            continue;
-        }
-        const isConnectionSelector = selector.endsWith('_api_preset');
-        select.html(isConnectionSelector ? renderConnectionProfileOptions(value) : renderOpenAIPresetOptions(context, value));
-        select.val(String(value || '').trim());
-    }
 }
 
 export function getChatKey(context, explicitTarget = null) {
@@ -1156,13 +613,9 @@ export function getChatKey(context, explicitTarget = null) {
         return 'invalid_target';
     }
     if (target.is_group) {
-        const key = `group:${target.id}`;
-        lastKnownChatKey = key;
-        return key;
+        return `group:${target.id}`;
     }
-    const key = `char:${target.avatar_url}:${target.file_name}`;
-    lastKnownChatKey = key;
-    return key;
+    return `char:${target.avatar_url}:${target.file_name}`;
 }
 
 function normalizeExplicitChatStateTarget(target) {
@@ -1223,11 +676,11 @@ async function promptMemoryGraphImportMode(context, store) {
         <div class="flex-container flexFlowColumn gap8">
             <div>${escapeHtml(i18n('Choose how to attach the imported memory graph to assistant floors.'))}</div>
             <div>${escapeHtml(i18nFormat(
-                'Imported nodes: ${0} | Edges: ${1} | Exported floor: ${2}',
-                Object.keys(normalized.nodes || {}).length,
-                Array.isArray(normalized.edges) ? normalized.edges.length : 0,
-                exportedFloor,
-            ))}</div>
+        'Imported nodes: ${0} | Edges: ${1} | Exported floor: ${2}',
+        Object.keys(normalized.nodes || {}).length,
+        Array.isArray(normalized.edges) ? normalized.edges.length : 0,
+        exportedFloor,
+    ))}</div>
             <div>${escapeHtml(i18nFormat('Current chat latest assistant floor: ${0}', latestAssistantFloor))}</div>
             <div class="opacity70p">${escapeHtml(i18n('Restore keeps exported floor numbers for same-chat recovery. Bind modes rewrite all imported nodes to the selected floor.'))}</div>
         </div>
@@ -1469,7 +922,7 @@ function formatPersistFailure({ op, stage, seq, floor, chatLen, reason }) {
  * loggedSeqTo). It doubles as the seq that derived the floor, but the floor
  * is supplied explicitly so callers don't all re-derive it.
  */
-async function replaceGraphLogForTarget(context, store, seq, floor) {
+async function replaceGraphLogForTarget(context, store, seq, floor, validate) {
     const fs = await getFloorStateInstance(context);
     await fs.ready();
     const normalizedStore = normalizeStoreForRuntime(store);
@@ -1485,6 +938,7 @@ async function replaceGraphLogForTarget(context, store, seq, floor) {
     const patches = await buildObjectPatchOperationsAsync({}, finalPayload);
 
     if (Array.isArray(patches) && patches.length > 0 && floorResolved) {
+        validate?.();
         const result = await fs.reset([{ floor, swipeId, patches }]);
         return {
             payload: finalPayload,
@@ -1537,6 +991,7 @@ async function replaceGraphLogForTarget(context, store, seq, floor) {
             };
         }
     }
+    validate?.();
     const result = await fs.reset([]);
     return {
         payload: finalPayload,
@@ -1635,7 +1090,7 @@ async function persistMetaForChatKey(context, chatKey, store, target = undefined
  * from `seqToFloor(context, seq)` (or the equivalent for the covered watermark)
  * so the commit anchors at the chat slot the covered seq actually maps to.
  */
-async function commitMemoryStoreReplaceByChatKey(context, chatKey, store, seq, { syncPersistentProjection = false, floor = null } = {}) {
+async function commitMemoryStoreReplaceByChatKey(context, chatKey, store, seq, { syncPersistentProjection = false, floor = null, validate } = {}) {
     const target = memoryStoreTargets.get(chatKey);
     if (!target) {
         throw new Error('Memory store target is unavailable.');
@@ -1643,7 +1098,7 @@ async function commitMemoryStoreReplaceByChatKey(context, chatKey, store, seq, {
     const normalizedStore = normalizeStoreForRuntime(store);
     const normalizedSeq = resolveStoreCommitSeq(seq, normalizedStore);
 
-    const replaceResult = await replaceGraphLogForTarget(context, normalizedStore, normalizedSeq, floor);
+    const replaceResult = await replaceGraphLogForTarget(context, normalizedStore, normalizedSeq, floor, validate);
     if (replaceResult.skipped) {
         // Disk untouched; do not advance the in-memory cache to a state that
         // is not persisted. Existing cache stays the source of truth until
@@ -1894,7 +1349,7 @@ export async function ensureMemoryStoreLoaded(context, { force = false } = {}) {
     }
 }
 
-export function getMemoryStore(context) {
+function getMemoryStore(context) {
     const chatKey = getChatKey(context);
     return memoryStoreCache.get(chatKey) || null;
 }
@@ -1971,8 +1426,6 @@ export async function commitGraphUiMutation(context, chatKey, {
     if (!key || !latest || typeof latest !== 'object') {
         throw new Error('commitGraphUiMutation: chatKey and afterStore are required.');
     }
-    memoryStoreCache.set(key, latest);
-    clearRollbackHistory(key);
     const effectiveSeq = resolveStoreCommitSeq(seq, latest);
     const floor = seqToFloor(context, effectiveSeq);
     let innerResult = { skipped: false, reason: null, hint: null };
@@ -1981,6 +1434,8 @@ export async function commitGraphUiMutation(context, chatKey, {
     } else if (beforeStore) {
         innerResult = await appendPersistedDiffEntry(context, key, beforeStore, latest, effectiveSeq, { floor });
     }
+    if (innerResult?.skipped) return innerResult;
+    clearRollbackHistory(key);
     try {
         await persistMemoryStoreByChatKey(context, key, latest, { syncPersistentProjection: true });
     } catch (err) {
@@ -2267,141 +1722,6 @@ function getNodeSummary(node) {
     return '';
 }
 
-function isLongFieldValue(value) {
-    if (typeof value !== 'string') {
-        return false;
-    }
-    return value.length > 80 || /[\r\n]/.test(value);
-}
-
-function formatNodeFieldValueHtml(value) {
-    if (value === null || value === undefined || value === '') {
-        return '<span class="luker-node-detail-empty">—</span>';
-    }
-    if (Array.isArray(value)) {
-        if (value.length === 0) {
-            return '<span class="luker-node-detail-empty">—</span>';
-        }
-        const allScalar = value.every(item => item === null || typeof item !== 'object');
-        if (allScalar) {
-            return value
-                .map(item => `<span class="luker-node-detail-tag">${escapeHtml(String(item))}</span>`)
-                .join(' ');
-        }
-        return `<pre class="luker-node-detail-pre">${escapeHtml(JSON.stringify(value, null, 2))}</pre>`;
-    }
-    if (typeof value === 'object') {
-        return `<pre class="luker-node-detail-pre">${escapeHtml(JSON.stringify(value, null, 2))}</pre>`;
-    }
-    if (typeof value === 'boolean') {
-        return value
-            ? `<span class="luker-node-detail-bool is-true"><i class="fa-solid fa-check fa-fw"></i>${escapeHtml(i18n('Yes'))}</span>`
-            : `<span class="luker-node-detail-bool is-false"><i class="fa-solid fa-xmark fa-fw"></i>${escapeHtml(i18n('No'))}</span>`;
-    }
-    const str = String(value);
-    if (isLongFieldValue(str)) {
-        return `<div class="luker-node-detail-text">${escapeHtml(str)}</div>`;
-    }
-    return `<span class="luker-node-detail-scalar">${escapeHtml(str)}</span>`;
-}
-
-function renderNodeDetailHtml(node) {
-    if (!node || typeof node !== 'object') {
-        return '';
-    }
-    const id = String(node.id || '');
-    const title = String(node.title || node.id || '');
-    const type = String(node.type || '');
-    const level = String(node.level || '');
-    const seqFrom = node.seqFrom ?? null;
-    const seqTo = node.seqTo ?? null;
-    const parentId = String(node.parentId || '');
-    const archived = Boolean(node.archived);
-    const childrenIds = Array.isArray(node.childrenIds) ? node.childrenIds : [];
-    const semanticDepthRaw = node.semanticDepth;
-    const semanticDepth = Number.isFinite(Number(semanticDepthRaw)) ? Number(semanticDepthRaw) : null;
-    const semanticRollup = Boolean(node.semanticRollup);
-    const fields = node.fields && typeof node.fields === 'object' && !Array.isArray(node.fields) ? node.fields : {};
-
-    let seqLabel = '';
-    if (seqFrom !== null && seqFrom !== undefined && seqTo !== null && seqTo !== undefined && seqFrom !== seqTo) {
-        seqLabel = `${seqFrom}–${seqTo}`;
-    } else if (seqTo !== null && seqTo !== undefined && seqTo !== '') {
-        seqLabel = String(seqTo);
-    } else if (seqFrom !== null && seqFrom !== undefined && seqFrom !== '') {
-        seqLabel = String(seqFrom);
-    }
-
-    const metaItems = [];
-    if (parentId) {
-        metaItems.push(`<div class="luker-node-detail-meta-item"><span class="luker-node-detail-meta-key">${escapeHtml(i18n('Parent Node'))}</span><span class="luker-node-detail-meta-val">${escapeHtml(parentId)}</span></div>`);
-    }
-    if (childrenIds.length) {
-        metaItems.push(`<div class="luker-node-detail-meta-item"><span class="luker-node-detail-meta-key">${escapeHtml(i18n('Children'))}</span><span class="luker-node-detail-meta-val">${childrenIds.length}</span></div>`);
-    }
-    if (seqLabel) {
-        metaItems.push(`<div class="luker-node-detail-meta-item"><span class="luker-node-detail-meta-key">${escapeHtml(i18n('Sequence'))}</span><span class="luker-node-detail-meta-val">${escapeHtml(seqLabel)}</span></div>`);
-    }
-    if (semanticDepth !== null && semanticDepth > 0) {
-        metaItems.push(`<div class="luker-node-detail-meta-item"><span class="luker-node-detail-meta-key">${escapeHtml(i18n('Semantic Depth'))}</span><span class="luker-node-detail-meta-val">${escapeHtml(String(semanticDepth))}</span></div>`);
-    }
-    if (semanticRollup) {
-        metaItems.push(`<div class="luker-node-detail-meta-item"><span class="luker-node-detail-meta-key">${escapeHtml(i18n('Semantic Rollup'))}</span><span class="luker-node-detail-meta-val">${escapeHtml(i18n('Yes'))}</span></div>`);
-    }
-    if (archived) {
-        metaItems.push(`<div class="luker-node-detail-meta-item is-warn"><span class="luker-node-detail-meta-key">${escapeHtml(i18n('Archived'))}</span><span class="luker-node-detail-meta-val">${escapeHtml(i18n('Yes'))}</span></div>`);
-    }
-
-    const summaryText = getNodeSummary(node);
-
-    const fieldEntries = Object.entries(fields).filter(([key]) => key !== 'summary');
-    const fieldRowsHtml = fieldEntries.map(([key, value]) => {
-        const isLong = (typeof value === 'string' && isLongFieldValue(value))
-            || (Array.isArray(value) && value.some(item => item !== null && typeof item === 'object'))
-            || (value !== null && typeof value === 'object' && !Array.isArray(value));
-        return `
-<div class="luker-node-detail-row${isLong ? ' is-block' : ''}">
-    <div class="luker-node-detail-key">${escapeHtml(String(key))}</div>
-    <div class="luker-node-detail-value">${formatNodeFieldValueHtml(value)}</div>
-</div>`;
-    }).join('');
-
-    const childrenChipsHtml = childrenIds.length
-        ? childrenIds.map(c => `<span class="luker-node-detail-tag">${escapeHtml(String(c))}</span>`).join(' ')
-        : '';
-
-    return `
-<div class="luker-node-detail">
-    <div class="luker-node-detail-header">
-        <div class="luker-node-detail-title-row">
-            <span class="luker-node-detail-title">${escapeHtml(title)}</span>
-            ${type ? `<span class="luker-node-detail-badge is-type">${escapeHtml(type)}</span>` : ''}
-            ${level ? `<span class="luker-node-detail-badge is-level">${escapeHtml(level)}</span>` : ''}
-        </div>
-        <div class="luker-node-detail-id">#${escapeHtml(id)}</div>
-    </div>
-    ${summaryText ? `<div class="luker-node-detail-summary">${escapeHtml(summaryText)}</div>` : ''}
-    ${metaItems.length ? `<div class="luker-node-detail-meta">${metaItems.join('')}</div>` : ''}
-    ${fieldRowsHtml ? `
-    <div class="luker-node-detail-section">
-        <div class="luker-node-detail-section-title">${escapeHtml(i18n('Fields'))}</div>
-        <div class="luker-node-detail-rows">${fieldRowsHtml}</div>
-    </div>` : `
-    <div class="luker-node-detail-section">
-        <div class="luker-node-detail-empty-block">${escapeHtml(i18n('No fields.'))}</div>
-    </div>`}
-    ${childrenChipsHtml ? `
-    <div class="luker-node-detail-section">
-        <div class="luker-node-detail-section-title">${escapeHtml(i18n('Children'))}</div>
-        <div class="luker-node-detail-tags">${childrenChipsHtml}</div>
-    </div>` : ''}
-    <details class="luker-node-detail-raw">
-        <summary>${escapeHtml(i18n('View Raw JSON'))}</summary>
-        <pre>${escapeHtml(JSON.stringify(node, null, 2))}</pre>
-    </details>
-</div>`;
-}
-
 function setNodeSummary(node, summaryText) {
     if (!node || typeof node !== 'object') {
         return;
@@ -2511,7 +1831,7 @@ function getAssistantChatMessages(sourceOrContext) {
 function computeChatSourceStateFromMessages(messages) {
     const source = getAssistantChatMessages(messages);
     let count = 0;
-    for (const message of source) {
+    for (let i = 0; i < source.length; i += 1) {
         count += 1;
     }
     return {
@@ -2778,7 +2098,7 @@ function nextNodeId(store) {
     return `n_${store.nodeSeq}`;
 }
 
-function createNode(store, node) {
+export function createNode(store, node) {
     const id = nextNodeId(store);
     const seqToRaw = Number.isFinite(Number(node.seqTo))
         ? Number(node.seqTo)
@@ -2829,29 +2149,6 @@ function createNode(store, node) {
 
 export { createNode as _createNodeForTest };
 export { createRollupWithChildren as _createRollupWithChildrenForTest };
-
-function reparentNode(store, childId, parentId) {
-    const child = store.nodes[childId];
-    const parent = store.nodes[parentId];
-    if (!child || !parent) {
-        return;
-    }
-
-    const oldParentId = String(child.parentId || '');
-    if (oldParentId && store.nodes[oldParentId]) {
-        const oldParent = store.nodes[oldParentId];
-        oldParent.childrenIds = (oldParent.childrenIds || []).filter(id => id !== childId);
-    }
-
-    child.parentId = parentId;
-    if (!Array.isArray(parent.childrenIds)) {
-        parent.childrenIds = [];
-    }
-    if (!parent.childrenIds.includes(childId)) {
-        parent.childrenIds.push(childId);
-    }
-    addEdge(store, parentId, childId, 'contains');
-}
 
 function listNodesByLevel(store, level) {
     return Object.values(store.nodes)
@@ -2928,67 +2225,27 @@ export function archiveNode(store, oldId, replacementId = null) {
     store.edges = next;
 }
 
-function summarizeTextHeuristic(lines) {
-    return lines
-        .map(line => normalizeText(line))
-        .filter(Boolean)
-        .join('\n');
+function isRollupNode(node) {
+    return Boolean(node?.semanticRollup) || Number(node?.semanticDepth || 0) > 0;
 }
 
 function buildCompressionSummaryInstruction(baseInstruction, options = {}) {
     const base = normalizeText(baseInstruction || '');
     const defaultInstruction = 'Compress semantic nodes into concise higher-level memory while preserving stage-shifting facts.';
     const instruction = base || defaultInstruction;
+    const type = String(options?.type || '').trim() || 'semantic';
     const fanIn = Math.max(2, Math.floor(Number(options?.fanIn) || 2));
     const depth = Math.max(1, Math.floor(Number(options?.depth) || 1));
     const childDepth = depth - 1;
     const childDepthDesc = childDepth === 0
-        ? 'leaf events (direct from dialogue)'
-        : `depth-${childDepth} rollup events`;
+        ? 'leaf nodes'
+        : `depth-${childDepth} rollup summaries`;
     return [
         instruction,
         '',
-        `Compression context (HARD, from code — do not infer): rollup_depth=${depth}, children=${fanIn} (each child is a ${childDepthDesc}). Apply the depth-${depth} rules from the writing standard above. KEEP ≤ 3 hard bound applies regardless of fanIn; total chars ≤ 60 + 50 × (KEEP count).`,
-        'Never copy-paste or concatenate child summaries — re-synthesize. Do not continue story or predict future events.',
+        `Compression context (HARD, from code — do not infer): type=${type}, rollup_depth=${depth}, children=${fanIn} (each child is ${childDepthDesc}).`,
+        'Synthesize the child records into one concise summary preserving enduring facts and unresolved hooks. Never copy-paste or concatenate child records verbatim. Do not continue story or predict future events.',
     ].join('\n');
-}
-
-function getCompressionColumnNames(spec) {
-    const columns = Array.isArray(spec?.tableColumns)
-        ? spec.tableColumns.map(column => String(column || '').trim().toLowerCase()).filter(Boolean)
-        : [];
-    const deduped = Array.from(new Set(columns));
-    if (!deduped.includes('summary')) {
-        deduped.unshift('summary');
-    }
-    return deduped;
-}
-
-function normalizeWorldInfoResolverMessages(messages = []) {
-    if (!Array.isArray(messages)) {
-        return [];
-    }
-
-    return messages.map((message) => {
-        if (!message || typeof message !== 'object') {
-            return message;
-        }
-        const next = { ...message };
-        const rawRole = String(next.role || '').trim().toLowerCase();
-        if (rawRole === 'system' || rawRole === 'user' || rawRole === 'assistant') {
-            next.role = rawRole;
-        } else if (next.is_system) {
-            next.role = 'system';
-        } else if (next.is_user) {
-            next.role = 'user';
-        } else {
-            next.role = 'assistant';
-        }
-        if (next.content === undefined && Object.hasOwn(next, 'mes')) {
-            next.content = String(next.mes ?? '');
-        }
-        return next;
-    });
 }
 
 function rewriteDepthWorldInfoToAfter(payload = {}) {
@@ -3051,7 +2308,8 @@ function appendUniqueWorldInfoEntries(payload, field, incomingEntries = []) {
     return changed;
 }
 
-async function resolveMemoryGraphWorldInfo(context, settings, {
+async function resolveMemoryGraphWorldInfo(context, {
+    includeWorldInfo = true,
     worldInfoMessages = null,
     runtimeWorldInfo = null,
     forceWorldInfoResimulate = false,
@@ -3059,19 +2317,17 @@ async function resolveMemoryGraphWorldInfo(context, settings, {
     abortSignal = null,
     recallRunToken = 0,
 } = {}) {
-    const includeWorldInfoWithPreset = settings?.includeWorldInfoWithPreset !== false;
-    if (!includeWorldInfoWithPreset) {
+    if (includeWorldInfo === false) {
         return {};
     }
     if (!forceWorldInfoResimulate && hasEffectiveRuntimeWorldInfo(runtimeWorldInfo)) {
         return normalizeRuntimeWorldInfo(runtimeWorldInfo);
     }
-    const resolverMessages = normalizeWorldInfoResolverMessages(worldInfoMessages);
-    if (resolverMessages.length === 0 || typeof context?.resolveWorldInfoForMessages !== 'function') {
+    if (!Array.isArray(worldInfoMessages) || worldInfoMessages.length === 0 || typeof context?.resolveWorldInfoForMessages !== 'function') {
         return {};
     }
     throwIfRecallRunInvalid(recallRunToken, abortSignal, 'Memory recall aborted.');
-    const resolved = await context.resolveWorldInfoForMessages(resolverMessages, {
+    const resolved = await context.resolveWorldInfoForMessages(worldInfoMessages, {
         type: String(worldInfoType || 'quiet'),
         fallbackToCurrentChat: false,
         postActivationHook: rewriteDepthWorldInfoToAfter,
@@ -3129,125 +2385,61 @@ function buildRuntimeWorldInfoFromPayload(payload = null) {
     return hasEffectiveRuntimeWorldInfo(rewritten) ? rewritten : null;
 }
 
-async function summarizeTextWithLLM(context, settings, instruction, lines, abortSignal = null) {
-    const joined = summarizeTextHeuristic(lines);
-    if (!joined) {
-        return '';
-    }
-
-    try {
-        const result = await runFunctionCallTask(context, settings, {
-            systemPrompt: instruction,
-            userPrompt: joined,
-            apiPresetName: settings.extractApiPresetName || '',
-            promptPresetName: settings.extractPresetName || '',
-            functionName: 'luker_rpg_summary',
-            functionDescription: 'Return compressed memory summary text.',
-            parameters: {
-                type: 'object',
-                properties: {
-                    summary: { type: 'string' },
-                },
-                required: ['summary'],
-                additionalProperties: false,
-            },
-            abortSignal,
-            allowPreamble: true,
-        });
-        return normalizeText(result?.summary || '');
-    } catch (error) {
-        console.warn(`[${MODULE_NAME}] LLM summary failed`, error);
-        return '';
-    }
-}
-
-async function summarizeRollupFieldsWithLLM(context, settings, spec, instruction, group, abortSignal = null) {
-    const columns = getCompressionColumnNames(spec);
-    const rows = (Array.isArray(group) ? group : []).map((node) => {
-        const row = {
-            id: String(node?.id || ''),
-            title: String(node?.title || ''),
-            seq_to: String(node?.seqTo ?? ''),
-        };
-        for (const column of columns) {
-            row[column] = getTableCellValueFromNode(node, column);
-        }
-        return row;
-    });
-    if (rows.length === 0) {
-        return {};
-    }
-    const properties = {};
-    for (const column of columns) {
-        properties[column] = { type: 'string' };
-    }
-    const userPrompt = rows.map(row => JSON.stringify(row)).join('\n');
-    try {
-        const result = await runFunctionCallTask(context, settings, {
-            systemPrompt: [
-                instruction,
-                'Return only compressed rollup fields.',
-                'Keep each field concise and high-signal.',
-                'Do not continue story.',
-            ].join('\n'),
-            userPrompt,
-            apiPresetName: settings.extractApiPresetName || '',
-            promptPresetName: settings.extractPresetName || '',
-            functionName: 'luker_rpg_summary_fields',
-            functionDescription: 'Return compressed rollup fields for the higher-level memory node.',
-            parameters: {
-                type: 'object',
-                properties,
-                required: ['summary'],
-                additionalProperties: false,
-            },
-            abortSignal,
-            allowPreamble: true,
-        });
-        const out = {};
-        for (const column of columns) {
-            const normalized = normalizeText(result?.[column] ?? '');
-            if (normalized) {
-                out[column] = normalized;
+async function summarizeRollupWithLLM(context, settings, spec, instruction, group, abortSignal = null) {
+    const leafColumns = Array.from(new Set(
+        (Array.isArray(spec?.tableColumns) ? spec.tableColumns : [])
+            .map(column => String(column || '').trim())
+            .filter(Boolean),
+    ));
+    const rows = (Array.isArray(group) ? group : [])
+        .filter(Boolean)
+        .map((node) => {
+            const row = {
+                id: String(node?.id || ''),
+                title: String(node?.title || ''),
+                seq_to: String(node?.seqTo ?? ''),
+            };
+            if (isRollupNode(node)) {
+                row.summary = getNodeSummary(node);
+            } else {
+                const columns = leafColumns.length > 0
+                    ? leafColumns
+                    : Object.keys(node?.fields && typeof node.fields === 'object' && !Array.isArray(node.fields) ? node.fields : {});
+                for (const column of columns) {
+                    row[column] = getTableCellValueFromNode(node, column);
+                }
             }
-        }
-        return out;
-    } catch (error) {
-        console.warn(`[${MODULE_NAME}] LLM rollup fields failed`, error);
-        return {};
+            return row;
+        });
+    if (rows.length === 0) {
+        throw new Error('summarizeRollupWithLLM requires non-empty group.');
     }
-}
 
-function isAbortSignalLike(value) {
-    return Boolean(value && typeof value === 'object' && 'aborted' in value);
-}
-
-function isAbortError(error, abortSignal = null) {
-    if (isAbortSignalLike(abortSignal) && abortSignal.aborted) {
-        return true;
-    }
-    const name = String(error?.name || '').toLowerCase();
-    if (name === 'aborterror') {
-        return true;
-    }
-    const message = String(error?.message || error || '').toLowerCase();
-    return message.includes('aborted') || message.includes('abort');
-}
-
-function createAbortError(message = 'Operation aborted.') {
-    try {
-        return new DOMException(String(message || 'Operation aborted.'), 'AbortError');
-    } catch {
-        const error = new Error(String(message || 'Operation aborted.'));
-        error.name = 'AbortError';
-        return error;
-    }
-}
-
-function throwIfAborted(abortSignal, message = 'Operation aborted.') {
-    if (isAbortSignalLike(abortSignal) && abortSignal.aborted) {
-        throw createAbortError(message);
-    }
+    const userPrompt = rows.map(row => JSON.stringify(row)).join('\n');
+    const result = await runFunctionCallTask(context, settings, {
+        systemPrompt: [
+            instruction,
+            'Return one concise synthesized summary via luker_rpg_summary.',
+            'Do not continue story.',
+        ].join('\n'),
+        userPrompt,
+        apiPresetName: settings.extractApiPresetName || '',
+        promptPresetName: settings.extractPresetName || '',
+        functionName: 'luker_rpg_summary',
+        functionDescription: 'Return compressed memory summary text for the higher-level rollup node.',
+        parameters: {
+            type: 'object',
+            properties: {
+                summary: { type: 'string' },
+            },
+            required: ['summary'],
+            additionalProperties: false,
+        },
+        abortSignal,
+        allowPreamble: true,
+        validateArgs: (args) => (normalizeText(args?.summary || '') ? '' : 'Compression summary must be a non-empty string.'),
+    });
+    return normalizeText(result.summary);
 }
 
 function throwIfRecallRunInvalid(runToken, abortSignal, message = 'Memory recall aborted.') {
@@ -3256,76 +2448,6 @@ function throwIfRecallRunInvalid(runToken, abortSignal, message = 'Memory recall
     if (Number.isFinite(normalizedRunToken) && normalizedRunToken > 0 && normalizedRunToken !== activeRecallRunToken) {
         throw createAbortError(message);
     }
-}
-
-function linkAbortSignals(...signals) {
-    const validSignals = signals.filter(isAbortSignalLike);
-    if (validSignals.length === 0) {
-        return { signal: null, cleanup: () => {} };
-    }
-    if (validSignals.length === 1) {
-        return { signal: validSignals[0], cleanup: () => {} };
-    }
-
-    const controller = new AbortController();
-    const onAbort = () => {
-        if (!controller.signal.aborted) {
-            controller.abort();
-        }
-    };
-
-    for (const signal of validSignals) {
-        if (signal.aborted) {
-            onAbort();
-            break;
-        }
-        signal.addEventListener('abort', onAbort, { once: true });
-    }
-
-    return {
-        signal: controller.signal,
-        cleanup: () => {
-            for (const signal of validSignals) {
-                signal.removeEventListener('abort', onAbort);
-            }
-        },
-    };
-}
-
-function createLinkedAbortController(...signals) {
-    const validSignals = signals.filter(isAbortSignalLike);
-    const controller = new AbortController();
-    if (validSignals.length === 0) {
-        return {
-            controller,
-            signal: controller.signal,
-            cleanup: () => {},
-        };
-    }
-
-    const onAbort = () => {
-        if (!controller.signal.aborted) {
-            controller.abort();
-        }
-    };
-
-    for (const signal of validSignals) {
-        if (signal.aborted) {
-            onAbort();
-            break;
-        }
-        signal.addEventListener('abort', onAbort, { once: true });
-    }
-
-    return {
-        controller,
-        signal: controller.signal,
-        cleanup: () => {
-            for (const signal of validSignals) {
-                signal.removeEventListener('abort', onAbort);
-            }
-        },
-    };
 }
 
 function registerActiveRecallRequest(runToken, controller) {
@@ -3389,30 +2511,35 @@ async function abortActiveRecallRequests(runToken, timeoutMs = 400) {
     ]);
 }
 
-const _rpmTimestamps = [];
-
-async function waitForRpmSlot(settings, abortSignal = null) {
-    const limit = Math.max(0, Math.floor(Number(settings?.rpmLimit) || 0));
-    if (limit <= 0) return;
-    const windowMs = 60_000;
-    const pollMs = 200;
-    while (true) {
-        if (isAbortSignalLike(abortSignal) && abortSignal.aborted) return;
-        const now = Date.now();
-        while (_rpmTimestamps.length > 0 && _rpmTimestamps[0] <= now - windowMs) {
-            _rpmTimestamps.shift();
-        }
-        if (_rpmTimestamps.length < limit) {
-            _rpmTimestamps.push(now);
-            return;
-        }
-        const waitUntil = _rpmTimestamps[0] + windowMs;
-        const delay = Math.min(pollMs, Math.max(10, waitUntil - now));
-        await new Promise(resolve => setTimeout(resolve, delay));
+// Recall-scoped request wrapper. Checks the recall run token before and
+// after `run`, and registers a controller in the active-recall registry so
+// abortActiveRecallRequests (user Stop, runtime stop, a newer recall start)
+// cancels the in-flight request even while the caller's own signal is
+// still live. A failure that lands after the token went stale surfaces as
+// an abort, so callers skip their fallback path.
+async function runRecallScoped(recallRunToken, abortSignal, run) {
+    throwIfRecallRunInvalid(recallRunToken, abortSignal, 'Memory recall aborted.');
+    const requestController = new AbortController();
+    const linked = linkAbortSignals(abortSignal, requestController.signal);
+    const activeRequestState = registerActiveRecallRequest(recallRunToken, requestController);
+    try {
+        const result = await run(linked.signal);
+        throwIfRecallRunInvalid(recallRunToken, abortSignal, 'Memory recall aborted.');
+        return result;
+    } catch (error) {
+        throwIfRecallRunInvalid(recallRunToken, abortSignal, 'Memory recall aborted.');
+        throw error;
+    } finally {
+        finishActiveRecallRequest(activeRequestState);
+        linked.cleanup();
     }
 }
 
-async function requestSingleFunctionCallWithRetry(context, settings, {
+// Single-function request on the shared runner. The function is forced
+// (tool_choice + requiredFunctionName) unless the caller allows a preamble.
+// Requests count against memory-graph's own RPM window and render macros
+// in the task messages, as memory-graph requests always have.
+async function requestMgFunctionCall(context, settings, {
     taskMessages = [],
     runtimeWorldInfo = null,
     apiPresetName = '',
@@ -3424,19 +2551,12 @@ async function requestSingleFunctionCallWithRetry(context, settings, {
     recallRunToken = 0,
     allowPreamble = false,
     retriesOverride = null,
+    validateArgs = null,
 } = {}) {
     const fnName = String(functionName || '').trim();
     if (!fnName) {
         throw new Error('Function name is required.');
     }
-    if (!context || typeof context.generateTask !== 'function') {
-        throw new Error('context.generateTask is unavailable.');
-    }
-
-    const retriesSource = retriesOverride === null || retriesOverride === undefined
-        ? Number(settings?.toolCallRetryMax)
-        : Number(retriesOverride);
-    const retries = Math.max(0, Math.min(10, Math.floor(retriesSource || 0)));
     const tools = [{
         type: 'function',
         function: {
@@ -3445,152 +2565,24 @@ async function requestSingleFunctionCallWithRetry(context, settings, {
             parameters: parameters && typeof parameters === 'object' ? parameters : { type: 'object', additionalProperties: true },
         },
     }];
-    const toolChoice = allowPreamble
-        ? 'auto'
-        : { type: 'function', function: { name: fnName } };
-    const functionCallOptions = {
-        protocolStyle: TOOL_PROTOCOL_STYLE.JSON_SCHEMA,
-    };
-    if (!allowPreamble) {
-        functionCallOptions.requiredFunctionName = fnName;
-    }
-    let lastError = null;
-    for (let attempt = 0; attempt <= retries; attempt++) {
-        const requestController = createLinkedAbortController(isAbortSignalLike(abortSignal) ? abortSignal : null);
-        const activeRequestState = registerActiveRecallRequest(recallRunToken, requestController.controller);
-        try {
-            throwIfRecallRunInvalid(recallRunToken, abortSignal, 'Memory recall aborted.');
-            await waitForRpmSlot(settings, abortSignal);
-            const generateTaskOpts = {
-                taskMessages,
-                includeCharacterCard: true,
-                worldInfoSource: 'none',
-                runtimeWorldInfo,
-                apiPresetName: String(apiPresetName || '').trim(),
-                llmPresetName: String(llmPresetName || '').trim(),
-                tools,
-                toolChoice,
-                functionCallMode: 'auto',
-                functionCallOptions,
-                abortSignal: requestController.signal,
-            };
-            const result = await context.generateTask(generateTaskOpts);
-            throwIfRecallRunInvalid(recallRunToken, abortSignal, 'Memory recall aborted.');
-            const rawCalls = Array.isArray(result?.toolCalls) ? result.toolCalls : [];
-            const normalizedCalls = rawCalls.map(call => ({
-                name: String(call?.name || ''),
-                args: call?.args && typeof call.args === 'object' ? call.args : {},
-                raw: call?.raw || null,
-            }));
-            const filteredCalls = normalizedCalls.filter(call => call.name === fnName);
-            const validationError = validateParsedToolCalls(filteredCalls, tools);
-            if (validationError) {
-                throw new Error(validationError);
-            }
-            const matched = filteredCalls.find(call => call.name === fnName);
-            if (!matched) {
-                throw new Error(`Model returned tool call, but not '${fnName}'.`);
-            }
-            return matched.args;
-        } catch (error) {
-            if (isAbortError(error, abortSignal)) {
-                throw error;
-            }
-            throwIfRecallRunInvalid(recallRunToken, abortSignal, 'Memory recall aborted.');
-            lastError = error;
-            if (attempt >= retries) {
-                throw error;
-            }
-            console.warn(`[${MODULE_NAME}] Tool call '${fnName}' failed. Retrying (${attempt + 1}/${retries})...`, error);
-        } finally {
-            finishActiveRecallRequest(activeRequestState);
-            requestController.cleanup();
-        }
-    }
-
-    throw lastError || new Error(`Tool call '${fnName}' failed.`);
-}
-
-async function requestToolCallsWithRetry(context, settings, {
-    taskMessages = [],
-    runtimeWorldInfo = null,
-    apiPresetName = '',
-    llmPresetName = '',
-    tools = [],
-    allowedNames = null,
-    retriesOverride = null,
-    abortSignal = null,
-    recallRunToken = 0,
-} = {}) {
-    if (!Array.isArray(tools) || tools.length === 0) {
-        throw new Error('Tools are required.');
-    }
-    if (!context || typeof context.generateTask !== 'function') {
-        throw new Error('context.generateTask is unavailable.');
-    }
-
-    const retriesSource = retriesOverride === null || retriesOverride === undefined
-        ? Number(settings?.toolCallRetryMax)
-        : Number(retriesOverride);
-    const retries = Math.max(0, Math.min(10, Math.floor(retriesSource || 0)));
-    const allowedSet = Array.isArray(allowedNames)
-        ? new Set(allowedNames.map(name => String(name || '').trim()).filter(Boolean))
-        : (allowedNames instanceof Set ? allowedNames : null);
-    let lastError = null;
-    for (let attempt = 0; attempt <= retries; attempt++) {
-        const requestController = createLinkedAbortController(isAbortSignalLike(abortSignal) ? abortSignal : null);
-        const activeRequestState = registerActiveRecallRequest(recallRunToken, requestController.controller);
-        try {
-            throwIfRecallRunInvalid(recallRunToken, abortSignal, 'Memory recall aborted.');
-            await waitForRpmSlot(settings, abortSignal);
-            const generateTaskOpts = {
-                taskMessages,
-                includeCharacterCard: true,
-                worldInfoSource: 'none',
-                runtimeWorldInfo,
-                apiPresetName: String(apiPresetName || '').trim(),
-                llmPresetName: String(llmPresetName || '').trim(),
-                tools,
-                toolChoice: 'auto',
-                functionCallMode: 'auto',
-                functionCallOptions: {
-                    protocolStyle: TOOL_PROTOCOL_STYLE.JSON_SCHEMA,
-                },
-                abortSignal: requestController.signal,
-            };
-            const result = await context.generateTask(generateTaskOpts);
-            throwIfRecallRunInvalid(recallRunToken, abortSignal, 'Memory recall aborted.');
-            const rawCalls = Array.isArray(result?.toolCalls) ? result.toolCalls : [];
-            const normalizedCalls = rawCalls.map(call => ({
-                name: String(call?.name || ''),
-                args: call?.args && typeof call.args === 'object' ? call.args : {},
-                raw: call?.raw || null,
-            }));
-            const filteredCalls = allowedSet && allowedSet.size > 0
-                ? normalizedCalls.filter(call => allowedSet.has(call.name))
-                : normalizedCalls;
-            const validationError = validateParsedToolCalls(filteredCalls, tools);
-            if (validationError) {
-                throw new Error(validationError);
-            }
-            return filteredCalls;
-        } catch (error) {
-            if (isAbortError(error, abortSignal)) {
-                throw error;
-            }
-            throwIfRecallRunInvalid(recallRunToken, abortSignal, 'Memory recall aborted.');
-            lastError = error;
-            if (attempt >= retries) {
-                throw error;
-            }
-            console.warn(`[${MODULE_NAME}] Multi tool call request failed. Retrying (${attempt + 1}/${retries})...`, error);
-        } finally {
-            finishActiveRecallRequest(activeRequestState);
-            requestController.cleanup();
-        }
-    }
-
-    throw lastError || new Error('Multi tool call request failed.');
+    const calls = await runRecallScoped(recallRunToken, abortSignal, signal => requestToolCallsWithRetry(context, settings, {
+        taskMessages,
+        runtimeWorldInfo,
+        apiPresetName: String(apiPresetName || '').trim(),
+        llmPresetName: String(llmPresetName || '').trim(),
+        tools,
+        allowedNames: [fnName],
+        retriesOverride,
+        toolChoice: allowPreamble ? 'auto' : { type: 'function', function: { name: fnName } },
+        requiredFunctionName: allowPreamble ? '' : fnName,
+        validateArgs,
+        substituteMacros: true,
+        rpmBucket: MODULE_NAME,
+        logLabel: `${MODULE_NAME}:${fnName}`,
+        abortSignal: signal,
+        onRetry: ({ attemptIndex, maxRetries }) => notifyExtractionRetry('request', attemptIndex, maxRetries),
+    }));
+    return calls[0].args;
 }
 
 async function runFunctionCallTask(context, settings, {
@@ -3598,7 +2590,7 @@ async function runFunctionCallTask(context, settings, {
     userPrompt = '',
     // Optional pre-assembled taskMessages. When provided, systemPrompt /
     // userPrompt are ignored and the array is threaded through to
-    // requestSingleFunctionCallWithRetry verbatim. Callers that need
+    // requestMgFunctionCall verbatim. Callers that need
     // role-alternating chat between the system prefix and the tail user
     // task (extraction / recall route / recall finalize) construct this
     // themselves so per-turn plugin-lane regex applies at real chat depth
@@ -3607,6 +2599,7 @@ async function runFunctionCallTask(context, settings, {
     taskMessages: taskMessagesOverride = null,
     promptPresetName = '',
     apiPresetName = '',
+    includeWorldInfo = false,
     worldInfoMessages = null,
     runtimeWorldInfo = null,
     forceWorldInfoResimulate = false,
@@ -3617,6 +2610,7 @@ async function runFunctionCallTask(context, settings, {
     abortSignal = null,
     recallRunToken = 0,
     allowPreamble = false,
+    validateArgs = null,
 } = {}) {
     const fnName = String(functionName || '').trim();
     if (!fnName) {
@@ -3624,7 +2618,8 @@ async function runFunctionCallTask(context, settings, {
     }
     throwIfRecallRunInvalid(recallRunToken, abortSignal, 'Memory recall aborted.');
 
-    const resolvedWorldInfo = await resolveMemoryGraphWorldInfo(context, settings, {
+    const resolvedWorldInfo = await resolveMemoryGraphWorldInfo(context, {
+        includeWorldInfo,
         worldInfoMessages,
         runtimeWorldInfo,
         forceWorldInfoResimulate,
@@ -3641,7 +2636,7 @@ async function runFunctionCallTask(context, settings, {
             { role: 'user', content: String(userPrompt || '').trim() },
         ];
 
-    return await requestSingleFunctionCallWithRetry(context, settings, {
+    return await requestMgFunctionCall(context, settings, {
         taskMessages,
         runtimeWorldInfo: resolvedWorldInfo,
         apiPresetName: String(apiPresetName || '').trim(),
@@ -3652,6 +2647,7 @@ async function runFunctionCallTask(context, settings, {
         abortSignal,
         recallRunToken,
         allowPreamble,
+        validateArgs,
     });
 }
 
@@ -3676,13 +2672,16 @@ function buildDynamicToolDescription(spec = {}, mode = 'create') {
     const primaryKeyColumns = Array.isArray(spec?.primaryKeyColumns)
         ? spec.primaryKeyColumns.map(field => String(field || '').trim()).filter(Boolean)
         : [];
-    const forceUpdate = Boolean(spec?.forceUpdate);
     const latestOnly = Boolean(spec?.latestOnly);
     const normalizedMode = String(mode || 'create').trim().toLowerCase();
     const chunks = [];
     if (normalizedMode === 'edit') {
         chunks.push(`Edit semantic node for type "${typeId}" (table "${tableName || typeId}") by node_id.`);
-        chunks.push('Provide only changed fields in set_fields. Existing fields not mentioned will stay unchanged.');
+        if (fields.includes('title')) {
+            chunks.push('Use top-level title to rename; provide other changed fields in set_fields. Existing fields not mentioned will stay unchanged.');
+        } else {
+            chunks.push('Provide only changed fields in set_fields. Existing fields not mentioned will stay unchanged.');
+        }
     } else {
         chunks.push(`Create semantic node for type "${typeId}" (table "${tableName || typeId}").`);
         chunks.push('Use this tool only for creating new nodes.');
@@ -3710,28 +2709,20 @@ function buildDynamicToolDescription(spec = {}, mode = 'create') {
     if (fields.includes('aliases')) {
         chunks.push('Alias normalization: put nicknames, titles, English names, translated names, short names, and alternative spellings in aliases only. Separate multiple aliases with commas or semicolons.');
     }
-    if (typeId === 'event' && fields.includes('summary')) {
-        chunks.push('Event summary time rule: summary must begin with "时间：<time>；" using an explicit full in-world date/time or date span.');
-        chunks.push('Event summary time inference: if source lacks a concrete timestamp, infer or invent one plausible continuity-consistent full time instead of placeholders.');
-        chunks.push('Event summary time ban: never use x年x月x日, 某年某月某日, 未知时间, 待定时间, or similar placeholders.');
-    }
     if (latestOnly && primaryKeyColumns.length > 0) {
         chunks.push(`Dedup rule: before create, inspect graph_data.nodes and prefer edit over create when an existing node plausibly matches by primary-key overlap (${primaryKeyColumns.join(', ')}).`);
     }
     if (normalizedMode === 'create') {
         chunks.push(`Link relation vocabulary: when adding links, only use canonical relation types ${CANONICAL_EXTRACT_RELATION_TYPES_TEXT}. Reuse existing canonical labels instead of inventing synonyms or bilingual variants.`);
     }
-    chunks.push(`Force update each extraction batch: ${forceUpdate ? 'yes' : 'no'}`);
     return chunks.join(' ');
 }
 
-export { buildDynamicExtractTools };
-
-function buildDynamicExtractTools(schema = [], options = {}) {
+export function buildDynamicExtractTools(schema = [], options = {}) {
     const tools = [];
     const specByToolName = new Map();
     const usedNames = new Set();
-    const allowEditDelete = options?.allowEditDelete !== false;
+    const allowLinks = options?.allowLinks !== false;
     const activeTypes = options?.activeTypes instanceof Set ? options.activeTypes : null;
 
     for (const rawSpec of Array.isArray(schema) ? schema : []) {
@@ -3756,7 +2747,7 @@ function buildDynamicExtractTools(schema = [], options = {}) {
         }
         usedNames.add(createToolName);
         let editToolName = '';
-        if (isEditableType && allowEditDelete) {
+        if (isEditableType) {
             editToolName = `${baseName}_edit`;
             suffix = 2;
             while (usedNames.has(editToolName)) {
@@ -3766,7 +2757,7 @@ function buildDynamicExtractTools(schema = [], options = {}) {
             usedNames.add(editToolName);
         }
         let deleteToolName = '';
-        if (isEditableType && allowEditDelete) {
+        if (isEditableType) {
             deleteToolName = `${baseName}_delete`;
             suffix = 2;
             while (usedNames.has(deleteToolName)) {
@@ -3793,22 +2784,29 @@ function buildDynamicExtractTools(schema = [], options = {}) {
         );
         const fieldSet = new Set(filteredFields);
         const createProperties = {
-            ref: { type: 'string' },
-            no_link_reason: { type: 'string' },
-            links: {
+            ref: {
+                type: 'string',
+                description: allowLinks
+                    ? 'Optional ref for this new node; links in the same response target it by this value. When referencing an existing node, use only an id that appears in graph_data.nodes.'
+                    : 'Optional ref for this new node. When referencing an existing node, use only an id that appears in graph_data.nodes.',
+            },
+        };
+        if (allowLinks) {
+            createProperties.no_link_reason = { type: 'string' };
+            createProperties.links = {
                 type: 'array',
                 items: {
                     type: 'object',
                     properties: {
-                        target_ref: { type: 'string', description: 'Optional. Use either target_ref or target_node_id.' },
-                        target_node_id: { type: 'string', description: 'Optional. Use either target_node_id or target_ref.' },
+                        target_ref: { type: 'string', description: 'Optional. Use either target_ref or target_node_id. When referencing an existing node, use only an id that appears in graph_data.nodes.' },
+                        target_node_id: { type: 'string', description: 'Optional. Use either target_node_id or target_ref. When referencing an existing node, use only an id that appears in graph_data.nodes.' },
                         relation: { type: 'string', description: `Canonical relation type only. Allowed values: ${CANONICAL_EXTRACT_RELATION_TYPES_TEXT}.` },
-                        direction: { type: 'string', enum: ['outgoing', 'incoming', 'bidirectional'] },
+                        direction: { type: 'string', enum: ['outgoing', 'incoming', 'bidirectional'], description: 'Edge direction relative to source. Default: \'outgoing\' (source→target). Symmetric relations (allied_with, hostile_to, family_of, partner_of, related) always collapse into one canonical edge.' },
                     },
                     additionalProperties: false,
                 },
-            },
-        };
+            };
+        }
         if (fieldSet.has('title')) {
             createProperties.title = { type: 'string' };
         }
@@ -3818,14 +2816,15 @@ function buildDynamicExtractTools(schema = [], options = {}) {
             }
             createProperties[field] = { type: 'string' };
         }
+        const nonTitleFields = filteredFields.filter(field => field !== 'title');
         const editFieldProperties = {};
-        for (const field of fieldSet) {
+        for (const field of nonTitleFields) {
             editFieldProperties[field] = { type: 'string' };
         }
 
         const createRequiredColumns = filteredRequiredColumns
             .filter(field => fieldSet.has(field) || field === 'title');
-        if (typeId === 'event' && !createRequiredColumns.includes('links')) {
+        if (allowLinks && typeId === 'event' && !createRequiredColumns.includes('links')) {
             createRequiredColumns.push('links');
         }
 
@@ -3848,7 +2847,26 @@ function buildDynamicExtractTools(schema = [], options = {}) {
                 },
             },
         });
-        if (isEditableType && allowEditDelete) {
+        if (isEditableType) {
+            const editProperties = {
+                node_id: { type: 'string', description: 'When referencing an existing node, use only an id that appears in graph_data.nodes.' },
+                title: { type: 'string' },
+            };
+            if (nonTitleFields.length > 0) {
+                editProperties.set_fields = {
+                    type: 'object',
+                    properties: editFieldProperties,
+                    additionalProperties: false,
+                };
+                editProperties.clear_fields = {
+                    type: 'array',
+                    items: {
+                        type: 'string',
+                        enum: nonTitleFields,
+                    },
+                };
+            }
+            editProperties.reason = { type: 'string' };
             tools.push({
                 type: 'function',
                 function: {
@@ -3862,30 +2880,14 @@ function buildDynamicExtractTools(schema = [], options = {}) {
                     }, 'edit'),
                     parameters: {
                         type: 'object',
-                        properties: {
-                            node_id: { type: 'string' },
-                            title: { type: 'string' },
-                            set_fields: {
-                                type: 'object',
-                                properties: editFieldProperties,
-                                additionalProperties: false,
-                            },
-                            clear_fields: {
-                                type: 'array',
-                                items: {
-                                    type: 'string',
-                                    enum: filteredFields,
-                                },
-                            },
-                            reason: { type: 'string' },
-                        },
+                        properties: editProperties,
                         required: ['node_id'],
                         additionalProperties: false,
                     },
                 },
             });
         }
-        if (isEditableType && allowEditDelete) {
+        if (isEditableType) {
             tools.push({
                 type: 'function',
                 function: {
@@ -3894,7 +2896,7 @@ function buildDynamicExtractTools(schema = [], options = {}) {
                     parameters: {
                         type: 'object',
                         properties: {
-                            node_id: { type: 'string' },
+                            node_id: { type: 'string', description: 'When referencing an existing node, use only an id that appears in graph_data.nodes.' },
                             reason: { type: 'string' },
                         },
                         required: ['node_id'],
@@ -3911,7 +2913,7 @@ function buildDynamicExtractTools(schema = [], options = {}) {
             columnHints: filteredColumnHints,
             op: 'create',
         });
-        if (isEditableType && allowEditDelete) {
+        if (isEditableType) {
             specByToolName.set(editToolName, {
                 ...spec,
                 id: typeId,
@@ -3921,7 +2923,7 @@ function buildDynamicExtractTools(schema = [], options = {}) {
                 op: 'edit',
             });
         }
-        if (isEditableType && allowEditDelete) {
+        if (isEditableType) {
             specByToolName.set(deleteToolName, {
                 ...spec,
                 id: typeId,
@@ -3933,76 +2935,78 @@ function buildDynamicExtractTools(schema = [], options = {}) {
         }
     }
 
-    const linkUpsertToolName = 'luker_rpg_extract_link_upsert';
-    tools.push({
-        type: 'function',
-        function: {
-            name: linkUpsertToolName,
-            description: `Upsert relation edges between semantic nodes. Use this when only links change. Only use canonical relation types: ${CANONICAL_EXTRACT_RELATION_TYPES_TEXT}. Reuse existing canonical labels instead of inventing synonyms or bilingual variants.`,
-            parameters: {
-                type: 'object',
-                properties: {
-                    source_ref: { type: 'string', description: 'Optional. Use either source_ref or source_node_id.' },
-                    source_node_id: { type: 'string', description: 'Optional. Use either source_node_id or source_ref.' },
-                    links: {
-                        type: 'array',
-                        items: {
-                            type: 'object',
-                            properties: {
-                                target_ref: { type: 'string', description: 'Optional. Use either target_ref or target_node_id.' },
-                                target_node_id: { type: 'string', description: 'Optional. Use either target_node_id or target_ref.' },
-                                relation: { type: 'string', description: `Canonical relation type only. Allowed values: ${CANONICAL_EXTRACT_RELATION_TYPES_TEXT}.` },
-                                direction: { type: 'string', enum: ['outgoing', 'incoming', 'bidirectional'] },
+    if (allowLinks) {
+        const linkUpsertToolName = 'luker_rpg_extract_link_upsert';
+        tools.push({
+            type: 'function',
+            function: {
+                name: linkUpsertToolName,
+                description: `Upsert relation edges between semantic nodes. Use this when only links change. Only use canonical relation types: ${CANONICAL_EXTRACT_RELATION_TYPES_TEXT}. Reuse existing canonical labels instead of inventing synonyms or bilingual variants.`,
+                parameters: {
+                    type: 'object',
+                    properties: {
+                        source_ref: { type: 'string', description: 'Optional. Use either source_ref or source_node_id. When referencing an existing node, use only an id that appears in graph_data.nodes.' },
+                        source_node_id: { type: 'string', description: 'Optional. Use either source_node_id or source_ref. When referencing an existing node, use only an id that appears in graph_data.nodes.' },
+                        links: {
+                            type: 'array',
+                            items: {
+                                type: 'object',
+                                properties: {
+                                    target_ref: { type: 'string', description: 'Optional. Use either target_ref or target_node_id. When referencing an existing node, use only an id that appears in graph_data.nodes.' },
+                                    target_node_id: { type: 'string', description: 'Optional. Use either target_node_id or target_ref. When referencing an existing node, use only an id that appears in graph_data.nodes.' },
+                                    relation: { type: 'string', description: `Canonical relation type only. Allowed values: ${CANONICAL_EXTRACT_RELATION_TYPES_TEXT}.` },
+                                    direction: { type: 'string', enum: ['outgoing', 'incoming', 'bidirectional'], description: 'Edge direction relative to source. Default: \'outgoing\' (source→target). Symmetric relations (allied_with, hostile_to, family_of, partner_of, related) always collapse into one canonical edge.' },
+                                },
+                                additionalProperties: false,
                             },
-                            additionalProperties: false,
                         },
                     },
+                    required: ['links'],
+                    additionalProperties: false,
                 },
-                required: ['links'],
-                additionalProperties: false,
             },
-        },
-    });
-    specByToolName.set(linkUpsertToolName, {
-        id: 'link',
-        tableName: 'link',
-        tableColumns: [],
-        requiredColumns: [],
-        columnHints: {},
-        editable: true,
-        op: 'link_upsert',
-        toolName: linkUpsertToolName,
-    });
+        });
+        specByToolName.set(linkUpsertToolName, {
+            id: 'link',
+            tableName: 'link',
+            tableColumns: [],
+            requiredColumns: [],
+            columnHints: {},
+            editable: true,
+            op: 'link_upsert',
+            toolName: linkUpsertToolName,
+        });
 
-    const linkDeleteToolName = 'luker_rpg_extract_link_delete';
-    tools.push({
-        type: 'function',
-        function: {
-            name: linkDeleteToolName,
-            description: `Delete a relation edge between two semantic nodes. Use when a relationship is no longer in effect (dissolved, broken, repaid, revoked). Composite states like partner_of + deceiving stay valid — do NOT delete to "replace" with another relation. Direction: 'outgoing' deletes from→to only; 'incoming' deletes to→from only; 'bidirectional' (default) deletes both. Only use canonical relation types: ${CANONICAL_EXTRACT_RELATION_TYPES_TEXT}.`,
-            parameters: {
-                type: 'object',
-                properties: {
-                    source_node_id: { type: 'string', description: 'Existing node id (one endpoint of the edge).' },
-                    target_node_id: { type: 'string', description: 'Existing node id (the other endpoint).' },
-                    relation: { type: 'string', description: `Canonical relation type only. Allowed values: ${CANONICAL_EXTRACT_RELATION_TYPES_TEXT}.` },
-                    direction: { type: 'string', enum: ['outgoing', 'incoming', 'bidirectional'] },
+        const linkDeleteToolName = 'luker_rpg_extract_link_delete';
+        tools.push({
+            type: 'function',
+            function: {
+                name: linkDeleteToolName,
+                description: `Delete a relation edge between two semantic nodes. Use when a relationship is no longer in effect (dissolved, broken, repaid, revoked). Composite states like partner_of + deceiving stay valid — do NOT delete to "replace" with another relation. Direction: 'outgoing' deletes from→to only; 'incoming' deletes to→from only; 'bidirectional' (default) deletes both. Only use canonical relation types: ${CANONICAL_EXTRACT_RELATION_TYPES_TEXT}.`,
+                parameters: {
+                    type: 'object',
+                    properties: {
+                        source_node_id: { type: 'string', description: 'Existing node id (one endpoint of the edge). When referencing an existing node, use only an id that appears in graph_data.nodes.' },
+                        target_node_id: { type: 'string', description: 'Existing node id (the other endpoint). When referencing an existing node, use only an id that appears in graph_data.nodes.' },
+                        relation: { type: 'string', description: `Canonical relation type only. Allowed values: ${CANONICAL_EXTRACT_RELATION_TYPES_TEXT}.` },
+                        direction: { type: 'string', enum: ['outgoing', 'incoming', 'bidirectional'] },
+                    },
+                    required: ['source_node_id', 'target_node_id', 'relation'],
+                    additionalProperties: false,
                 },
-                required: ['source_node_id', 'target_node_id', 'relation'],
-                additionalProperties: false,
             },
-        },
-    });
-    specByToolName.set(linkDeleteToolName, {
-        id: 'link',
-        tableName: 'link',
-        tableColumns: [],
-        requiredColumns: [],
-        columnHints: {},
-        editable: true,
-        op: 'link_delete',
-        toolName: linkDeleteToolName,
-    });
+        });
+        specByToolName.set(linkDeleteToolName, {
+            id: 'link',
+            tableName: 'link',
+            tableColumns: [],
+            requiredColumns: [],
+            columnHints: {},
+            editable: true,
+            op: 'link_delete',
+            toolName: linkDeleteToolName,
+        });
+    }
 
     tools.push({
         type: 'function',
@@ -4036,10 +3040,10 @@ function normalizeExtractLinks(rawLinks) {
             continue;
         }
         const relation = normalizeText(link?.relation || 'related') || 'related';
-        const directionRaw = String(link?.direction || 'bidirectional').toLowerCase();
+        const directionRaw = String(link?.direction || 'outgoing').toLowerCase();
         const direction = ['outgoing', 'incoming', 'bidirectional'].includes(directionRaw)
             ? directionRaw
-            : 'bidirectional';
+            : 'outgoing';
         normalized.push({
             targetRef,
             targetNodeId,
@@ -4353,18 +3357,30 @@ export function buildGraphNodeHints(store, schema, limit = 0, options = {}) {
         if (rows.length >= safeLimit) {
             break;
         }
-        const type = String(node?.type || '').trim().toLowerCase();
-        const spec = schemaMap.get(type);
-        rows.push({
-            ...buildLlmFriendlyNodeProjection(node, spec),
-            type,
-            semantic_depth: Number(node?.semanticDepth ?? node?.metadata?.semantic_depth ?? 0),
-            parent_id: String(node?.parentId || ''),
-            child_count: Array.isArray(node?.childrenIds) ? node.childrenIds.length : 0,
-            editable: Boolean(spec?.editable),
-        });
+        rows.push(buildGraphNodeRow(node, schemaMap));
     }
     return rows;
+}
+
+/**
+ * Project one semantic node into a `graph_data.nodes` row. Shared by
+ * `buildGraphNodeHints` and the round node list so both carry the same shape.
+ *
+ * @param {object} node
+ * @param {Map<string, object>} schemaMap type id (lowercase) → schema entry
+ * @returns {object}
+ */
+function buildGraphNodeRow(node, schemaMap) {
+    const type = String(node?.type || '').trim().toLowerCase();
+    const spec = schemaMap.get(type);
+    return {
+        ...buildLlmFriendlyNodeProjection(node, spec),
+        type,
+        semantic_depth: Number(node?.semanticDepth ?? node?.metadata?.semantic_depth ?? 0),
+        parent_id: String(node?.parentId || ''),
+        child_count: Array.isArray(node?.childrenIds) ? node.childrenIds.length : 0,
+        editable: isRollupNode(node) ? false : Boolean(spec?.editable),
+    };
 }
 
 function buildJsonXmlSection(tag, value) {
@@ -4378,16 +3394,6 @@ function buildJsonXmlSection(tag, value) {
     ].join('\n');
 }
 
-function buildRawXmlTag(tag, value, indent = '    ') {
-    const safeTag = String(tag || '').trim() || 'value';
-    const body = String(value ?? '');
-    return [
-        `${indent}<${safeTag}>`,
-        `${indent}  ${body}`,
-        `${indent}</${safeTag}>`,
-    ].join('\n');
-}
-
 function buildExtractInputHead() {
     return [
         '<extract_input>',
@@ -4396,11 +3402,12 @@ function buildExtractInputHead() {
     ].join('\n');
 }
 
-function buildExtractInputTail(requiredTypes, graphData) {
+function buildExtractInputTail(requiredTypes, graphData, roundNodes = null) {
     const safeRequiredTypes = Array.isArray(requiredTypes)
         ? requiredTypes.map(item => normalizeText(item).toLowerCase()).filter(Boolean)
         : [];
     const safeGraphData = graphData && typeof graphData === 'object' ? graphData : { initialized: false, nodes: [] };
+    const roundNodesSection = buildRoundNodesSection(roundNodes);
 
     const requiredTypeXml = safeRequiredTypes.length > 0
         ? safeRequiredTypes.map(type => `    <type>${type}</type>`).join('\n')
@@ -4420,6 +3427,7 @@ function buildExtractInputTail(requiredTypes, graphData) {
         '  <input_guide>graph_data.edges contains the currently projected semantic relations between nodes in this graph view.</input_guide>',
         '  <input_guide>If graph_data.initialized=false, treat graph as uninitialized and prefer create operations over edit/delete.</input_guide>',
         buildJsonXmlSection('graph_data', safeGraphData),
+        ...(roundNodesSection ? [roundNodesSection] : []),
         '</extract_input>',
     ].join('\n');
 }
@@ -4438,8 +3446,9 @@ function wrapChatMessageContentWithSeq(seq, cookedText) {
 /**
  * Convert a memory-graph batch item (from buildExtractBatchFromFrames or
  * queryBundle.recent_messages equivalent) into a role-alternating chat
- * completion message, with pluginOnly user regex scripts applied at
- * the real chat[] depth for parity with the main pipeline.
+ * completion message, with plugin request lane (`pluginLanes: ['request']`)
+ * user regex scripts applied at the real chat[] depth for parity with the
+ * main pipeline.
  *
  * @param {{seq?: number, is_user?: boolean, name?: string, mes?: string, source_index?: number}} item
  * @param {number|undefined} depth
@@ -4506,6 +3515,7 @@ function buildRecallRouteInputHead() {
         '<recall_route_input>',
         '  <input_guide>Plan recall route from the data blocks below. Use node ids from candidate_nodes only.</input_guide>',
         '  <input_guide>always_inject_node_ids are injected separately; never include them in selected_node_ids.</input_guide>',
+        '  <input_guide>Candidate rows marked always_inject=true are injected at rollup granularity only. Never put them in selected_node_ids, but you MAY use them as expand_plan seed_node_id to drill into their child detail.</input_guide>',
         '  <input_guide>The dialogue_context block below carries recent chat turns as real role=user|assistant messages (raw dialogue, no per-turn seq wrapper). Use them to reason about scene, entities, and intent.</input_guide>',
         '  <dialogue_context>',
     ].join('\n');
@@ -4534,6 +3544,7 @@ function buildRecallFinalizeInputHead() {
         '<recall_finalize_input>',
         '  <input_guide>Finalize selected node ids for injection from candidate_nodes.</input_guide>',
         '  <input_guide>always_inject_node_ids are injected separately; never include them in selected_node_ids.</input_guide>',
+        '  <input_guide>Candidate rows marked always_inject=true are injected at rollup granularity only. Never put them in selected_node_ids; select the drilled child rows instead.</input_guide>',
         '  <input_guide>The dialogue_context block below carries recent chat turns as real role=user|assistant messages (raw dialogue, no per-turn seq wrapper). Use them to reason about scene, entities, and intent.</input_guide>',
         '  <dialogue_context>',
     ].join('\n');
@@ -4587,8 +3598,11 @@ async function extractNodesWithLLM(context, store, settings, schema, messageBatc
     const extractionMaxSeq = Number.isFinite(Number(options?.maxSeq))
         ? Math.max(0, Math.floor(Number(options.maxSeq)))
         : null;
-    const rebuildCreateOnly = Boolean(options?.rebuildCreateOnly);
     const crawlGraph = options?.crawlGraph && typeof options.crawlGraph === 'object' ? options.crawlGraph : null;
+    const includeEdges = options?.includeEdges !== false;
+    const includeLinks = options?.includeLinks !== false;
+    const allowEmptyTypes = options?.allowEmptyTypes === true;
+    const requestedTypes = options?.types instanceof Set ? options.types : null;
     const graphNodes = crawlGraph
         ? (Array.isArray(crawlGraph.nodes) ? crawlGraph.nodes : [])
         : buildGraphNodeHints(store, schema, 0, { maxSeq: extractionMaxSeq, scope: 'visible' });
@@ -4599,41 +3613,40 @@ async function extractNodesWithLLM(context, store, settings, schema, messageBatc
             visibleNodeIds: graphNodeIds,
             excludeInternal: false,
         }).map(edge => ({
-        from: String(edge?.from || ''),
-        to: String(edge?.to || ''),
-        type: normalizeText(edge?.type || 'related') || 'related',
+            from: String(edge?.from || ''),
+            to: String(edge?.to || ''),
+            type: normalizeText(edge?.type || 'related') || 'related',
             weight: Math.max(1, Number(edge?.weight || 1)),
         }));
     const semanticNodeTotal = crawlGraph
         ? Number(crawlGraph.semantic_node_total || graphNodes.length)
         : listNodesByLevel(store, LEVEL.SEMANTIC)
-        .filter(node => !node?.archived)
-        .filter(node => !isRecallDiagnosticNode(node))
-        .filter((node) => {
-            if (extractionMaxSeq === null) {
-                return true;
-            }
-            const seq = Number(node?.seqTo ?? NaN);
-            return !Number.isFinite(seq) || seq <= extractionMaxSeq;
-        })
-        .length;
+            .filter(node => !node?.archived)
+            .filter(node => !isRecallDiagnosticNode(node))
+            .filter((node) => {
+                if (extractionMaxSeq === null) {
+                    return true;
+                }
+                const seq = Number(node?.seqTo ?? NaN);
+                return !Number.isFinite(seq) || seq <= extractionMaxSeq;
+            })
+            .length;
     const graphDataPayload = {
-            initialized: graphNodes.length > 0,
-            editable_type_ids: Array.from(editableTypeSet.values()),
-            projection_policy: crawlGraph?.projection_policy || {
-                hierarchical_types: 'top_level_rollups_only',
-                non_hierarchical_types: 'full',
-            },
-            graph_scope: crawlGraph?.graph_scope || 'visible',
-            semantic_node_total: semanticNodeTotal,
-            visible_node_count: graphNodes.length,
-            nodes: graphNodes,
-            edges: graphEdges,
-        };
-    const baseExtractSystemPrompt = String(settings.extractSystemPrompt || '').trim() || DEFAULT_EXTRACT_SYSTEM_PROMPT;
+        initialized: graphNodes.length > 0,
+        editable_type_ids: Array.from(editableTypeSet.values()),
+        projection_policy: crawlGraph?.projection_policy || {
+            hierarchical_types: 'top_level_rollups_only',
+            non_hierarchical_types: 'full',
+        },
+        graph_scope: crawlGraph?.graph_scope || 'visible',
+        semantic_node_total: semanticNodeTotal,
+        visible_node_count: graphNodes.length,
+        nodes: graphNodes,
+        edges: graphEdges,
+    };
     const cadenceSeq = Number.isFinite(Number(extractionMaxSeq)) ? Number(extractionMaxSeq) : 0;
-    const activeTypes = computeActiveExtractionTypes(schema, cadenceSeq);
-    if (activeTypes.size === 0) {
+    const activeTypes = requestedTypes || computeActiveExtractionTypes(schema, cadenceSeq);
+    if (activeTypes.size === 0 && !allowEmptyTypes) {
         store.lastExtractionDebug = {
             ...(store.lastExtractionDebug || {}),
             extracted: false,
@@ -4642,9 +3655,15 @@ async function extractNodesWithLLM(context, store, settings, schema, messageBatc
         };
         return [];
     }
-    const extractSystemPrompt = assembleExtractionSystemPrompt(baseExtractSystemPrompt);
+    // Hard-required types drive both the `<required_types>` block and the
+    // missing-tool retry. Default: the active types the schema marks
+    // force-update. The concurrent round names them per request.
+    const requiredTypes = options?.requiredTypes instanceof Set
+        ? options.requiredTypes
+        : new Set(Array.from(activeTypes).filter(typeId => forceUpdateTypes.has(typeId)));
+    const { template, edgeRules } = resolveExtractionTemplate(settings);
     const extractInputHead = buildExtractInputHead();
-    const extractInputTail = buildExtractInputTail(Array.from(forceUpdateTypes), graphDataPayload);
+    const extractInputTail = buildExtractInputTail(Array.from(requiredTypes), graphDataPayload, options?.roundNodes || null);
     // Role-split dialogue: each chat message is a real chat-completion turn
     // (role=user|assistant), with a leading <seq>{n}</seq> tag preserving
     // batch/prior boundary identification. Prompt-scoped user regex is
@@ -4652,8 +3671,12 @@ async function extractNodesWithLLM(context, store, settings, schema, messageBatc
     // main generation pipeline; the wrapper `<dialogue_batch>` open/close
     // lives in extractInputHead/extractInputTail.
     const roleSplitChatMessages = buildRoleSplitChatMessages(messageBatch, context, { wrapWithSeq: true });
-    const perTypeRulesBlock = buildPerTypeRulesBlock(schema, activeTypes);
-    const resolvedExtractWorldInfo = await resolveMemoryGraphWorldInfo(context, settings, {
+    const extractSystemPrompt = renderExtractionTemplate(template, {
+        nodesBlock: buildExtractionNodesBlock(schema, activeTypes),
+        edgesBlock: includeEdges ? buildExtractionEdgesBlock(edgeRules) : '',
+    });
+    const resolvedExtractWorldInfo = await resolveMemoryGraphWorldInfo(context, {
+        includeWorldInfo: settings?.extractIncludeWorldInfo !== false,
         worldInfoMessages: messages.map(item => ({
             role: item.role,
             content: item.text,
@@ -4663,15 +3686,18 @@ async function extractNodesWithLLM(context, store, settings, schema, messageBatc
         abortSignal: options?.abortSignal || null,
     });
     const { tools, specByToolName } = buildDynamicExtractTools(schema, {
-        allowEditDelete: !rebuildCreateOnly,
         activeTypes,
+        allowLinks: includeLinks,
     });
     const allowedNames = new Set(['luker_rpg_extract_done', ...specByToolName.keys()]);
-    const semanticRetries = Math.max(0, Math.min(10, Math.floor(Number(settings?.toolCallRetryMax) || 0)));
+    const semanticRetries = normalizeToolCallRetryMax(settings?.toolCallRetryMax, 0);
     const editableNodes = new Map(
         listNodesByLevel(store, LEVEL.SEMANTIC)
             .filter((node) => {
                 if (!node || node.archived || !node.id) {
+                    return false;
+                }
+                if (isRollupNode(node)) {
                     return false;
                 }
                 if (extractionMaxSeq !== null) {
@@ -4687,13 +3713,16 @@ async function extractNodesWithLLM(context, store, settings, schema, messageBatc
     );
     let validatedOps = [];
     let retryReason = '';
+    let retryCategory = 'incomplete';
     let lastRetryableError = null;
     for (let attempt = 0; attempt <= semanticRetries; attempt++) {
+        if (attempt > 0) {
+            notifyExtractionRetry(retryCategory, attempt - 1, semanticRetries);
+        }
         const reminderText = attempt > 0
-            ? `Previous response was incomplete. Return COMPLETE extraction tool calls in one response: exactly one final luker_rpg_extract_done as the last call (SKIP-all with done-only is valid).${retryReason ? ` Fix: ${retryReason}` : ''}`
+            ? `Previous response was incomplete. Return COMPLETE extraction tool calls in one response: exactly one final luker_rpg_extract_done as the last call.${retryReason ? ` Fix: ${retryReason}` : ''}`
             : '';
         const tailParts = [extractInputTail];
-        if (perTypeRulesBlock) tailParts.push(perTypeRulesBlock);
         if (reminderText) tailParts.push(reminderText);
         const taskMessages = [
             { role: 'system', content: extractSystemPrompt },
@@ -4712,6 +3741,12 @@ async function extractNodesWithLLM(context, store, settings, schema, messageBatc
                 allowedNames,
                 retriesOverride: 0,
                 abortSignal: options?.abortSignal || null,
+                // An empty or text-only reply returns [] so the semantic
+                // retry loop below re-prompts with its reminder.
+                substituteMacros: true,
+                allowEmptyResponse: true,
+                rpmBucket: MODULE_NAME,
+                logLabel: `${MODULE_NAME}:extract`,
             });
         } catch (error) {
             if (isAbortError(error, options?.abortSignal || null)) {
@@ -4722,137 +3757,146 @@ async function extractNodesWithLLM(context, store, settings, schema, messageBatc
             }
             lastRetryableError = error;
             retryReason = `request_error: ${String(error?.message || error)}`;
+            retryCategory = error?.__toolCallValidation ? 'invalid' : 'request';
             console.warn(`[${MODULE_NAME}] Extract request failed. Retrying semantic pass (${attempt + 1}/${semanticRetries})...`, error);
             continue;
         }
         if (!Array.isArray(calls) || calls.length < 1) {
             retryReason = 'Tool calls are missing or incomplete.';
+            retryCategory = 'incomplete';
             continue;
         }
-            const names = calls.map(call => String(call?.name || '').trim()).filter(Boolean);
-            const doneCount = names.filter(name => name === 'luker_rpg_extract_done').length;
-            if (doneCount < 1) {
+        const names = calls.map(call => String(call?.name || '').trim()).filter(Boolean);
+        const doneCount = names.filter(name => name === 'luker_rpg_extract_done').length;
+        if (doneCount < 1) {
+            retryReason = 'luker_rpg_extract_done was not called.';
+            retryCategory = 'incomplete';
+            continue;
+        }
+        if (names[names.length - 1] !== 'luker_rpg_extract_done') {
+            retryReason = 'luker_rpg_extract_done must be the last call.';
+            retryCategory = 'incomplete';
+            continue;
+        }
+        const typeCalls = calls.filter(call => specByToolName.has(String(call?.name || '')));
+        const ops = [];
+        const calledTypes = new Set();
+        let invalid = false;
+        for (const call of typeCalls) {
+            const toolName = String(call?.name || '');
+            const specEntry = specByToolName.get(toolName);
+            if (!specEntry) {
                 continue;
             }
-            if (names[names.length - 1] !== 'luker_rpg_extract_done') {
-                retryReason = 'luker_rpg_extract_done must be the last call.';
-                continue;
-            }
-            const typeCalls = calls.filter(call => specByToolName.has(String(call?.name || '')));
-            const ops = [];
-            const calledTypes = new Set();
-            let invalid = false;
-            for (const call of typeCalls) {
-                const toolName = String(call?.name || '');
-                const specEntry = specByToolName.get(toolName);
-                if (!specEntry) {
-                    continue;
-                }
-                const spec = { ...specEntry };
-                if (spec.op === 'delete') {
-                    const deletion = buildDeleteFromDynamicToolCall(call, spec);
-                    if (!deletion.payload) {
-                        invalid = true;
-                        retryReason = `Delete call invalid for "${spec.id}": ${deletion.invalidReason}`;
-                        break;
-                    }
-                    const mappedNodeId = String(deletion.payload.nodeId || '').trim();
-                    const targetNode = editableNodes.get(mappedNodeId);
-                    if (!targetNode) {
-                        invalid = true;
-                        retryReason = `Unknown node_id "${mappedNodeId}". Use only ids from graph_data.nodes (editable nodes only).`;
-                        break;
-                    }
-                    if (String(targetNode?.type || '').trim().toLowerCase() !== String(spec.id || '').trim().toLowerCase()) {
-                        invalid = true;
-                        retryReason = `node_id "${mappedNodeId}" type mismatch: expected "${spec.id}".`;
-                        break;
-                    }
-                    ops.push(deletion.payload);
-                    continue;
-                }
-                if (spec.op === 'link_upsert') {
-                    const linkOp = buildLinkUpsertFromToolCall(call);
-                    if (!linkOp.payload) {
-                        invalid = true;
-                        retryReason = `Link call invalid: ${linkOp.invalidReason}`;
-                        break;
-                    }
-                    ops.push(linkOp.payload);
-                    continue;
-                }
-                if (spec.op === 'link_delete') {
-                    const linkOp = buildLinkDeleteFromToolCall(call);
-                    if (!linkOp.payload) {
-                        invalid = true;
-                        retryReason = `Link delete call invalid: ${linkOp.invalidReason}`;
-                        break;
-                    }
-                    ops.push(linkOp.payload);
-                    continue;
-                }
-                if (spec.op === 'edit') {
-                    const editOp = buildEditFromDynamicToolCall(call, spec);
-                    if (!editOp.payload) {
-                        invalid = true;
-                        retryReason = `Edit call invalid for "${spec.id}": ${editOp.invalidReason}`;
-                        break;
-                    }
-                    const mappedNodeId = String(editOp.payload.nodeId || '').trim();
-                    const targetNode = editableNodes.get(mappedNodeId);
-                    if (!targetNode) {
-                        invalid = true;
-                        retryReason = `Unknown node_id "${mappedNodeId}". Use only ids from graph_data.nodes (editable nodes only).`;
-                        break;
-                    }
-                    if (String(targetNode?.type || '').trim().toLowerCase() !== String(spec.id || '').trim().toLowerCase()) {
-                        invalid = true;
-                        retryReason = `node_id "${mappedNodeId}" type mismatch: expected "${spec.id}".`;
-                        break;
-                    }
-                    calledTypes.add(String(spec.id || '').trim().toLowerCase());
-                    ops.push(editOp.payload);
-                    continue;
-                }
-                const mapped = buildCreateFromDynamicToolCall(call, spec);
-                if (mapped.missingRequired.length > 0) {
+            const spec = { ...specEntry };
+            if (spec.op === 'delete') {
+                const deletion = buildDeleteFromDynamicToolCall(call, spec);
+                if (!deletion.payload) {
                     invalid = true;
-                    retryReason = `Type "${spec.id}" missing required columns: ${mapped.missingRequired.join(', ')}.`;
+                    retryReason = `Delete call invalid for "${spec.id}": ${deletion.invalidReason}`;
                     break;
                 }
-                const safeTypeId = String(spec.id || '').trim().toLowerCase();
-                if (safeTypeId === 'event') {
-                    if (!mapped.payload?.hasLinksProp) {
-                        invalid = true;
-                        retryReason = 'Event create must include links. Use links: [] with no_link_reason if no relation is grounded.';
-                        break;
-                    }
-                    const eventLinkCount = Array.isArray(mapped.payload?.links) ? mapped.payload.links.length : 0;
-                    const eventNoLinkReason = normalizeText(mapped.payload?.noLinkReason || '');
-                    if (eventLinkCount === 0 && !eventNoLinkReason) {
-                        invalid = true;
-                        retryReason = 'Event create has empty links. Provide no_link_reason when no links are grounded.';
-                        break;
-                    }
+                const mappedNodeId = String(deletion.payload.nodeId || '').trim();
+                const targetNode = editableNodes.get(mappedNodeId);
+                if (!targetNode) {
+                    invalid = true;
+                    retryReason = `Unknown node_id "${mappedNodeId}". Use only ids from graph_data.nodes (editable nodes only).`;
+                    break;
                 }
-                if (mapped.payload) {
-                    calledTypes.add(safeTypeId);
-                    ops.push({
-                        op: 'create',
-                        ...mapped.payload,
-                    });
+                if (String(targetNode?.type || '').trim().toLowerCase() !== String(spec.id || '').trim().toLowerCase()) {
+                    invalid = true;
+                    retryReason = `node_id "${mappedNodeId}" type mismatch: expected "${spec.id}".`;
+                    break;
                 }
-            }
-            if (invalid) {
+                ops.push(deletion.payload);
                 continue;
             }
-            const missingForceTypes = [...forceUpdateTypes].filter(typeId => !calledTypes.has(typeId));
-            if (missingForceTypes.length > 0) {
-                retryReason = `Missing force-update type tool calls: ${missingForceTypes.join(', ')}.`;
+            if (spec.op === 'link_upsert') {
+                const linkOp = buildLinkUpsertFromToolCall(call);
+                if (!linkOp.payload) {
+                    invalid = true;
+                    retryReason = `Link call invalid: ${linkOp.invalidReason}`;
+                    break;
+                }
+                ops.push(linkOp.payload);
                 continue;
             }
-            validatedOps = ops;
-            return validatedOps;
+            if (spec.op === 'link_delete') {
+                const linkOp = buildLinkDeleteFromToolCall(call);
+                if (!linkOp.payload) {
+                    invalid = true;
+                    retryReason = `Link delete call invalid: ${linkOp.invalidReason}`;
+                    break;
+                }
+                ops.push(linkOp.payload);
+                continue;
+            }
+            if (spec.op === 'edit') {
+                const editOp = buildEditFromDynamicToolCall(call, spec);
+                if (!editOp.payload) {
+                    invalid = true;
+                    retryReason = `Edit call invalid for "${spec.id}": ${editOp.invalidReason}`;
+                    break;
+                }
+                const mappedNodeId = String(editOp.payload.nodeId || '').trim();
+                const targetNode = editableNodes.get(mappedNodeId);
+                if (!targetNode) {
+                    invalid = true;
+                    retryReason = `Unknown node_id "${mappedNodeId}". Use only ids from graph_data.nodes (editable nodes only).`;
+                    break;
+                }
+                if (String(targetNode?.type || '').trim().toLowerCase() !== String(spec.id || '').trim().toLowerCase()) {
+                    invalid = true;
+                    retryReason = `node_id "${mappedNodeId}" type mismatch: expected "${spec.id}".`;
+                    break;
+                }
+                calledTypes.add(String(spec.id || '').trim().toLowerCase());
+                ops.push(editOp.payload);
+                continue;
+            }
+            const mapped = buildCreateFromDynamicToolCall(call, spec);
+            if (mapped.missingRequired.length > 0) {
+                invalid = true;
+                retryReason = `Type "${spec.id}" missing required columns: ${mapped.missingRequired.join(', ')}.`;
+                break;
+            }
+            const safeTypeId = String(spec.id || '').trim().toLowerCase();
+            // The link surface only exists when this request carries it; a node
+            // request has no `links` property on the create tool at all.
+            if (includeLinks && safeTypeId === 'event') {
+                if (!mapped.payload?.hasLinksProp) {
+                    invalid = true;
+                    retryReason = 'Event create must include links. Use links: [] with no_link_reason if no relation is grounded.';
+                    break;
+                }
+                const eventLinkCount = Array.isArray(mapped.payload?.links) ? mapped.payload.links.length : 0;
+                const eventNoLinkReason = normalizeText(mapped.payload?.noLinkReason || '');
+                if (eventLinkCount === 0 && !eventNoLinkReason) {
+                    invalid = true;
+                    retryReason = 'Event create has empty links. Provide no_link_reason when no links are grounded.';
+                    break;
+                }
+            }
+            if (mapped.payload) {
+                calledTypes.add(safeTypeId);
+                ops.push({
+                    op: 'create',
+                    ...mapped.payload,
+                });
+            }
+        }
+        if (invalid) {
+            retryCategory = 'invalid';
+            continue;
+        }
+        const missingForceTypes = [...requiredTypes].filter(typeId => !calledTypes.has(typeId));
+        if (missingForceTypes.length > 0) {
+            retryReason = `Missing force-update type tool calls: ${missingForceTypes.join(', ')}.`;
+            retryCategory = 'incomplete';
+            continue;
+        }
+        validatedOps = ops;
+        return validatedOps;
     }
     const failureReason = normalizeText(retryReason || String(lastRetryableError?.message || '')) || 'No valid extraction tool calls after retries.';
     throw new Error(failureReason);
@@ -4966,6 +4010,7 @@ function upsertSemanticNode(store, item, settings = null, options = {}) {
         const explicitTarget = store?.nodes?.[explicitNodeId];
         if (
             isNodeVisibleAtSeq(explicitTarget)
+            && !isRollupNode(explicitTarget)
             && String(explicitTarget.type || '').toLowerCase() === type
         ) {
             target = explicitTarget;
@@ -4999,6 +4044,7 @@ function upsertSemanticNode(store, item, settings = null, options = {}) {
     if (!target && latestOnlyConfig.enabled) {
         const candidates = Object.values(store.nodes)
             .filter(node => isNodeVisibleAtSeq(node))
+            .filter(node => !isRollupNode(node))
             .filter(node => String(node.type || '').toLowerCase() === type)
             .map(node => ({ node, score: computeLatestOnlyMatchScore(node) }))
             .filter(entry => entry.score > 0)
@@ -5019,7 +4065,11 @@ function upsertSemanticNode(store, item, settings = null, options = {}) {
         }
     } else if (!target) {
         const normalizedKey = `${type}::${title.toLowerCase()}`;
-        target = Object.values(store.nodes).find(node => isNodeVisibleAtSeq(node) && `${node.type}::${node.title.toLowerCase()}` === normalizedKey);
+        target = Object.values(store.nodes).find(
+            node => isNodeVisibleAtSeq(node)
+                && !isRollupNode(node)
+                && `${String(node.type || '').toLowerCase()}::${String(node.title || '').toLowerCase()}` === normalizedKey,
+        );
     }
 
     if (!target) {
@@ -5108,7 +4158,7 @@ function applyExtractedLinks(store, sourceNode, rawLinks, options = {}) {
         }
 
         const relation = normalizeText(link?.relation || 'related') || 'related';
-        const direction = String(link?.direction || 'bidirectional').toLowerCase();
+        const direction = String(link?.direction || 'outgoing').toLowerCase();
 
         // Symmetric relations collapse to ONE canonical edge (sorted-id
         // from→to). Direction directive is ignored — "A allied_with B" and
@@ -5215,7 +4265,7 @@ function normalizeCompressionRuleToken(raw) {
 }
 
 function parseCompressionRuleValues(rawValues) {
-    const source = String(rawValues || '').trim().replace(/^[\[(\{]\s*|\s*[\])\}]$/g, '');
+    const source = String(rawValues || '').trim().replace(/^[[({]\s*|\s*[\])}]$/g, '');
     return source
         .split(/[|,]/g)
         .map(item => normalizeCompressionRuleToken(item))
@@ -5249,13 +4299,24 @@ function parseCompressionRuleClause(rawClause) {
     return { field, op, values };
 }
 
+const ROLLUP_RULE_FIELDS = new Set([
+    'summary',
+    'seq',
+    'seq_to',
+    'semantic_depth',
+    'depth',
+    'semantic_rollup',
+    'rollup',
+    'is_rollup',
+]);
+
 function getCompressionRuleFieldValue(node, field) {
     const key = String(field || '').trim().toLowerCase();
     if (!key) {
         return '';
     }
     if (key === 'semantic_rollup' || key === 'rollup' || key === 'is_rollup') {
-        return String(Boolean(node?.semanticRollup)).toLowerCase();
+        return String(isRollupNode(node)).toLowerCase();
     }
     if (key === 'semantic_depth' || key === 'depth') {
         return String(Number.isFinite(Number(node?.semanticDepth)) ? Number(node.semanticDepth) : 0);
@@ -5299,7 +4360,11 @@ function buildCompressionRuleMatcher(ruleText) {
         valid: true,
         invalid: [],
         test: (node) => {
+            const rollup = isRollupNode(node);
             for (const clause of clauses) {
+                if (rollup && !ROLLUP_RULE_FIELDS.has(clause.field)) {
+                    continue;
+                }
                 const actual = getCompressionRuleFieldValue(node, clause.field);
                 if (clause.op === 'exists') {
                     if (!actual) {
@@ -5368,18 +4433,24 @@ function getNextSemanticRollupOrdinal(store, type, depth) {
 }
 
 /**
- * Create a rollup node with the given children. Used by both:
- *   - compressSemanticHierarchical (internal compression loop)
+ * Create a single-summary rollup node with the given children. Used by both:
+ *   - compressSemanticHierarchical / compressSemanticFlat (internal compression loop)
  *   - write-api.js::compactNodes (external agent-driven compaction)
  *
  * Throws structured errors:
- *   - { code: 'BAD_ARGS' } when type or childIds missing/empty
+ *   - { code: 'BAD_ARGS' } when type, childIds, or normalized summary missing/empty
  *   - { code: 'CHILD_NOT_FOUND' } when a child id is not in the store
  *   - { code: 'CHILD_HAS_PARENT' } when a child already has a rollup parent of the same type
  */
-export function createRollupWithChildren(store, { type, childIds, summary, fields = {}, label = '' } = {}) {
+export function createRollupWithChildren(store, { type, childIds, summary, label = '' } = {}) {
     if (!type || !Array.isArray(childIds) || childIds.length === 0) {
         const err = new Error('createRollupWithChildren requires type and non-empty childIds.');
+        err.code = 'BAD_ARGS';
+        throw err;
+    }
+    const normalizedSummary = normalizeText(summary || '');
+    if (!normalizedSummary) {
+        const err = new Error('createRollupWithChildren requires a non-empty summary.');
         err.code = 'BAD_ARGS';
         throw err;
     }
@@ -5399,7 +4470,7 @@ export function createRollupWithChildren(store, { type, childIds, summary, field
     const childDepths = children.map(c => Number(c.semanticDepth || 0));
     const rollupDepth = Math.max(...childDepths) + 1;
     const ordinal = getNextSemanticRollupOrdinal(store, type, rollupDepth);
-    const finalFields = { summary: String(summary || ''), ...fields };
+    const finalFields = { summary: normalizedSummary };
     // Partial-coverage rollup: union the floorRange of children that have a
     // well-formed one, and skip the rest. Legacy children pre-dating the
     // floor-anchor schema flag don't veto the parent's anchor — they just
@@ -5432,14 +4503,62 @@ export function createRollupWithChildren(store, { type, childIds, summary, field
     return parent;
 }
 
+async function applyRollupCompressionRound(context, store, settings, spec, type, config, group, {
+    rollupDepth,
+    eventDepth,
+    options,
+} = {}) {
+    const roundBeforeStore = typeof options?.onRoundApplied === 'function'
+        ? normalizeStoreForRuntime(store)
+        : null;
+    const instruction = buildCompressionSummaryInstruction(
+        config.summarizeInstruction
+        || `Compress semantic type "${type}" into a higher-level summary node. Keep enduring facts and unresolved hooks.`,
+        { type, depth: rollupDepth, fanIn: group.length },
+    );
+    const summary = await summarizeRollupWithLLM(
+        context,
+        settings,
+        spec,
+        instruction,
+        group,
+        options?.abortSignal || null,
+    );
+
+    const parent = createRollupWithChildren(store, {
+        type: String(type || 'semantic'),
+        childIds: group.map(n => n.id),
+        summary,
+        label: config.label,
+    });
+    recordCompressionRound(options?.compressionStats, type, 1);
+    if (typeof options?.onRoundApplied === 'function' && roundBeforeStore) {
+        await options.onRoundApplied({
+            type: String(type || ''),
+            depth: eventDepth,
+            roundSeqTo: Number(parent?.seqTo ?? 0),
+            beforeStore: roundBeforeStore,
+        });
+    }
+    return parent;
+}
+
+function normalizeMaxRoundsPerType(raw) {
+    if (raw === null || raw === undefined || raw === '') {
+        return Number.POSITIVE_INFINITY;
+    }
+    const numeric = Number(raw);
+    if (!Number.isFinite(numeric) || numeric <= 0) {
+        return Number.POSITIVE_INFINITY;
+    }
+    return Math.max(1, Math.floor(numeric));
+}
+
 async function compressSemanticHierarchical(context, store, settings, spec, type, config, options = {}) {
     let changed = false;
-    let guard = 0;
     let compressedRounds = 0;
     const forceMode = Boolean(options?.force);
-    const maxRoundsPerType = Number.isFinite(Number(options?.maxRoundsPerType))
-        ? Math.max(1, Math.floor(Number(options.maxRoundsPerType)))
-        : Number.POSITIVE_INFINITY;
+    const maxRoundsPerType = normalizeMaxRoundsPerType(options?.maxRoundsPerType);
     const threshold = forceMode
         ? 2
         : Math.max(2, Number(config.threshold || 2));
@@ -5453,16 +4572,20 @@ async function compressSemanticHierarchical(context, store, settings, spec, type
 
     console.log(`[${MODULE_NAME}] compressSemanticHierarchical: type=${type}, forceMode=${forceMode}, threshold=${threshold}, fanIn=${fanIn}, maxRoundsPerType=${maxRoundsPerType}, maxDepth=${Number(config.maxDepth || 1)}`);
     for (let depth = 0; depth < Number(config.maxDepth || 1); depth++) {
-        while (guard < 120 && compressedRounds < maxRoundsPerType) {
+        let previousCandidateCount = Number.POSITIVE_INFINITY;
+        while (compressedRounds < maxRoundsPerType) {
             if (isAbortSignalLike(options?.abortSignal) && options.abortSignal.aborted) {
                 throw new DOMException('Memory compression aborted.', 'AbortError');
             }
-            guard += 1;
             let candidates = collectSemanticRootsByDepth(store, type, depth, options);
-            console.log(`[${MODULE_NAME}] compress depth=${depth}, guard=${guard}, candidates=${candidates.length}, ids=[${candidates.slice(0, 5).map(n => n.id).join(',')}${candidates.length > 5 ? ',...' : ''}]`);
+            console.log(`[${MODULE_NAME}] compress depth=${depth}, round=${compressedRounds + 1}, candidates=${candidates.length}, ids=[${candidates.slice(0, 5).map(n => n.id).join(',')}${candidates.length > 5 ? ',...' : ''}]`);
             if (ruleMatcher.enabled) {
                 candidates = candidates.filter(node => ruleMatcher.test(node));
             }
+            if (candidates.length >= previousCandidateCount) {
+                break;
+            }
+            previousCandidateCount = candidates.length;
             if (!forceMode && depth === 0 && Number(config.keepRecentLeaves || 0) > 0 && candidates.length > Number(config.keepRecentLeaves || 0)) {
                 candidates = candidates.slice(0, Math.max(0, candidates.length - Number(config.keepRecentLeaves || 0)));
             }
@@ -5479,58 +4602,13 @@ async function compressSemanticHierarchical(context, store, settings, spec, type
                 break;
             }
 
-            const roundBeforeStore = typeof options?.onRoundApplied === 'function'
-                ? normalizeStoreForRuntime(store)
-                : null;
-            const rollupDepth = depth + 1;
-            const lines = group.map(node => `${node.id} | ${node.title}: ${getNodeSummary(node)}`);
-            const instruction = buildCompressionSummaryInstruction(
-                config.summarizeInstruction
-                || `Compress semantic type "${type}" into a higher-level summary node. Keep enduring facts and unresolved hooks.`,
-                { depth: rollupDepth, fanIn: group.length },
-            );
-            const rollupFields = await summarizeRollupFieldsWithLLM(
-                context,
-                settings,
-                spec,
-                instruction,
-                group,
-                options?.abortSignal || null,
-            );
-            if (!normalizeText(rollupFields?.summary || '')) {
-                const fallbackSummary = await summarizeTextWithLLM(
-                    context,
-                    settings,
-                    instruction,
-                    lines,
-                    options?.abortSignal || null,
-                );
-                if (fallbackSummary) {
-                    rollupFields.summary = fallbackSummary;
-                }
-            }
-            if (!normalizeText(rollupFields?.summary || '')) {
-                break;
-            }
-
-            const parent = createRollupWithChildren(store, {
-                type,
-                childIds: group.map(n => n.id),
-                summary: rollupFields.summary,
-                fields: rollupFields,
-                label: config.label,
+            await applyRollupCompressionRound(context, store, settings, spec, type, config, group, {
+                rollupDepth: depth + 1,
+                eventDepth: depth,
+                options,
             });
             changed = true;
             compressedRounds += 1;
-            recordCompressionRound(options?.compressionStats, type, 1);
-            if (typeof options?.onRoundApplied === 'function' && roundBeforeStore) {
-                await options.onRoundApplied({
-                    type: String(type || ''),
-                    depth,
-                    roundSeqTo: Number(parent?.seqTo ?? 0),
-                    beforeStore: roundBeforeStore,
-                });
-            }
         }
         if (compressedRounds >= maxRoundsPerType) {
             break;
@@ -5542,11 +4620,8 @@ async function compressSemanticHierarchical(context, store, settings, spec, type
 
 async function compressSemanticFlat(context, store, settings, spec, type, config, options = {}) {
     let changed = false;
-    let guard = 0;
     let compressedRounds = 0;
-    const maxRoundsPerType = Number.isFinite(Number(options?.maxRoundsPerType))
-        ? Math.max(1, Math.floor(Number(options.maxRoundsPerType)))
-        : Number.POSITIVE_INFINITY;
+    const maxRoundsPerType = normalizeMaxRoundsPerType(options?.maxRoundsPerType);
     const threshold = 2;
     const fanIn = Math.max(2, Number(config.fanIn || 2));
     const ruleMatcher = buildCompressionRuleMatcher(config.rule);
@@ -5557,19 +4632,20 @@ async function compressSemanticFlat(context, store, settings, spec, type, config
     }
 
     console.log(`[${MODULE_NAME}] compressSemanticFlat: type=${type}, threshold=${threshold}, fanIn=${fanIn}, maxRoundsPerType=${maxRoundsPerType}`);
-    while (guard < 120 && compressedRounds < maxRoundsPerType) {
+    let previousCandidateCount = Number.POSITIVE_INFINITY;
+    while (compressedRounds < maxRoundsPerType) {
         if (isAbortSignalLike(options?.abortSignal) && options.abortSignal.aborted) {
             throw new DOMException('Memory compression aborted.', 'AbortError');
         }
-        guard += 1;
         let candidates = collectFlatSemanticRoots(store, type, options);
-        console.log(`[${MODULE_NAME}] flat compress guard=${guard}, candidates=${candidates.length}, ids=[${candidates.slice(0, 5).map(n => `${n.id}@L${Number(n?.semanticDepth ?? 0)}`).join(',')}${candidates.length > 5 ? ',...' : ''}]`);
+        console.log(`[${MODULE_NAME}] flat compress round=${compressedRounds + 1}, candidates=${candidates.length}, ids=[${candidates.slice(0, 5).map(n => `${n.id}@L${Number(n?.semanticDepth ?? 0)}`).join(',')}${candidates.length > 5 ? ',...' : ''}]`);
         if (ruleMatcher.enabled) {
             candidates = candidates.filter(node => ruleMatcher.test(node));
         }
-        if (candidates.length < threshold) {
+        if (candidates.length < threshold || candidates.length >= previousCandidateCount) {
             break;
         }
+        previousCandidateCount = candidates.length;
 
         const groupSize = Math.min(fanIn, candidates.length);
         if (groupSize < 2) {
@@ -5577,9 +4653,6 @@ async function compressSemanticFlat(context, store, settings, spec, type, config
         }
         const group = candidates.slice(0, groupSize);
 
-        const roundBeforeStore = typeof options?.onRoundApplied === 'function'
-            ? normalizeStoreForRuntime(store)
-            : null;
         // Parent depth follows the "max(child)+1" invariant so subsequent
         // hierarchical compression and depth-based sorts remain coherent.
         const maxChildDepth = group.reduce((max, node) => {
@@ -5587,63 +4660,13 @@ async function compressSemanticFlat(context, store, settings, spec, type, config
             return Number.isFinite(d) && d > max ? d : max;
         }, 0);
         const rollupDepth = maxChildDepth + 1;
-        const lines = group.map(node => `${node.id} | ${node.title}: ${getNodeSummary(node)}`);
-        const instruction = buildCompressionSummaryInstruction(
-            config.summarizeInstruction
-            || `Compress semantic type "${type}" into a higher-level summary node. Keep enduring facts and unresolved hooks.`,
-            { depth: rollupDepth, fanIn: group.length },
-        );
-        const rollupFields = await summarizeRollupFieldsWithLLM(
-            context,
-            settings,
-            spec,
-            instruction,
-            group,
-            options?.abortSignal || null,
-        );
-        if (!normalizeText(rollupFields?.summary || '')) {
-            const fallbackSummary = await summarizeTextWithLLM(
-                context,
-                settings,
-                instruction,
-                lines,
-                options?.abortSignal || null,
-            );
-            if (fallbackSummary) {
-                rollupFields.summary = fallbackSummary;
-            }
-        }
-        if (!normalizeText(rollupFields?.summary || '')) {
-            break;
-        }
-
-        const rollupOrdinal = getNextSemanticRollupOrdinal(store, type, rollupDepth);
-        const parent = createNode(store, {
-            type: String(type || 'semantic'),
-            level: LEVEL.SEMANTIC,
-            title: `${String(config.label || type || 'Semantic')} Summary L${rollupDepth} #${rollupOrdinal}`,
-            fields: rollupFields,
-            archived: false,
-            semanticRollup: true,
-            semanticDepth: rollupDepth,
-            seqTo: Math.max(...group.map(node => Number(node.seqTo ?? 0))),
+        await applyRollupCompressionRound(context, store, settings, spec, type, config, group, {
+            rollupDepth,
+            eventDepth: rollupDepth - 1,
+            options,
         });
-
-        for (const child of group) {
-            reparentNode(store, child.id, parent.id);
-            addEdge(store, parent.id, child.id, 'semantic_contains');
-        }
         changed = true;
         compressedRounds += 1;
-        recordCompressionRound(options?.compressionStats, type, 1);
-        if (typeof options?.onRoundApplied === 'function' && roundBeforeStore) {
-            await options.onRoundApplied({
-                type: String(type || ''),
-                depth: rollupDepth - 1,
-                roundSeqTo: Number(parent?.seqTo ?? 0),
-                beforeStore: roundBeforeStore,
-            });
-        }
     }
 
     return changed;
@@ -5804,23 +4827,27 @@ function extractCrawlBrief(node, readApi, visibleIds) {
 }
 
 // Fallback row builder when getNodeBrief can't serve a node (missing spec,
-// diagnostic nodes, etc). Kept to the same 5-field compact shape so crawl
-// graph_data rows stay uniform even on the degraded path.
+// diagnostic nodes, etc). Emits the minimal subset of the brief row shape so
+// a degraded crawl still contributes valid rows to graph_data.nodes.
 function buildCrawlBriefRow(node) {
     if (!node?.id) return null;
+    // Callers pass either a read-api NodeView (snake_case) or a raw store node
+    // (camelCase); accept both so the degraded path keeps real coordinates.
+    const seqTo = node.seq_to ?? node.seqTo;
+    const depth = node.semantic_depth ?? node.semanticDepth;
     return {
         id: String(node.id || ''),
         type: String(node.type || ''),
         title: String(node.title || ''),
-        seqTo: Number(node.seqTo || 0),
-        semanticDepth: Number(node.semanticDepth || 0),
+        seq_to: Number(seqTo || 0),
+        semantic_depth: Number(depth || 0),
     };
 }
 
 async function buildExtractionCrawlGraph(context, store, settings, schema, messageBatch, options = {}) {
     const { getMemoryGraphReadApi } = await import('./read-api.js');
     const readApi = getMemoryGraphReadApi(store, context);
-    const limit = Math.max(10, Math.min(100, Math.floor(Number(settings?.extractCrawlCandidateLimit) || 40)));
+    const limit = normalizeCrawlCandidateLimit(settings?.extractCrawlCandidateLimit);
     const maxReads = Math.max(1, Math.min(30, Math.floor(Number(settings?.extractCrawlMaxReads) || 12)));
     const maxRounds = Math.max(1, Math.min(5, Math.floor(Number(settings?.extractCrawlMaxRounds) || 3)));
     // as-of cutoff: the rebuild-from-seq replay path calls this against a live
@@ -5833,7 +4860,7 @@ async function buildExtractionCrawlGraph(context, store, settings, schema, messa
     const isAsOfNode = (node) => {
         if (!node || node.archived || isRecallDiagnosticNode(node)) return false;
         if (maxSeq === null) return true;
-        const seq = Number(node?.seqTo ?? NaN);
+        const seq = Number(node?.seq_to ?? NaN);
         return !Number.isFinite(seq) || seq <= maxSeq;
     };
     const messageText = (Array.isArray(messageBatch) ? messageBatch : [])
@@ -5843,9 +4870,9 @@ async function buildExtractionCrawlGraph(context, store, settings, schema, messa
         // short clause of content to be worth prompt tokens.
         .filter(item => item.trim().length > 8)
         .join('\n');
-    const visibleCandidates = Array.from(readApi.listVisibleCandidates({ excludeRecentMessages: 0, seqWindow: maxSeq === null ? undefined : { to: maxSeq } }) || [])
-        .filter(isAsOfNode)
-        .slice(0, limit);
+    const candidatePool = Array.from(readApi.listVisibleCandidates({ seqWindow: maxSeq === null ? undefined : { to: maxSeq } }) || [])
+        .filter(isAsOfNode);
+    const visibleCandidates = limit > 0 ? candidatePool.slice(0, limit) : candidatePool;
     const candidates = visibleCandidates
         .map(node => extractCrawlBrief({ id: node?.id }, readApi, undefined) || buildCrawlBriefRow(node))
         .filter(node => node && node.id);
@@ -5853,7 +4880,7 @@ async function buildExtractionCrawlGraph(context, store, settings, schema, messa
     const readKeys = new Set();
     const observations = [];
     const tools = buildExtractionCrawlTools();
-    const systemPrompt = String(settings?.extractCrawlSystemPrompt || '').trim() || DEFAULT_CRAWL_SYSTEM_PROMPT;
+    const systemPrompt = readStoredPrompt(settings?.extractCrawlSystemPrompt, 'Extraction Crawl Prompt');
     let round = 0;
     while (round < maxRounds) {
         round += 1;
@@ -5877,8 +4904,15 @@ async function buildExtractionCrawlGraph(context, store, settings, schema, messa
             // semantic-retry loop around this call, so transient tool-parse
             // failures fall back to the user's toolCallRetryMax instead of
             // hard-failing the whole extraction.
-            retriesOverride: Math.max(0, Math.floor(Number(settings?.toolCallRetryMax) || 0)),
+            retriesOverride: normalizeToolCallRetryMax(settings?.toolCallRetryMax, 0),
             abortSignal: options?.abortSignal || null,
+            // A reply without read calls ends exploration (the
+            // `calls.length === 0` break below) instead of retrying.
+            substituteMacros: true,
+            allowEmptyResponse: true,
+            rpmBucket: MODULE_NAME,
+            logLabel: `${MODULE_NAME}:crawl`,
+            onRetry: ({ attemptIndex, maxRetries }) => notifyExtractionRetry('request', attemptIndex, maxRetries),
         });
         let done = false;
         for (const call of calls) {
@@ -5916,10 +4950,10 @@ async function buildExtractionCrawlGraph(context, store, settings, schema, messa
                             type: node.type,
                             title: node.title,
                             fields: node.fields,
-                            seqTo: node.seqTo,
-                            semanticDepth: node.semanticDepth,
-                            parentId: node.parentId,
-                            childrenIds: node.childrenIds,
+                            seq_to: node.seq_to,
+                            semantic_depth: node.semantic_depth,
+                            parent_id: node.parent_id,
+                            children_ids: node.children_ids,
                         };
                         const brief = readApi.getNodeBrief(id, { visibleNodeIds: undefined, edgeSummaryLimit: 8 });
                         if (brief) selected.set(`node:${id}`, brief);
@@ -5940,7 +4974,7 @@ async function buildExtractionCrawlGraph(context, store, settings, schema, messa
                     } else {
                         result = asOfNeighbors.slice(0, Math.max(1, Math.min(20, Number(args.limit) || 10))).map(item => ({ // cap-ok: neighbor briefs feed the crawl prompt verbatim; bounded rows keep one tool result inside typical tool-output context limits
                             id: item?.node?.id, type: item?.node?.type, title: item?.node?.title,
-                            edge_type: item?.edgeType, direction: item?.direction,
+                            edge_type: item?.edge_type, direction: item?.direction,
                         }));
                         readKeys.add(`neighbors:${id}`);
                     }
@@ -5958,7 +4992,7 @@ async function buildExtractionCrawlGraph(context, store, settings, schema, messa
                         error = 'not_found: no nodes match this query. Try different keywords or proceed without it.';
                         result = null;
                     } else {
-                        result = asOfHits.map(node => ({ id: node.id, type: node.type, title: node.title, seqTo: node.seqTo }));
+                        result = asOfHits.map(node => ({ id: node.id, type: node.type, title: node.title, seq_to: node.seq_to }));
                         readKeys.add(`search:${query.toLowerCase()}`);
                     }
                 }
@@ -5986,7 +5020,8 @@ async function buildExtractionCrawlGraph(context, store, settings, schema, messa
     for (const value of selected.values()) {
         if (value && value.id) nodeMap.set(String(value.id), value);
     }
-    const nodes = Array.from(nodeMap.values()).slice(0, limit + maxReads * 2);
+    const allNodes = Array.from(nodeMap.values());
+    const nodes = limit > 0 ? allNodes.slice(0, limit + maxReads * 2) : allNodes;
     const ids = new Set(nodes.map(node => String(node.id || '')).filter(Boolean));
     const edges = readApi.projectEdges({ visibleNodeIds: ids, excludeInternal: false });
     // True as-of graph total, not the crawl slice size. The extraction prompt
@@ -6013,6 +5048,145 @@ async function buildExtractionCrawlGraph(context, store, settings, schema, messa
     };
 }
 
+/**
+ * Project the nodes this round created or updated, in operation order, into the
+ * same row shape `graph_data.nodes` uses. The edge request carries the result as
+ * `<round_nodes>` so the edge decision can use the ids the node stage just
+ * created as link endpoints — the projected graph may have folded or omitted
+ * them. A node already listed under `created` is not repeated under `updated`.
+ *
+ * @param {object} store working store, already carrying the applied ops
+ * @param {Array<object>} schema effective node type schema
+ * @param {Array<object>} appliedOps ops the node stage applied
+ * @returns {{ created: object[], updated: object[] }}
+ */
+function buildRoundNodeRows(store, schema, appliedOps) {
+    const schemaMap = new Map(
+        (Array.isArray(schema) ? schema : [])
+            .map(item => [String(item?.id || '').trim().toLowerCase(), item]),
+    );
+    const created = [];
+    const updated = [];
+    const createdIds = new Set();
+    for (const op of Array.isArray(appliedOps) ? appliedOps : []) {
+        const nodeId = String(op?.nodeId || '').trim();
+        if (!nodeId) {
+            continue;
+        }
+        const node = store?.nodes?.[nodeId];
+        if (!node) {
+            continue;
+        }
+        const kind = String(op?.op || '').trim().toLowerCase();
+        if (kind === 'create') {
+            if (createdIds.has(nodeId)) {
+                continue;
+            }
+            createdIds.add(nodeId);
+            created.push(buildGraphNodeRow(node, schemaMap));
+        } else if (kind === 'edit') {
+            if (createdIds.has(nodeId)) {
+                continue;
+            }
+            updated.push(buildGraphNodeRow(node, schemaMap));
+        }
+    }
+    return { created, updated };
+}
+
+/**
+ * Run one extraction round as a node stage and an edge stage.
+ *
+ * The node stage sends one request per active type, all in flight at once, each
+ * carrying only its own type's rules and create tool. Every request reads the
+ * same round-opening snapshot (`readStore`), so concurrent requests cannot see
+ * each other's writes; their operations are applied to `store` in schema order
+ * once all settle. Any node request failing throws, and `runExtractionForStore`
+ * discards the whole working copy.
+ *
+ * The edge stage then sends one request carrying the round's node list, so it
+ * can link nodes by id — node ids are assigned when the ops apply, so the round's
+ * new nodes already have them. It runs even when no type is active, because
+ * edges between existing nodes can still change.
+ *
+ * @param {object} options
+ * @param {Function} [options.onPhaseProgress] receives `{ stage, done, total }`
+ * @returns {Promise<{ processed: boolean, changed: boolean }>}
+ */
+async function processConcurrentBatch(context, store, settings, schema, extractBatch, {
+    maxSeq,
+    minSeq,
+    abortSignal,
+    onPhaseProgress,
+} = {}) {
+    const readStore = normalizeStoreForRuntime(store);
+    const cadenceSeq = Number.isFinite(Number(maxSeq)) ? Number(maxSeq) : 0;
+    const activeTypes = computeActiveExtractionTypes(schema, cadenceSeq);
+    const crawlMode = String(settings?.extractMode || '').toLowerCase() === 'crawl';
+    const buildCrawl = async () => (crawlMode
+        ? await buildExtractionCrawlGraph(context, readStore, settings, schema, extractBatch, { maxSeq, abortSignal })
+        : null);
+    const forceTypes = new Set(schema
+        .filter(item => item?.forceUpdate)
+        .map(item => String(item?.id || '').trim().toLowerCase())
+        .filter(Boolean));
+    const reportProgress = typeof onPhaseProgress === 'function' ? onPhaseProgress : () => {};
+    let changed = false;
+    const nodeTypes = [...activeTypes];
+    let nodesSettled = 0;
+    reportProgress({ stage: 'nodes', done: 0, total: nodeTypes.length });
+    const nodePhase = nodeTypes.map(async (typeId) => {
+        const operations = await extractNodesWithLLM(context, readStore, settings, schema, extractBatch, {
+            maxSeq,
+            abortSignal,
+            crawlGraph: await buildCrawl(),
+            types: new Set([typeId]),
+            includeEdges: false,
+            includeLinks: false,
+            requiredTypes: forceTypes.has(typeId) ? new Set([typeId]) : new Set(),
+        });
+        return { typeId, operations };
+    });
+    for (const pending of nodePhase) {
+        const bump = () => reportProgress({ stage: 'nodes', done: ++nodesSettled, total: nodeTypes.length });
+        pending.then(bump, bump);
+    }
+    const settled = await Promise.allSettled(nodePhase);
+    const failed = settled.find(entry => entry.status === 'rejected');
+    if (failed) {
+        throw failed.reason;
+    }
+    const appliedOps = [];
+    for (const entry of settled) {
+        const operations = entry.value.operations;
+        if (operations.length === 0) {
+            continue;
+        }
+        const appliedReport = applyExtractionOpsImpl(store, operations, { maxSeq, minSeq, context, settings });
+        assertExtractionOpsApplied(appliedReport);
+        appliedOps.push(...appliedReport.applied);
+        changed = true;
+    }
+    reportProgress({ stage: 'edges', done: 0, total: 1 });
+    const edgeOperations = await extractNodesWithLLM(context, readStore, settings, schema, extractBatch, {
+        maxSeq,
+        abortSignal,
+        crawlGraph: await buildCrawl(),
+        types: new Set(),
+        includeEdges: true,
+        includeLinks: true,
+        allowEmptyTypes: true,
+        requiredTypes: new Set(),
+        roundNodes: buildRoundNodeRows(store, schema, appliedOps),
+    });
+    if (edgeOperations.length > 0) {
+        const applied = applyExtractionOpsImpl(store, edgeOperations, { maxSeq, minSeq, context, settings });
+        assertExtractionOpsApplied(applied);
+        changed = true;
+    }
+    return { processed: true, changed };
+}
+
 async function processPendingMessageBatchWithLLM(context, store, settings, schema, frames, batchStartIndex, batchEndIndex, options = {}) {
     const source = Array.isArray(frames) ? frames : [];
     const safeStart = Math.max(0, Math.min(source.length - 1, Math.floor(Number(batchStartIndex) || 0)));
@@ -6029,10 +5203,17 @@ async function processPendingMessageBatchWithLLM(context, store, settings, schem
     const startFrame = source[safeStart];
     const startFrameSeq = Number(startFrame?.seq || 0);
     const extractionMinSeq = Number.isFinite(startFrameSeq) ? Math.max(0, Math.floor(startFrameSeq)) : null;
+    if (settings?.extractConcurrent === true) {
+        return await processConcurrentBatch(context, store, settings, schema, extractBatch, {
+            maxSeq: extractionMaxSeq,
+            minSeq: extractionMinSeq,
+            abortSignal: options?.abortSignal || null,
+            onPhaseProgress: options?.onPhaseProgress,
+        });
+    }
     const operations = await extractNodesWithLLM(context, store, settings, schema, extractBatch, {
         maxSeq: extractionMaxSeq,
         abortSignal: options?.abortSignal || null,
-        rebuildCreateOnly: Boolean(options?.rebuildCreateOnly),
         crawlGraph: String(settings?.extractMode || '').toLowerCase() === 'crawl'
             ? await buildExtractionCrawlGraph(context, store, settings, schema, extractBatch, { maxSeq: extractionMaxSeq, abortSignal: options?.abortSignal || null })
             : null,
@@ -6041,12 +5222,13 @@ async function processPendingMessageBatchWithLLM(context, store, settings, schem
         return { processed: true, changed: false };
     }
 
-    applyExtractionOpsImpl(store, operations, {
+    const applied = applyExtractionOpsImpl(store, operations, {
         maxSeq: extractionMaxSeq,
         minSeq: extractionMinSeq,
         context,
         settings,
     });
+    assertExtractionOpsApplied(applied);
 
     return { processed: true, changed: true };
 }
@@ -6058,7 +5240,9 @@ async function processPendingMessageBatchWithLLM(context, store, settings, schem
  * (`processPendingMessageBatchWithLLM`) and by the public write API
  * (`write-api.js`, Task 19). The function mutates `store` and returns a
  * report of which ops applied vs. which were rejected; it never throws on
- * individual op failures so a partial batch still commits as much as it can.
+ * individual op failures, so the caller decides whether a rejection is
+ * fatal (`assertExtractionOpsApplied` for the extraction pipeline, the
+ * reported `rejected` list for the public write API).
  *
  * Supported op shapes (matches the in-tree extraction tool schema):
  *   - { op: 'create', type, title, fields, ref?, links?, nodeId? } — upsert
@@ -6162,10 +5346,27 @@ export function applyExtractionOpsImpl(store, operations, {
                 const clearFields = Array.isArray(item?.clearFields)
                     ? item.clearFields.map(key => String(key || '').trim()).filter(Boolean)
                     : [];
+                if (isRollupNode(targetNode)) {
+                    const disallowedSetKeys = Object.entries(setFields)
+                        .filter(([key, value]) => value !== undefined && value !== null && key !== 'summary')
+                        .map(([key]) => key);
+                    const disallowedClearKeys = clearFields.filter(key => key !== 'summary');
+                    const disallowedKeys = [...disallowedSetKeys, ...disallowedClearKeys];
+                    if (disallowedKeys.length > 0) {
+                        rejected.push({
+                            op: item,
+                            error: {
+                                code: 'ROLLUP_FIELDS_RESTRICTED',
+                                message: `edit: rollup node ${nodeId} only permits editing title or summary (disallowed: ${disallowedKeys.join(', ')}).`,
+                            },
+                        });
+                        continue;
+                    }
+                }
                 if (!targetNode.fields || typeof targetNode.fields !== 'object' || Array.isArray(targetNode.fields)) {
                     targetNode.fields = {};
                 }
-                if (Boolean(item?.hasTitlePatch)) {
+                if (item?.hasTitlePatch) {
                     const patchedTitle = normalizeText(item?.title || '');
                     if (patchedTitle) {
                         targetNode.title = patchedTitle;
@@ -6283,6 +5484,29 @@ export function applyExtractionOpsImpl(store, operations, {
     return { applied, rejected };
 }
 
+/**
+ * Fail the extraction batch when any operation was rejected.
+ *
+ * The extraction pipeline applies a batch and then commits its seq
+ * watermark; a rejection means part of the batch never reached the store,
+ * so committing the watermark would drop that content permanently. The
+ * batch loop wraps each attempt in a rollback snapshot, so throwing here
+ * rolls the partial batch back and retries it.
+ *
+ * @param {{ applied: object[], rejected: Array<{ op: object, error: { code: string, message: string } }> }} result
+ *     report returned by `applyExtractionOpsImpl`
+ * @throws {Error} when `result.rejected` is non-empty
+ */
+export function assertExtractionOpsApplied(result) {
+    if (result.rejected.length === 0) {
+        return;
+    }
+    const { error } = result.rejected[0];
+    throw new Error(
+        `Extraction operations rejected: ${result.rejected.length} (first: ${error.code} ${error.message})`,
+    );
+}
+
 async function runExtractionForStore(context, store, {
     force = false,
     startSeq = null,
@@ -6291,7 +5515,7 @@ async function runExtractionForStore(context, store, {
     onBatchStart = null,
     onBatchApplied = null,
     onCompressionApplied = null,
-    rebuildCreateOnly = false,
+    onPhaseProgress = null,
     getEffectiveLatestSeq = null,
 } = {}) {
     const settings = getEffectiveSettings(context, getSettings());
@@ -6337,7 +5561,7 @@ async function runExtractionForStore(context, store, {
 
     const schema = getEffectiveNodeTypeSchema(context, settings);
     const compressionStats = createCompressionStats();
-    const frameErrorRetries = Math.max(0, Math.min(10, Math.floor(Number(settings?.toolCallRetryMax) || 0)));
+    const frameErrorRetries = normalizeToolCallRetryMax(settings?.toolCallRetryMax, 0);
     const extractBatchTurns = Math.max(
         1,
         Math.floor(Number(settings?.extractBatchTurns || defaultSettings.extractBatchTurns || 1)),
@@ -6377,6 +5601,18 @@ async function runExtractionForStore(context, store, {
         }
         let success = false;
         let lastFrameError = null;
+        // The in-round progress callback carries only the stage and the counts;
+        // the batch layer adds the seq range this round covers.
+        const batchOnPhaseProgress = typeof onPhaseProgress === 'function'
+            ? ({ stage, done, total }) => onPhaseProgress({
+                stage,
+                done,
+                total,
+                beginSeq: Number(startFrame?.seq || 0),
+                endSeq: Number(endFrame?.seq || 0),
+                latestSeq,
+            })
+            : null;
         for (let attempt = 0; attempt <= frameErrorRetries; attempt++) {
             const attemptSnapshot = captureRollbackSnapshot(store);
             try {
@@ -6391,7 +5627,7 @@ async function runExtractionForStore(context, store, {
                     {
                         compressionStats,
                         abortSignal,
-                        rebuildCreateOnly: Boolean(rebuildCreateOnly),
+                        onPhaseProgress: batchOnPhaseProgress,
                     },
                 );
                 success = Boolean(batchResult?.processed);
@@ -6503,22 +5739,24 @@ export function formatNodeBrief(node, settings = null, context = null, extra = {
     const spec = settings ? getSemanticTypeSpec(settings, node?.type, context) : null;
     const out = {
         ...buildLlmFriendlyNodeProjection(node, spec),
+        semantic_depth: Number(node?.semanticDepth ?? node?.metadata?.semantic_depth ?? 0),
+        parent_id: String(node?.parentId || ''),
         child_count: Array.isArray(node?.childrenIds) ? node.childrenIds.length : 0,
+        editable: isRollupNode(node) ? false : Boolean(spec?.editable),
         ...extra,
     };
-    // Carry node.floorRange through to the brief view so the read-api's
-    // freezeNodeBriefView can preserve it for the orchestrator-tools layer
-    // (which translates the seq range to chat[] coords for the LLM).
-    // Stamped by A3 extraction; only present for types whose schema sets
-    // `recordsFloorRange: true`. Spread comes after `extra` to win when a
-    // caller overrides explicitly.
+    // Carry node.floorRange through as `floor_range` so every brief row is
+    // snake_case end to end and orchestrator-tools can translate the seq range
+    // to chat[] coords for the LLM. Stamped by A3 extraction; only present for
+    // types whose schema sets `recordsFloorRange: true`. Spread comes after
+    // `extra` to win when a caller overrides explicitly.
     const rawFloorRange = node?.floorRange;
     if (rawFloorRange
         && typeof rawFloorRange === 'object'
         && typeof rawFloorRange.start === 'number' && Number.isFinite(rawFloorRange.start)
         && typeof rawFloorRange.end === 'number' && Number.isFinite(rawFloorRange.end)) {
-        if (out.floorRange === undefined) {
-            out.floorRange = { start: rawFloorRange.start, end: rawFloorRange.end };
+        if (out.floor_range === undefined) {
+            out.floor_range = { start: rawFloorRange.start, end: rawFloorRange.end };
         }
     }
     return out;
@@ -6530,7 +5768,10 @@ function formatNodeDetail(node, settings = null, context = null, extra = {}) {
         ...buildLlmFriendlyNodeProjection(node, spec),
         semantic_depth: Number(node?.semanticDepth || 0),
         semantic_rollup: Boolean(node?.semanticRollup),
+        parent_id: String(node?.parentId || ''),
+        child_count: Array.isArray(node?.childrenIds) ? node.childrenIds.length : 0,
         children: Array.isArray(node?.childrenIds) ? node.childrenIds : [],
+        editable: isRollupNode(node) ? false : Boolean(spec?.editable),
         ...extra,
     };
 }
@@ -6559,7 +5800,7 @@ function buildRecallDebugCoreChat(context, queryText, settings = null) {
     const source = Array.isArray(context?.chat) ? context.chat : [];
     const recentTurns = Math.max(
         1,
-        Math.min(60, Math.floor(Number(settings?.recentRawTurns ?? defaultSettings.recentRawTurns))),
+        sanitizeRecallQueryMessages(settings?.recallQueryMessages, defaultSettings.recallQueryMessages),
     );
     const recentMessageLimit = Math.max(2, recentTurns * 2);
     const history = [];
@@ -6705,7 +5946,7 @@ async function runQueryRewrite(context, settings, queryBundle, opts = {}) {
         return null;
     }
     const llmPresetName = String(settings?.ragRewriteLlmPresetName || '').trim();
-    const systemPrompt = String(settings?.ragRewriteSystemPrompt || '').trim() || DEFAULT_RAG_REWRITE_SYSTEM_PROMPT;
+    const systemPrompt = readStoredPrompt(settings?.ragRewriteSystemPrompt, 'Query rewrite system prompt');
     const recentMessages = Array.isArray(queryBundle?.recent_messages) ? queryBundle.recent_messages : [];
     if (recentMessages.length === 0) {
         return null;
@@ -6719,14 +5960,14 @@ async function runQueryRewrite(context, settings, queryBundle, opts = {}) {
     const rewriteInputTail = [
         '  </recent_dialogue_context>',
         '  <task>',
-        '  Following the system rules above, produce one sentence optimised for vector recall of related past memory-graph events. Output strictly via the rewrite_recall_query function call.',
+        '  Invoke rewrite_recall_query for the recent_dialogue_context above.',
         '  </task>',
         '</rewrite_recall_query_input>',
     ].join('\n');
     const roleSplitChatMessages = buildRoleSplitChatMessages(recentMessages, context);
 
     try {
-        const args = await requestSingleFunctionCallWithRetry(context, settings, {
+        const args = await requestMgFunctionCall(context, settings, {
             taskMessages: [
                 { role: 'system', content: systemPrompt },
                 { role: 'system', content: rewriteInputHead },
@@ -6797,6 +6038,10 @@ function buildLastUserAnchor(context, payloadMessages) {
     }
 
     return buildLastUserAnchorFromMessages(payloadMessages);
+}
+
+export function invalidateLatestRecallSnapshot() {
+    latestRecallSnapshot = null;
 }
 
 function canReuseLatestRecallSnapshot(chatKey, anchor) {
@@ -6909,9 +6154,9 @@ export function buildProjectedEdges(store, {
             continue;
         }
         // Symmetric relations (allied_with / hostile_to / family_of /
-        // partner_of) collapse direction: A→B and B→A merge into a single row
-        // with canonical from = lexicographically smaller id. Non-symmetric
-        // relations keep direction in the key.
+        // partner_of / related) collapse direction: A→B and B→A merge into a
+        // single row with canonical from = lexicographically smaller id.
+        // Non-symmetric relations keep direction in the key.
         const isSymmetric = SYMMETRIC_RELATIONS.has(edgeType);
         const canonicalFrom = isSymmetric && fromVisible > toVisible ? toVisible : fromVisible;
         const canonicalTo = isSymmetric && fromVisible > toVisible ? fromVisible : toVisible;
@@ -7041,17 +6286,45 @@ export function isRecallDiagnosticNode(node) {
     return type === 'recall' || type.startsWith('recall_');
 }
 
-export function collectRootCandidates(store, settings, queryBundle = { fullText: '' }, alwaysInjectNodes = [], context = null, {
-    latestSeqIndex = -1,
-    excludeMessages = 0,
-} = {}) {
+/**
+ * Build the route-stage candidate pool.
+ *
+ * The pool keeps every visible, selectable candidate and re-admits
+ * always-inject nodes that still have active children. Those nodes are
+ * injected at rollup granularity in the persistent projection; the route
+ * LLM must see them as drill seeds so it can pull the more specific
+ * descendants into the next pass. Always-inject nodes without children
+ * (threads, uncompressed leaves) stay out of the pool: they are already
+ * injected and have nothing to drill.
+ */
+export function buildRecallRouteCandidatePool(rootCandidates, alwaysInjectSet, store) {
+    const injectSet = alwaysInjectSet instanceof Set
+        ? alwaysInjectSet
+        : new Set(alwaysInjectSet || []);
+    const candidates = Array.isArray(rootCandidates) ? rootCandidates : [];
+    const picked = [];
+    const seen = new Set();
+    for (const node of candidates) {
+        const id = String(node?.id || '');
+        if (!id || seen.has(id)) {
+            continue;
+        }
+        if (injectSet.has(id) && getChildren(store, id).length === 0) {
+            continue;
+        }
+        seen.add(id);
+        picked.push(node);
+    }
+    return picked;
+}
+
+export function collectRootCandidates(store, settings, queryBundle = { fullText: '' }, alwaysInjectNodes = [], context = null) {
     void queryBundle;
     const schema = getEffectiveNodeTypeSchema(context, settings);
     const visibleRows = buildGraphNodeHints(store, schema, 0);
     const visibleNodes = visibleRows
         .map((row) => store?.nodes?.[String(row?.id || '')] || null)
-        .filter((node) => Boolean(node) && !node.archived && !isRecallDiagnosticNode(node))
-        .filter((node) => !isNodeInRecentExcludeWindow(node, latestSeqIndex, excludeMessages));
+        .filter((node) => Boolean(node) && !node.archived && !isRecallDiagnosticNode(node));
     const merged = [
         ...getSortedNodesByRecency(alwaysInjectNodes.filter(Boolean)),
         ...getSortedNodesByRecency(visibleNodes),
@@ -7078,7 +6351,7 @@ function normalizeEdgeTypeList(rawTypes) {
 }
 
 async function chooseRecallRoute(context, settings, recallState) {
-    const routeSystemPrompt = String(settings?.recallRouteSystemPrompt || '').trim() || DEFAULT_RECALL_ROUTE_SYSTEM_PROMPT;
+    const routeSystemPrompt = readStoredPrompt(settings?.recallRouteSystemPrompt, 'Recall Routing Prompt');
     const alwaysInjectIds = Array.isArray(recallState?.alwaysInjectIds) ? recallState.alwaysInjectIds : [];
     const candidateSet = new Set((recallState.candidates || []).map(node => String(node?.id || '')).filter(Boolean));
     if (candidateSet.size === 0) {
@@ -7104,7 +6377,11 @@ async function chooseRecallRoute(context, settings, recallState) {
             visibleNodeIds: candidateSet,
             edgeSummaryLimit: 8,
         });
-        if (brief) return brief;
+        // The read-api brief derives `always_inject` from the last recorded
+        // injection snapshot, which is stale until the pipeline settles for
+        // this run. Override with the live set the route prompt was built
+        // from so drillable always-inject rows stay marked correctly.
+        if (brief) return { ...brief, always_inject: alwaysInjectIds.includes(id) };
         // Fallback: node was dropped from the live store between candidate
         // collection and this point (archived / merged). Reconstruct the
         // legacy shape so the route LLM still sees a row for it.
@@ -7117,13 +6394,14 @@ async function chooseRecallRoute(context, settings, recallState) {
 
     const schemaOverview = readApi.getSchema().types.map(spec => ({
         id: spec.type,
-        table_name: spec.tableName,
-        table_columns: spec.tableColumns,
-        required_columns: spec.requiredColumns,
-        force_update: Boolean(spec.forceUpdate),
-        always_inject: Boolean(spec.alwaysInject),
+        table_name: spec.table_name,
+        table_columns: spec.table_columns,
+        required_columns: spec.required_columns,
+        force_update: Boolean(spec.force_update),
+        extract_every_n: Number(spec.extract_every_n),
+        always_inject: Boolean(spec.always_inject),
         editable: Boolean(spec.editable),
-        compression_mode: String(spec.compressionMode || 'none'),
+        compression_mode: String(spec.compression_mode || 'none'),
     }));
 
     try {
@@ -7136,8 +6414,6 @@ async function chooseRecallRoute(context, settings, recallState) {
             alwaysInjectNodeIds: alwaysInjectIds,
             schemaOverview,
             selectionConstraints: {
-                recent_message_window: Math.max(3, Number(settings.recentRawTurns ?? defaultSettings.recentRawTurns)),
-                injection_exclude_recent_messages: Math.max(0, Number(settings.recentRawTurns ?? defaultSettings.recentRawTurns)),
                 recall_query_recent_messages: sanitizeRecallQueryMessages(settings.recallQueryMessages),
             },
         });
@@ -7154,6 +6430,7 @@ async function chooseRecallRoute(context, settings, recallState) {
             ],
             apiPresetName: settings.recallApiPresetName || '',
             promptPresetName: String(settings.recallPresetName || '').trim(),
+            includeWorldInfo: settings?.recallIncludeWorldInfo !== false,
             worldInfoMessages: Array.isArray(recallState?.worldInfoMessages) ? recallState.worldInfoMessages : null,
             runtimeWorldInfo: recallState?.runtimeWorldInfo && typeof recallState.runtimeWorldInfo === 'object'
                 ? recallState.runtimeWorldInfo
@@ -7218,17 +6495,14 @@ async function chooseRecallRoute(context, settings, recallState) {
             reason: String(parsed?.reason || ''),
         };
     } catch (error) {
-        if (isAbortError(error, recallState?.abortSignal || null)) {
-            throw error;
+        // A route failure means recall did not produce a selection. Do not
+        // fall back to "select every candidate": that turns an outage into a
+        // cached, plausible-looking recall result and injects nodes the model
+        // never chose. Propagate so the caller can surface it and skip caching.
+        if (!isAbortError(error, recallState?.abortSignal || null)) {
+            console.warn(`[${MODULE_NAME}] recall route failed`, error);
         }
-        console.warn(`[${MODULE_NAME}] recall route failed`, error);
-        return {
-            action: 'finalize',
-            selected_node_ids: recallState.candidates.map(node => node.id),
-            expand_plan: [],
-            referenced_always_inject_ids: [],
-            reason: 'Fallback route used.',
-        };
+        throw error;
     }
 }
 
@@ -7317,7 +6591,7 @@ export function expandRouteCandidates(store, route, rootCandidates) {
 }
 
 async function chooseFocusNodes(context, settings, recallState) {
-    const finalizeSystemPrompt = String(settings?.recallFinalizeSystemPrompt || '').trim() || DEFAULT_RECALL_FINALIZE_SYSTEM_PROMPT;
+    const finalizeSystemPrompt = readStoredPrompt(settings?.recallFinalizeSystemPrompt, 'Recall Selection Prompt');
     const alwaysInjectIds = Array.isArray(recallState?.alwaysInjectIds) ? recallState.alwaysInjectIds : [];
     const candidateSet = new Set((recallState.candidates || []).map(node => String(node?.id || '')).filter(Boolean));
     if (candidateSet.size === 0) {
@@ -7344,12 +6618,7 @@ async function chooseFocusNodes(context, settings, recallState) {
             alwaysInjectNodeIds: alwaysInjectIds,
             routeResult: recallState.route || {},
             selectionConstraints: {
-                include_non_event_nodes: true,
-                require_event_continuity: true,
-                recent_message_window: Math.max(3, Number(settings.recentRawTurns ?? defaultSettings.recentRawTurns)),
-                injection_exclude_recent_messages: Math.max(0, Number(settings.recentRawTurns ?? defaultSettings.recentRawTurns)),
                 recall_query_recent_messages: sanitizeRecallQueryMessages(settings.recallQueryMessages),
-                min_event_nodes_if_available: 2,
             },
         });
         const roleSplitChatMessages = buildRoleSplitChatMessages(
@@ -7365,6 +6634,7 @@ async function chooseFocusNodes(context, settings, recallState) {
             ],
             apiPresetName: settings.recallApiPresetName || '',
             promptPresetName: String(settings.recallPresetName || '').trim(),
+            includeWorldInfo: settings?.recallIncludeWorldInfo !== false,
             worldInfoMessages: Array.isArray(recallState?.worldInfoMessages) ? recallState.worldInfoMessages : null,
             runtimeWorldInfo: recallState?.runtimeWorldInfo && typeof recallState.runtimeWorldInfo === 'object'
                 ? recallState.runtimeWorldInfo
@@ -7397,14 +6667,12 @@ async function chooseFocusNodes(context, settings, recallState) {
             reason: String(parsed?.reason || ''),
         };
     } catch (error) {
-        if (isAbortError(error, recallState?.abortSignal || null)) {
-            throw error;
+        // Same contract as chooseRecallRoute: a failed finalize is not a
+        // selection. Never cache or inject the whole candidate set.
+        if (!isAbortError(error, recallState?.abortSignal || null)) {
+            console.warn(`[${MODULE_NAME}] recall select failed`, error);
         }
-        console.warn(`[${MODULE_NAME}] recall select failed`, error);
-        return {
-            selected_node_ids: recallState.candidates.map(node => node.id),
-            reason: 'Fallback selection used.',
-        };
+        throw error;
     }
 }
 
@@ -7486,41 +6754,20 @@ export function selectVisibleNodesForType(store, typeNodes, type, compressionMod
 }
 
 export function collectAlwaysInjectNodes(store, settings, context = null, options = {}) {
-    // `options.seqWindowFrom?: number` — when set, post-filter the picked nodes
-    // to DROP those whose `node.seqTo >= seqWindowFrom` (boundary exclusive on
-    // the kept side: keep `seqTo < seqWindowFrom` only). When unset / non-finite,
-    // behavior is unchanged. The window is applied after per-type selection so
-    // type / compression behavior is preserved.
-    //
-    // Caller intent: `seqWindowFrom` is the lower bound of the raw-visible
-    // recent-turns window. Nodes whose seqTo lands inside that window are
-    // already covered by raw text in the prompt, so injecting their semantic
-    // summary again is redundant; only nodes that end strictly before the
-    // raw-visible region carry information the main context cannot otherwise
-    // see.
-    //
     // `options.seqCutoffFrom?: number` — when finite, DROP any picked node
     // whose `seqTo < seqCutoffFrom`. Kept side is inclusive on the lower
-    // bound: keep `seqTo >= seqCutoffFrom` only. Unlike `seqWindowFrom`
-    // (which drops NEW nodes because raw text already covers them), this
-    // filter drops OLD nodes past a user-configured recency horizon —
-    // they fall back to recall-only. Applied uniformly to ALL always-inject
-    // types INCLUDING `event_table` AND latestOnly types (character_sheet
-    // etc.): if a latestOnly entity has not been updated within the recency
-    // horizon, its snapshot is not injected persistently and must be
-    // recalled on demand.
+    // bound: keep `seqTo >= seqCutoffFrom` only. This filter drops OLD nodes
+    // past a user-configured recency horizon — they fall back to recall-only.
+    // Applied uniformly to ALL always-inject types INCLUDING `event_table`
+    // AND latestOnly types (character_sheet etc.): if a latestOnly entity has
+    // not been updated within the recency horizon, its snapshot is not
+    // injected persistently and must be recalled on demand.
     //
     // Dropped nodes remain in the recall candidate pool automatically
     // because the caller derives the "always-inject id set" from THIS
     // function's return value — a node not in that set is not excluded
     // from recall route candidates (see `routeCandidates` filter in
     // `runRecallPipeline`).
-    //
-    // latestOnly types (character_sheet / location_state / thread) are
-    // intentionally exempt from `seqWindowFrom` only — their picked nodes
-    // are current-truth snapshots that must inject even when their seqTo
-    // overlaps the raw-visible window, otherwise the main context loses
-    // authoritative state. They are NOT exempt from `seqCutoffFrom`.
     const alwaysSpecs = getEffectiveNodeTypeSchema(context, settings)
         .filter((spec) => {
             const tableName = String(spec?.tableName || '').trim().toLowerCase();
@@ -7529,7 +6776,6 @@ export function collectAlwaysInjectNodes(store, settings, context = null, option
         })
         .map(spec => ({
             type: String(spec.id || '').toLowerCase(),
-            latestOnly: Boolean(spec?.latestOnly),
             compression: getSemanticCompressionConfig(settings, String(spec.id || '').toLowerCase(), context),
         }))
         .filter(spec => spec.type);
@@ -7537,7 +6783,6 @@ export function collectAlwaysInjectNodes(store, settings, context = null, option
         return [];
     }
 
-    const latestOnlyTypes = new Set(alwaysSpecs.filter(spec => spec.latestOnly).map(spec => spec.type));
     const picked = [];
     const seen = new Set();
     for (const spec of alwaysSpecs) {
@@ -7558,30 +6803,17 @@ export function collectAlwaysInjectNodes(store, settings, context = null, option
         }
     }
 
-    const seqWindowFromRaw = Number(options?.seqWindowFrom);
-    const windowed = Number.isFinite(seqWindowFromRaw)
-        ? picked.filter((node) => {
-            const nodeType = String(node?.type || '').toLowerCase();
-            // latestOnly types are exempt — their snapshots are current truth
-            // and must inject even when seqTo overlaps the raw-visible window.
-            if (latestOnlyTypes.has(nodeType)) {
-                return true;
-            }
-            return Number.isFinite(Number(node?.seqTo)) && Number(node.seqTo) < seqWindowFromRaw;
-        })
-        : picked;
-
     // Recency horizon cutoff: within any type (latestOnly INCLUDED), drop
     // nodes whose seqTo is strictly less than seqCutoffFrom. Dropped nodes
     // fall back to recall-only (see class comment above).
     const seqCutoffFromRaw = Number(options?.seqCutoffFrom);
     const capped = Number.isFinite(seqCutoffFromRaw)
-        ? windowed.filter((node) => {
+        ? picked.filter((node) => {
             const toSeq = Number(node?.seqTo);
             if (!Number.isFinite(toSeq)) return false;
             return toSeq >= seqCutoffFromRaw;
         })
-        : windowed;
+        : picked;
 
     return capped.sort(compareNodesByTimeline);
 }
@@ -7595,27 +6827,6 @@ function getNodeSeqRange(node) {
 
 export function getLatestSeqIndex(store) {
     return Math.max(-1, getStoreCoveredSeqTo(store));
-}
-
-// Compute the seq-based lower bound for the raw-visible recent-turns window.
-// Nodes whose seqTo lands at or above this bound are already covered by
-// raw dialogue in the main prompt, so persistent injection of their
-// semantic form is redundant.
-//
-// Returns `undefined` when `recentRawTurns <= 0` — callers should omit the
-// option from `collectAlwaysInjectNodes` in that case.
-//
-// PASSED BY: syncPersistentLorebookProjection only. Recall pipeline callers
-// intentionally do NOT pass this (recall candidate pool must remain
-// unaffected by the injection window so new always-inject nodes stay
-// recallable when relevant).
-export function computeRecentRawWindowFrom(store, settings) {
-    const recentRawTurns = Math.max(
-        0,
-        Math.floor(Number(settings?.recentRawTurns ?? defaultSettings.recentRawTurns)),
-    );
-    if (recentRawTurns <= 0) return undefined;
-    return Math.max(0, getLatestSeqIndex(store) - recentRawTurns + 1);
 }
 
 // Compute the seq-based lower bound for the persistent-injection recency
@@ -7651,14 +6862,8 @@ export function computePersistentInjectionSeqCutoff(store, settings) {
 
 // Build the `options` object recall pipelines pass to
 // `collectAlwaysInjectNodes`. Includes `seqCutoffFrom` (persistent-injection
-// recency horizon, so horizon-dropped nodes leave the always-inject set and
-// become recall candidates) but NEVER `seqWindowFrom` — the recall
-// candidate pool must be unaffected by the raw-visible recent-turns window
-// so new always-inject nodes remain recallable when relevant.
-//
-// Sync-persistent-injection uses `computeRecentRawWindowFrom` +
-// `computePersistentInjectionSeqCutoff` directly, not this helper — it
-// passes BOTH windows.
+// recency horizon) so horizon-dropped nodes leave the always-inject set and
+// become recall candidates.
 export function computeRecallAlwaysInjectOptions(store, settings) {
     const options = {};
     const seqCutoffFrom = computePersistentInjectionSeqCutoff(store, settings);
@@ -7703,19 +6908,6 @@ function getRecentMessagesByAssistantTurns(messages, keepAssistantTurns) {
     }
 
     return source.slice(startIndex);
-}
-
-export function isNodeInRecentExcludeWindow(node, latestSeqIndex, excludeMessages) {
-    const windowSize = Math.max(0, Number(excludeMessages || 0));
-    if (windowSize <= 0 || latestSeqIndex < 0 || !node) {
-        return false;
-    }
-    const toSeq = Number(node?.seqTo ?? NaN);
-    if (!Number.isFinite(toSeq)) {
-        return false;
-    }
-    const cutoff = latestSeqIndex - windowSize + 1;
-    return Number.isFinite(cutoff) && toSeq >= cutoff;
 }
 
 function toMarkdownTable(headers, rows) {
@@ -7808,11 +7000,29 @@ function buildFocusTablesText(nodes, settings, options = {}, context = null) {
             const semanticType = String(bucket.slice('semantic:'.length) || '').trim().toLowerCase();
             const spec = schemaMap.get(semanticType);
             const columns = Array.isArray(spec?.tableColumns) ? spec.tableColumns : [];
+            bucketTitle = `${tablePrefix} ${spec?.tableName || semanticType || bucket}`;
             if (columns.length > 0) {
+                const isSingleSummarySchema = columns.length === 1 && String(columns[0] || '').trim().toLowerCase() === 'summary';
+                if (!isSingleSummarySchema) {
+                    const rollupNodes = bucketNodes.filter(isRollupNode);
+                    const leafNodes = bucketNodes.filter(node => !isRollupNode(node));
+                    if (rollupNodes.length > 0) {
+                        const rollupTable = toMarkdownTable(['summary'], rollupNodes.map(node => [getNodeSummary(node)]));
+                        if (rollupTable) {
+                            blocks.push(`[Table: ${bucketTitle} (Summaries)]\n${rollupTable}`);
+                        }
+                    }
+                    if (leafNodes.length > 0) {
+                        const leafTable = toMarkdownTable(columns, leafNodes.map(node => columns.map(column => getTableCellValueFromNode(node, column))));
+                        if (leafTable) {
+                            blocks.push(`[Table: ${bucketTitle}]\n${leafTable}`);
+                        }
+                    }
+                    continue;
+                }
                 headers = columns;
                 rows = bucketNodes.map(node => columns.map(column => getTableCellValueFromNode(node, column)));
             }
-            bucketTitle = `${tablePrefix} ${spec?.tableName || semanticType || bucket}`;
         }
 
         const table = toMarkdownTable(headers, rows);
@@ -7824,15 +7034,6 @@ function buildFocusTablesText(nodes, settings, options = {}, context = null) {
 
     return blocks.join('\n\n');
 }
-
-const DEFAULT_MANAGED_LOREBOOK_ENTRY_CONFIG = Object.freeze({
-    position: Number(newWorldInfoEntryTemplate.position ?? world_info_position.before),
-    depth: Math.max(0, Math.min(10000, Math.floor(Number(newWorldInfoEntryTemplate.depth ?? 4) || 0))),
-    role: [extension_prompt_roles.SYSTEM, extension_prompt_roles.USER, extension_prompt_roles.ASSISTANT]
-        .includes(Number(newWorldInfoEntryTemplate.role))
-        ? Number(newWorldInfoEntryTemplate.role)
-        : extension_prompt_roles.SYSTEM,
-});
 
 function normalizeManagedLorebookEntryConfig(entryConfig = {}, fallbackConfig = DEFAULT_MANAGED_LOREBOOK_ENTRY_CONFIG) {
     const fallback = fallbackConfig && typeof fallbackConfig === 'object'
@@ -8104,16 +7305,12 @@ async function syncPersistentLorebookProjection(context, settings, store) {
             alwaysInjectNodes: [],
         };
     }
-    // seqWindowFrom (raw-visible recent-turns window) and seqCutoffFrom
-    // (persistent-injection recency horizon) are both derived from settings
-    // via the exported helpers so recall pipeline call sites can compute
-    // the same seqCutoffFrom bound — that's how horizon-dropped nodes
-    // fall back to being recallable instead of vanishing from both
-    // channels. See computePersistentInjectionSeqCutoff docs.
-    const seqWindowFrom = computeRecentRawWindowFrom(store, settings);
+    // seqCutoffFrom (persistent-injection recency horizon) is derived via
+    // computePersistentInjectionSeqCutoff so sync and recall sides share the
+    // exact same bound — horizon-dropped nodes fall back to recall instead of
+    // vanishing from both channels.
     const seqCutoffFrom = computePersistentInjectionSeqCutoff(store, settings);
     const collectOptions = {};
-    if (seqWindowFrom !== undefined) collectOptions.seqWindowFrom = seqWindowFrom;
     if (seqCutoffFrom !== undefined) collectOptions.seqCutoffFrom = seqCutoffFrom;
     const alwaysInjectNodes = collectAlwaysInjectNodes(
         store,
@@ -8218,8 +7415,8 @@ async function runLLMDrivenRecall(context, store, payload) {
     const runtimeWorldInfo = buildRuntimeWorldInfoFromPayload(payload);
     const forceWorldInfoResimulate = Boolean(payload?.forceWorldInfoResimulate);
     const worldInfoMessages = Array.isArray(payload?.coreChat) ? payload.coreChat : [];
-    // Recall-side always-inject set is horizon-adjusted (seqCutoffFrom) but
-    // NOT window-adjusted (seqWindowFrom) — see computeRecallAlwaysInjectOptions.
+    // Recall-side always-inject set is horizon-adjusted (seqCutoffFrom)
+    // via computeRecallAlwaysInjectOptions.
     const alwaysInjectNodes = collectAlwaysInjectNodes(
         store,
         settings,
@@ -8227,22 +7424,17 @@ async function runLLMDrivenRecall(context, store, payload) {
         computeRecallAlwaysInjectOptions(store, settings),
     );
     const latestSeqIndex = getLatestSeqIndex(store);
-    const excludeMessages = Math.max(0, Number(settings.recentRawTurns ?? defaultSettings.recentRawTurns));
-    const rootCandidates = collectRootCandidates(store, settings, queryBundle, alwaysInjectNodes, context, {
-        latestSeqIndex,
-        excludeMessages,
-    });
+    const rootCandidates = collectRootCandidates(store, settings, queryBundle, alwaysInjectNodes, context);
     const maxIterations = Math.max(2, Math.min(6, Number(settings.recallMaxIterations || 3)));
     const trace = [];
     const alwaysInjectIds = alwaysInjectNodes.map(node => String(node?.id || '')).filter(Boolean);
     const alwaysInjectSet = new Set(alwaysInjectIds);
-    const routeCandidates = rootCandidates.filter((node) => node?.id && !alwaysInjectSet.has(String(node.id)));
+    const routeCandidates = buildRecallRouteCandidatePool(rootCandidates, alwaysInjectSet, store);
 
     if (routeCandidates.length === 0) {
         trace.push({
             step: 'skip_recall_route_no_candidates',
             latest_seq: latestSeqIndex,
-            exclude_messages: excludeMessages,
             always_inject_count: alwaysInjectNodes.length,
         });
         if (alwaysInjectNodes.length > 0) {
@@ -8394,32 +7586,17 @@ async function runLLMDrivenRecall(context, store, payload) {
         });
     }
 
-    const excludedNodeIds = [];
-    const filteredSelectedNodes = selectedNodes.filter((node) => {
-        const excluded = isNodeInRecentExcludeWindow(node, latestSeqIndex, excludeMessages);
-        if (excluded && node?.id) {
-            excludedNodeIds.push(node.id);
-        }
-        return !excluded;
-    }).sort(compareNodesByTimeline);
-    if (excludeMessages > 0 && excludedNodeIds.length > 0) {
-        trace.push({
-            step: 'exclude_recent_window',
-            exclude_messages: excludeMessages,
-            latest_seq: latestSeqIndex,
-            excluded_node_ids: excludedNodeIds,
-        });
-    }
+    const sortedSelectedNodes = selectedNodes.slice().sort(compareNodesByTimeline);
 
     return {
-        selectedNodes: filteredSelectedNodes,
+        selectedNodes: sortedSelectedNodes,
         alwaysInjectNodes,
         query,
         trace,
     };
 }
 
-async function rebuildStoreFromCurrentChat(context, { abortSignal = null, onBatchStart = null } = {}) {
+async function rebuildStoreFromCurrentChat(context, { abortSignal = null, onBatchStart = null, onPhaseProgress = null } = {}) {
     const chatKey = getChatKey(context);
     const target = memoryStoreTargets.get(chatKey) || buildMemoryTargetFromContext(context);
     if (!target) {
@@ -8442,6 +7619,7 @@ async function rebuildStoreFromCurrentChat(context, { abortSignal = null, onBatc
         showCompressionToast: false,
         abortSignal,
         onBatchStart,
+        onPhaseProgress,
         onBatchApplied: async ({ endSeq }) => {
             if (!hasCommittedBatch) {
                 const currentBatchEntries = getRollbackHistory(chatKey)
@@ -8463,7 +7641,6 @@ async function rebuildStoreFromCurrentChat(context, { abortSignal = null, onBatc
                 { syncPersistentProjection: true, floor: seqToFloor(context, batchEndSeq) },
             );
         },
-        rebuildCreateOnly: true,
     });
     const latestSeq = Math.max(0, Number(rebuilt?.lastExtractionDebug?.latestSeq || 0));
     if (!extracted && latestSeq > 0 && String(rebuilt?.lastExtractionDebug?.reason || '') !== 'no_graph_changes') {
@@ -8507,24 +7684,6 @@ function buildPlayableFramesFromContext(context) {
     return frames;
 }
 
-function rebaseStoreToChatBaseline(store, context) {
-    if (!store || typeof store !== 'object') {
-        return;
-    }
-    const baselineSeq = Math.max(0, Math.floor(Number(buildPlayableFramesFromContext(context).length || 0)));
-    for (const node of Object.values(store.nodes || {})) {
-        if (!node || typeof node !== 'object') {
-            continue;
-        }
-        node.seqTo = baselineSeq;
-    }
-    store.appliedSeqTo = baselineSeq;
-    store.loggedSeqTo = baselineSeq;
-    store.seqCounter = baselineSeq;
-    store.lastRecallTrace = [];
-    store.lastRecallProjection = null;
-}
-
 function computeExtractionWindow(context, store, startSeq = null, settings = null) {
     const effectiveSettings = settings || getEffectiveSettings(context, getSettings());
     const frames = buildPlayableFramesFromContext(context);
@@ -8550,6 +7709,16 @@ function formatExtractionRangeToast(beginSeq, endSeq, latestSeq) {
     const end = Math.max(begin, Math.floor(Number(endSeq || begin)));
     const latest = Math.max(end, Math.floor(Number(latestSeq || end)));
     return i18nFormat('Memory graph update running... seq ${0}-${1} / latest ${2}', begin, end, latest);
+}
+
+function formatExtractionPhaseToast(stage, done, total) {
+    const kind = String(stage || '').trim().toLowerCase();
+    if (kind === 'edges') {
+        return i18n('Edge stage');
+    }
+    const safeDone = Math.max(0, Math.floor(Number(done) || 0));
+    const safeTotal = Math.max(0, Math.floor(Number(total) || 0));
+    return i18nFormat('Node stage ${0}/${1}', safeDone, safeTotal);
 }
 
 function truncateStoreFromSeq(store, fromSeq, chatKey = '') {
@@ -8677,23 +7846,202 @@ export async function searchGraphSimilarNodes(context, query, { topK = 20 } = {}
     return await findSimilarNodes(String(query || ''), store, profile, getChatKey(context), { topK });
 }
 
-/** Assemble the graph-iteration studio's deps from module-scope helpers. */
-async function openGraphIterationStudioWithDeps(context) {
-    const settings = getSettings();
-    await openGraphIterationStudio({
-        context,
-        settings,
-        ensureStoreSyncedWithChat,
-        commitGraphUiMutation,
-        getChatKey,
-        getEffectiveSettings,
-        getEffectiveNodeTypeSchema,
-        syncGraphVectorsAfterMutation,
-        readChatRange,
-        searchGraphSimilarNodes,
-        i18n,
-        i18nFormat,
-    });
+/**
+ * Run the configured recall strategy and classify the outcome.
+ *
+ * `outcome: 'skip'` means the pipeline deliberately did not attempt recall
+ * (recall disabled, no recallable nodes, empty query). Any provider,
+ * transport, or tool-validation failure throws — the caller must not cache
+ * or inject a result for those.
+ */
+async function collectRecallSelection(context, store, payload, settings, {
+    chatKey,
+    alwaysInjectNodes,
+    recallRunToken,
+}) {
+    const recallMethod = String(settings.recallMethod || 'llm').trim().toLowerCase();
+    let selectedNodes = [];
+    let trace = [];
+    let outcome = 'success';
+
+    if (!settings.recallEnabled) {
+        trace = [{ step: 'skip_recall_disabled' }];
+        outcome = 'skip';
+    } else if (recallMethod === 'rag' && !hasRecallableNodes(store)) {
+        // Fresh chat (or a store whose nodes are all archived): there is
+        // nothing RAG could return, so skip the index sync, the optional
+        // query-rewrite LLM call, and the query embedding entirely.
+        trace = [{ step: 'skip_rag_recall_no_nodes' }];
+        outcome = 'skip';
+    } else if (recallMethod === 'rag') {
+        const queryBundle = getRecallQueryBundle(payload, context, settings);
+        const queryText = normalizeText(queryBundle.fullText || '');
+
+        // Ensure vector index is synced before first RAG recall
+        const vs = ensureVectorIndexState(store);
+        if (!vs.hashToNodeId || Object.keys(vs.hashToNodeId).length === 0) {
+            const syncVectorConfig = getVectorConfigFromSettings(settings);
+            const effectiveSchema = getEffectiveNodeTypeSchema(context, settings);
+            await syncVectorIndex(store, syncVectorConfig, chatKey, {
+                schema: effectiveSchema,
+                signal: payload?.signal,
+            });
+            // syncVectorIndex mutates store.vectorIndexState in place, which is
+            // a meta-sidecar field after Commit B. Without this persist call
+            // the freshly-built hash map would only live in memoryStoreCache
+            // and the next refreshMemoryStoreCacheFromFloorState would wipe
+            // it — forcing a re-embed on every chat reload.
+            //
+            // No try/catch: silently warning here was the reason RAG chats
+            // re-embedded the full corpus every recall. If the persist
+            // fails, let injectMemoryPrompts' outer catch surface it as a
+            // "Recall injection failed" notice so the user can act on the
+            // real failure (auth, disk, target changed) instead of paying
+            // the full-corpus cost on every subsequent turn.
+            await persistMemoryStoreByChatKey(context, chatKey, store, { syncPersistentProjection: false });
+        }
+
+        let rewrittenQuery = null;
+        const degradedReasons = [];
+        if (settings.ragUseQueryRewrite && String(settings.ragRewriteApiPresetName || '').trim()) {
+            try {
+                rewrittenQuery = await runQueryRewrite(context, settings, queryBundle, {
+                    abortSignal: payload?.signal || null,
+                    recallRunToken,
+                });
+            } catch (error) {
+                if (isAbortError(error, payload?.signal)) {
+                    throw error;
+                }
+                // The selection is still valid without a rewrite; record the
+                // degradation and use the raw query instead of failing recall.
+                console.warn(`[${MODULE_NAME}] Query rewrite failed; using raw query`, error);
+                degradedReasons.push('Query rewrite failed, used raw query');
+            }
+            throwIfRecallRunInvalid(recallRunToken, payload?.signal, 'Memory recall aborted.');
+        }
+
+        const useRerank = Boolean(settings.ragUseRerank);
+        const rerankProfile = useRerank ? getRerankProfileFromSettings(settings) : null;
+        const { perTypeK, defaultPerTypeK } = buildRagPerTypeQuotas(context, settings);
+
+        // Nodes already covered by persistent injection must not consume
+        // per-type quota slots. Build the exclusion set before retrieval so
+        // `runRagRecall` filters it out ahead of bucketing.
+        const alwaysInjectSet = new Set(alwaysInjectNodes.map(n => n?.id).filter(Boolean));
+        const excludeNodeIds = new Set(alwaysInjectSet);
+
+        const ragResult = await runRagRecall(store, queryText, chatKey, settings, {
+            maxResults: Number(settings.hybridMaxResults) || 15,
+            vectorTopK: Number(settings.vectorTopK) || 20,
+            useRerank,
+            rerankProfile,
+            rewrittenQuery,
+            perTypeK,
+            defaultPerTypeK,
+            excludeNodeIds,
+            signal: payload?.signal,
+        });
+        throwIfRecallRunInvalid(recallRunToken, payload?.signal, 'Memory recall aborted.');
+
+        if (ragResult.meta?.skipCode) {
+            trace = [{
+                step: `skip_rag_recall_${ragResult.meta.skipCode}`,
+                method: 'rag',
+                meta: ragResult.meta,
+            }];
+            outcome = 'skip';
+        } else {
+            if (degradedReasons.length > 0) {
+                ragResult.meta.skipReasons = [
+                    ...(Array.isArray(ragResult.meta.skipReasons) ? ragResult.meta.skipReasons : []),
+                    ...degradedReasons,
+                ];
+            }
+
+            selectedNodes = ragResult.candidates
+                .map(c => store.nodes?.[c.nodeId])
+                .filter(node => node && !node.archived && !alwaysInjectSet.has(node.id))
+                .sort(compareNodesByTimeline);
+
+            // Structured recall diagnostic. Emits one row per RAG recall so users
+            // can grep `[memory_graph] rag_recall` in DevTools when injection ends
+            // up empty or lopsided. All numbers are counts so the payload stays
+            // small — actual candidate lists are already in `store.lastRecallTrace`.
+            // Stage counts:
+            //   vector_hits              → returned by the embedding backend
+            //   vector.excludedBeforeBucketing → always-inject hits removed before quotas
+            //   rag_candidates           → after per-type bucketing + optional rerank + maxResults trim
+            //   selected                 → after the post-retrieval safety-net filters (normally 0 dropped)
+            try {
+                const candByType = ragResult.candidates.reduce((acc, c) => {
+                    const t = c.nodeType || 'unknown';
+                    acc[t] = (acc[t] || 0) + 1;
+                    return acc;
+                }, {});
+                const droppedAlwaysInject = ragResult.candidates.filter((c) => {
+                    const n = store.nodes?.[c.nodeId];
+                    return n && alwaysInjectSet.has(n.id);
+                }).length;
+                const droppedArchivedOrMissing = ragResult.candidates.filter((c) => {
+                    const n = store.nodes?.[c.nodeId];
+                    return !n || n.archived;
+                }).length;
+                const perBucketFinal = ragResult.meta?.perBucket
+                    ? Object.fromEntries(
+                        Object.entries(ragResult.meta.perBucket)
+                            .map(([type, m]) => [type, m?.finalCount ?? 0]),
+                    )
+                    : null;
+                console.info(`[${MODULE_NAME}] rag_recall`, {
+                    chatKey,
+                    bucketing: {
+                        perTypeK: perTypeK || null,
+                        defaultPerTypeK,
+                        active: Boolean(perBucketFinal),
+                    },
+                    vector: {
+                        topKRequested: Number(settings.vectorTopK) || 20,
+                        hits: ragResult.meta?.vectorHits ?? 0,
+                        excludedBeforeBucketing: ragResult.meta?.excludedHits ?? 0,
+                    },
+                    rerank: {
+                        enabled: useRerank,
+                        applied: Boolean(ragResult.meta?.rerankApplied),
+                    },
+                    candidates: {
+                        total: ragResult.candidates.length,
+                        byType: candByType,
+                        perBucketFinal,
+                    },
+                    dropped: {
+                        archivedOrMissing: droppedArchivedOrMissing,
+                        alwaysInjectOverlap: droppedAlwaysInject,
+                    },
+                    selected: {
+                        count: selectedNodes.length,
+                        alwaysInjectSetSize: alwaysInjectSet.size,
+                    },
+                    skipReasons: ragResult.meta?.skipReasons || [],
+                });
+            } catch (logErr) {
+                console.warn(`[${MODULE_NAME}] rag_recall log emit failed`, logErr);
+            }
+
+            trace = [{
+                step: 'rag_recall',
+                method: 'rag',
+                meta: ragResult.meta,
+                selected_ids: selectedNodes.map(n => n.id),
+            }];
+        }
+    } else {
+        const llmResult = await runLLMDrivenRecall(context, store, payload);
+        selectedNodes = llmResult.selectedNodes;
+        trace = llmResult.trace;
+    }
+
+    return { selectedNodes, trace, outcome };
 }
 
 async function injectMemoryPrompts(context, payload) {
@@ -8724,6 +8072,7 @@ async function injectMemoryPrompts(context, payload) {
     }
 
     if (!settings.enabled) {
+        latestRecallSnapshot = null;
         await clearAllMemoryLorebookProjection(context, settings);
         updateUiStatus(i18n('Memory disabled, cleared memory lorebook injections.'));
         return false;
@@ -8731,6 +8080,7 @@ async function injectMemoryPrompts(context, payload) {
 
     const store = await ensureStoreSyncedWithChat(context);
     if (!store) {
+        latestRecallSnapshot = null;
         updateUiStatus(i18n('Memory store unavailable for current chat.'));
         return false;
     }
@@ -8739,13 +8089,12 @@ async function injectMemoryPrompts(context, payload) {
     throwIfRecallRunInvalid(recallRunToken, payload?.signal, 'Memory recall aborted.');
     const corePacket = normalizeMultilineText(persistentSync.corePacket || '');
     if (isAbortSignalLike(payload?.signal) && payload.signal.aborted) {
-        const chatKey = getChatKey(context);
-        store.lastRecallProjection = { at: Date.now(), blocks: { corePacket, focusPacket: '' } };
-        await persistRecallMetadataByChatKey(context, chatKey, {
-            trace: store.lastRecallTrace,
-            projection: store.lastRecallProjection,
-        });
-        await syncRuntimeLorebookProjection(context, settings, store);
+        // Cancellation does not produce a recall result. The pre-scan
+        // RUNTIME clear already removed any previous focus, so there is
+        // nothing to write here. Persistent injection is unaffected.
+        if (payload && typeof payload === 'object') {
+            payload.__lukerRpgMemoryNeedRescan = Boolean(persistentSync.changed);
+        }
         updateUiStatus(isAbortSignalLike(generationAbortSignal) && generationAbortSignal.aborted
             ? i18n('Generation aborted. Skipped memory recall.')
             : i18n('Memory recall cancelled by user.'));
@@ -8779,7 +8128,6 @@ async function injectMemoryPrompts(context, payload) {
         return Boolean(persistentSync.changed || runtimeSync.changed);
     }
 
-    const recallMethod = String(settings.recallMethod || 'llm').trim().toLowerCase();
     // Persistent injection (alwaysInject nodes) ran above via
     // syncPersistentLorebookProjection. Collect here independently of recall
     // so __recordInjectedNodeIds publishes the real set even when recall is
@@ -8793,152 +8141,76 @@ async function injectMemoryPrompts(context, payload) {
     );
     let selectedNodes = [];
     let trace = [];
-
-    if (!settings.recallEnabled) {
-        // Skip recall; fall through to clear runtime lorebook projection.
-    } else if (recallMethod === 'rag') {
-        const queryBundle = getRecallQueryBundle(payload, context, settings);
-        const queryText = normalizeText(queryBundle.fullText || '');
-
-        // Ensure vector index is synced before first RAG recall
-        const vs = ensureVectorIndexState(store);
-        if (!vs.hashToNodeId || Object.keys(vs.hashToNodeId).length === 0) {
-            const syncVectorConfig = getVectorConfigFromSettings(settings);
-            const effectiveSchema = getEffectiveNodeTypeSchema(context, settings);
-            await syncVectorIndex(store, syncVectorConfig, chatKey, {
-                schema: effectiveSchema,
-                signal: payload?.signal,
+    try {
+        const selection = await collectRecallSelection(context, store, payload, settings, {
+            chatKey,
+            alwaysInjectNodes,
+            recallRunToken,
+        });
+        selectedNodes = selection.selectedNodes;
+        trace = selection.trace;
+        if (selection.outcome === 'skip') {
+            throwIfRecallRunInvalid(recallRunToken, payload?.signal, 'Memory recall aborted.');
+            const skipProjection = { at: Date.now(), blocks: { corePacket, focusPacket: '' } };
+            store.lastRecallTrace = trace;
+            store.lastRecallProjection = skipProjection;
+            __recordInjectedNodeIds({
+                alwaysInjectIds: alwaysInjectNodes.map(node => String(node?.id || '')).filter(Boolean),
+                recallSelectedIds: [],
             });
-            // syncVectorIndex mutates store.vectorIndexState in place, which is
-            // a meta-sidecar field after Commit B. Without this persist call
-            // the freshly-built hash map would only live in memoryStoreCache
-            // and the next refreshMemoryStoreCacheFromFloorState would wipe
-            // it — forcing a re-embed on every chat reload.
-            //
-            // No try/catch: silently warning here was the reason RAG chats
-            // re-embedded the full corpus every recall. If the persist
-            // fails, let injectMemoryPrompts' outer catch surface it as a
-            // "Recall injection failed" notice so the user can act on the
-            // real failure (auth, disk, target changed) instead of paying
-            // the full-corpus cost on every subsequent turn.
-            await persistMemoryStoreByChatKey(context, chatKey, store, { syncPersistentProjection: false });
-        }
-
-        let rewrittenQuery = null;
-        if (settings.ragUseQueryRewrite && String(settings.ragRewriteApiPresetName || '').trim()) {
-            rewrittenQuery = await runQueryRewrite(context, settings, queryBundle, {
-                abortSignal: payload?.signal || null,
-                recallRunToken,
+            await persistRecallMetadataByChatKey(context, chatKey, {
+                trace,
+                projection: skipProjection,
             });
             throwIfRecallRunInvalid(recallRunToken, payload?.signal, 'Memory recall aborted.');
+            const skipRuntimeSync = await syncRuntimeLorebookProjection(context, settings, store);
+            throwIfRecallRunInvalid(recallRunToken, payload?.signal, 'Memory recall aborted.');
+            if (payload && typeof payload === 'object') {
+                payload.__lukerRpgMemoryNeedRescan = Boolean(persistentSync.changed || skipRuntimeSync.changed);
+            }
+            updateUiStatus(i18n('Memory recall skipped.'));
+            return Boolean(persistentSync.changed || skipRuntimeSync.changed);
         }
-
-        const useRerank = Boolean(settings.ragUseRerank);
-        const rerankProfile = useRerank ? getRerankProfileFromSettings(settings) : null;
-        const { perTypeK, defaultPerTypeK } = buildRagPerTypeQuotas(context, settings);
-
-        const ragResult = await runRagRecall(store, queryText, chatKey, settings, {
-            maxResults: Number(settings.hybridMaxResults) || 15,
-            vectorTopK: Number(settings.vectorTopK) || 20,
-            useRerank,
-            rerankProfile,
-            rewrittenQuery,
-            perTypeK,
-            defaultPerTypeK,
-            signal: payload?.signal,
-        });
-        throwIfRecallRunInvalid(recallRunToken, payload?.signal, 'Memory recall aborted.');
-
-        const alwaysInjectSet = new Set(alwaysInjectNodes.map(n => n?.id).filter(Boolean));
-        const latestSeqIndex = getLatestSeqIndex(store);
-        const excludeMessages = Math.max(0, Number(settings.recentRawTurns ?? defaultSettings.recentRawTurns));
-
-        selectedNodes = ragResult.candidates
-            .map(c => store.nodes?.[c.nodeId])
-            .filter(node => node && !node.archived && !alwaysInjectSet.has(node.id))
-            .filter(node => !isNodeInRecentExcludeWindow(node, latestSeqIndex, excludeMessages))
-            .sort(compareNodesByTimeline);
-
-        // Structured recall diagnostic. Emits one row per RAG recall so users
-        // can grep `[memory_graph] rag_recall` in DevTools when injection ends
-        // up empty or lopsided. All numbers are counts so the payload stays
-        // small — actual candidate lists are already in `store.lastRecallTrace`.
-        // The three stages must add up for anyone reading the log to know
-        // WHERE candidates disappeared:
-        //   vector_hits   → returned by the embedding backend (post store-filter)
-        //   rag_candidates → after per-type bucketing + optional rerank + maxResults trim
-        //   selected      → after main-flow filters (alwaysInject exclusion + recent-turns window)
-        try {
-            const candByType = ragResult.candidates.reduce((acc, c) => {
-                const t = c.nodeType || 'unknown';
-                acc[t] = (acc[t] || 0) + 1;
-                return acc;
-            }, {});
-            const droppedAlwaysInject = ragResult.candidates.filter((c) => {
-                const n = store.nodes?.[c.nodeId];
-                return n && alwaysInjectSet.has(n.id);
-            }).length;
-            const droppedRecentWindow = ragResult.candidates.filter((c) => {
-                const n = store.nodes?.[c.nodeId];
-                return n && !alwaysInjectSet.has(n.id)
-                    && isNodeInRecentExcludeWindow(n, latestSeqIndex, excludeMessages);
-            }).length;
-            const droppedArchivedOrMissing = ragResult.candidates.filter((c) => {
-                const n = store.nodes?.[c.nodeId];
-                return !n || n.archived;
-            }).length;
-            const perBucketFinal = ragResult.meta?.perBucket
-                ? Object.fromEntries(
-                    Object.entries(ragResult.meta.perBucket)
-                        .map(([type, m]) => [type, m?.finalCount ?? 0]),
-                )
-                : null;
-            console.info(`[${MODULE_NAME}] rag_recall`, {
-                chatKey,
-                bucketing: {
-                    perTypeK: perTypeK || null,
-                    defaultPerTypeK,
-                    active: Boolean(perBucketFinal),
-                },
-                vector: {
-                    topKRequested: Number(settings.vectorTopK) || 20,
-                    hits: ragResult.meta?.vectorHits ?? 0,
-                },
-                rerank: {
-                    enabled: useRerank,
-                    applied: Boolean(ragResult.meta?.rerankApplied),
-                },
-                candidates: {
-                    total: ragResult.candidates.length,
-                    byType: candByType,
-                    perBucketFinal,
-                },
-                dropped: {
-                    archivedOrMissing: droppedArchivedOrMissing,
-                    alwaysInjectOverlap: droppedAlwaysInject,
-                    recentTurnsWindow: droppedRecentWindow,
-                },
-                selected: {
-                    count: selectedNodes.length,
-                    recentTurnsWindowSize: excludeMessages,
-                    alwaysInjectSetSize: alwaysInjectSet.size,
-                },
-                skipReasons: ragResult.meta?.skipReasons || [],
-            });
-        } catch (logErr) {
-            console.warn(`[${MODULE_NAME}] rag_recall log emit failed`, logErr);
+    } catch (error) {
+        if (isAbortError(error, payload?.signal)
+            || (Number(recallRunToken) > 0 && Number(recallRunToken) !== activeRecallRunToken)) {
+            if (payload && typeof payload === 'object') {
+                payload.__lukerRpgMemoryNeedRescan = Boolean(persistentSync.changed);
+            }
+            throw error;
         }
-
-        trace = [{
-            step: 'rag_recall',
-            method: 'rag',
-            meta: ragResult.meta,
-            selected_ids: selectedNodes.map(n => n.id),
+        console.error(`[${MODULE_NAME}] Recall selection failed`, error);
+        const failureTrace = [{
+            step: 'recall_failed',
+            method: String(settings.recallMethod || 'llm').trim().toLowerCase(),
+            message: String(error?.message || error),
         }];
-    } else {
-        const llmResult = await runLLMDrivenRecall(context, store, payload);
-        selectedNodes = llmResult.selectedNodes;
-        trace = llmResult.trace;
+        const failureProjection = { at: Date.now(), blocks: { corePacket, focusPacket: '' } };
+        store.lastRecallTrace = failureTrace;
+        store.lastRecallProjection = failureProjection;
+        __recordInjectedNodeIds({
+            alwaysInjectIds: (Array.isArray(persistentSync.alwaysInjectNodes) ? persistentSync.alwaysInjectNodes : [])
+                .map(node => String(node?.id || ''))
+                .filter(Boolean),
+            recallSelectedIds: [],
+        });
+        try {
+            await persistRecallMetadataByChatKey(context, chatKey, {
+                trace: failureTrace,
+                projection: failureProjection,
+            });
+        } catch (metadataError) {
+            console.error(`[${MODULE_NAME}] Failed to persist recall failure metadata`, metadataError);
+        }
+        try {
+            await syncRuntimeLorebookProjection(context, settings, store);
+        } catch (runtimeError) {
+            console.error(`[${MODULE_NAME}] Failed to clear runtime focus after recall failure`, runtimeError);
+        }
+        if (payload && typeof payload === 'object') {
+            payload.__lukerRpgMemoryNeedRescan = Boolean(persistentSync.changed);
+        }
+        throw error;
     }
 
     throwIfRecallRunInvalid(recallRunToken, payload?.signal, 'Memory recall aborted.');
@@ -9000,7 +8272,12 @@ async function safeInjectMemoryPrompts(context, payload, trigger = 'after_world_
     if (activeRecallAbortController && !activeRecallAbortController.signal.aborted) {
         activeRecallAbortController.abort();
     }
+    const previousRecallRunToken = activeRecallRunToken;
     const recallRunToken = ++activeRecallRunToken;
+    // The shared runner has no run-token check between retry attempts;
+    // abort the superseded run's registered requests so its retry loop
+    // stops. Settlement is not awaited — the new run does not depend on it.
+    void abortActiveRecallRequests(previousRecallRunToken, 0);
     const recallAbortController = shouldShowRuntimeToast ? new AbortController() : null;
     if (recallAbortController) {
         activeRecallAbortController = recallAbortController;
@@ -9069,8 +8346,12 @@ async function safeInjectMemoryPrompts(context, payload, trigger = 'after_world_
         if (result?.stopped) {
             syncMutableGenerationPayloadState(payload, effectivePayload);
             if (payload && typeof payload === 'object') {
-                payload.__lukerRpgMemoryNeedRescan = false;
-                payload.requestRescan = false;
+                // A recall-only stop still leaves the persistent channel
+                // authoritative for this prompt. Keep any rescan request the
+                // injection path recorded for a post-scan persistent update.
+                const needRescan = Boolean(payload.__lukerRpgMemoryNeedRescan);
+                payload.__lukerRpgMemoryNeedRescan = needRescan;
+                payload.requestRescan = needRescan;
             }
             updateUiStatus(i18n('Memory recall cancelled by user.'));
             clearPersistentRuntimeNotice();
@@ -9087,8 +8368,9 @@ async function safeInjectMemoryPrompts(context, payload, trigger = 'after_world_
         syncMutableGenerationPayloadState(payload, effectivePayload);
         if (isAbortError(error, effectivePayload?.signal)) {
             if (payload && typeof payload === 'object') {
-                payload.__lukerRpgMemoryNeedRescan = false;
-                payload.requestRescan = false;
+                const needRescan = Boolean(payload.__lukerRpgMemoryNeedRescan);
+                payload.__lukerRpgMemoryNeedRescan = needRescan;
+                payload.requestRescan = needRescan;
             }
             const generationAborted = Boolean(isAbortSignalLike(payload?.signal) && payload.signal.aborted);
             updateUiStatus(generationAborted
@@ -9170,182 +8452,204 @@ async function runScheduledExtractionPass(chatKey) {
     if (!store) {
         return;
     }
-    const extractionAbortController = new AbortController();
-    activeExtractionAbortController = extractionAbortController;
-    try {
-        const settings = getEffectiveSettings(runtimeContext, getSettings());
-        if (!settings.enabled) {
-            refreshUiStats();
-            return;
-        }
-        alignStoreCoverageToChat(store, runtimeContext, settings);
-        const preview = computeExtractionWindow(runtimeContext, store, null, settings);
-        if (preview.beginSeq > preview.latestSeq || preview.gap < Number(settings.updateEvery || 1)) {
-            store.lastExtractionDebug = {
-                beginSeq: preview.beginSeq,
-                latestSeq: preview.latestSeq,
-                coveredSeqTo: preview.coveredSeqTo,
-                extracted: false,
-                reason: preview.beginSeq > preview.latestSeq ? 'already_up_to_date' : 'gap_below_threshold',
-                at: Date.now(),
-            };
-            const debug = store.lastExtractionDebug || {};
-            updateUiStatus(i18nFormat(
-                'Extraction ${0}: begin=${1} latest=${2} covered=${3}',
-                'skip',
-                Number(debug.beginSeq || 0),
-                Number(debug.latestSeq || 0),
-                Number(debug.coveredSeqTo || 0),
-            ));
-            refreshUiStats();
-            return;
-        }
-        const workingStore = normalizeStoreForRuntime(store);
-        let committedStore = normalizeStoreForRuntime(store);
-        // Publish the pass's scope so `applyMutationInvalidationImpl`
-        // can decide per-mutation whether to abort, shrink the tail, or
-        // leave the pass alone. Stays live for the whole
-        // runExtractionForStore call and is cleared in the outer
-        // `finally` alongside `activeExtractionAbortController`.
-        activeExtractionScope = {
-            beginSeq: Number(preview.beginSeq || 0),
-            latestSeq: Number(preview.latestSeq || 0),
-            committedSeq: Number(preview.beginSeq || 0) - 1,
+    const settings = getEffectiveSettings(runtimeContext, getSettings());
+    if (!settings.enabled) {
+        refreshUiStats();
+        return;
+    }
+    alignStoreCoverageToChat(store, runtimeContext, settings);
+    const preview = computeExtractionWindow(runtimeContext, store, null, settings);
+    if (preview.beginSeq > preview.latestSeq || preview.gap < Number(settings.updateEvery || 1)) {
+        store.lastExtractionDebug = {
+            beginSeq: preview.beginSeq,
+            latestSeq: preview.latestSeq,
+            coveredSeqTo: preview.coveredSeqTo,
+            extracted: false,
+            reason: preview.beginSeq > preview.latestSeq ? 'already_up_to_date' : 'gap_below_threshold',
+            at: Date.now(),
         };
-        const extractBatchTurns = Math.max(
-            1,
-            Math.floor(Number(settings?.extractBatchTurns || defaultSettings.extractBatchTurns || 1)),
-        );
-        const initialEndSeq = Math.min(
-            Number(preview.latestSeq || 0),
-            Number(preview.beginSeq || 1) + extractBatchTurns - 1,
-        );
-        showRuntimeInfoToast(formatExtractionRangeToast(preview.beginSeq, initialEndSeq, preview.latestSeq), {
-            stopLabel: i18n('Stop'),
-            onStop: () => {
-                if (!extractionAbortController.signal.aborted) {
-                    extractionAbortController.abort();
-                }
-            },
-        });
-        // Each batch + each compression round commit anchors at the floor of
-        // the triggering batch (seqToFloor(batchEndSeq)). Compression runs
-        // inline after every batch and uses the batch's endSeq, never the
-        // rollup parent's own seqTo — the parent can fold in pre-existing
-        // older nodes whose seqTo predates the current batch, which would
-        // anchor the commit at a much earlier floor and break log-append
-        // monotonicity (see tests/floor-state/compaction-floor-anchor.test.js
-        // for the failure mode this avoids).
-        await runExtractionForStore(runtimeContext, workingStore, {
-            abortSignal: extractionAbortController.signal,
-            getEffectiveLatestSeq: () => activeExtractionScope?.latestSeq ?? Number(preview.latestSeq || 0),
-            onBatchStart: ({ beginSeq, endSeq, latestSeq }) => {
-                updateRuntimeInfoToastMessage(formatExtractionRangeToast(beginSeq, endSeq, latestSeq));
-            },
-            onBatchApplied: async ({ endSeq }) => {
-                const batchResult = await commitMemoryStoreDiffByChatKey(
-                    runtimeContext,
-                    chatKey,
-                    committedStore,
-                    workingStore,
-                    endSeq,
-                    { syncPersistentProjection: true, floor: seqToFloor(runtimeContext, endSeq) },
-                );
-                committedStore = batchResult.store;
-                if (activeExtractionScope) {
-                    activeExtractionScope.committedSeq = Math.max(
-                        activeExtractionScope.committedSeq,
-                        Number(endSeq || 0),
-                    );
-                }
-            },
-            onCompressionApplied: async ({ beforeStore, batchEndSeq }) => {
-                const compactionResult = await commitMemoryStoreDiffByChatKey(
-                    runtimeContext,
-                    chatKey,
-                    beforeStore,
-                    workingStore,
-                    batchEndSeq,
-                    { syncPersistentProjection: true, floor: seqToFloor(runtimeContext, batchEndSeq) },
-                );
-                committedStore = compactionResult.store;
-                if (activeExtractionScope) {
-                    activeExtractionScope.committedSeq = Math.max(
-                        activeExtractionScope.committedSeq,
-                        Number(batchEndSeq || 0),
-                    );
-                }
-            },
-        });
-        const finalSeq = Number(preview.latestSeq || workingStore?.lastExtractionDebug?.latestSeq || 0);
-        const finalResult = await commitMemoryStoreDiffByChatKey(
-            runtimeContext,
-            chatKey,
-            committedStore,
-            workingStore,
-            finalSeq,
-            { syncPersistentProjection: true, floor: seqToFloor(runtimeContext, finalSeq) },
-        );
-        const finalStore = finalResult.store;
-        // Sync vector index after extraction (only when RAG recall is enabled)
-        const effectiveStore = finalStore || workingStore;
-        const recallMethod = String(settings.recallMethod || 'llm').trim().toLowerCase();
-        if (recallMethod !== 'llm' && effectiveStore) {
-            try {
-                const vectorConfig = getVectorConfigFromSettings(settings);
-                if (validateVectorConfig(vectorConfig).valid) {
-                    const chatIdForVector = String(chatKey || '').trim();
-                    const effectiveSchema = settings.nodeTypeSchema || defaultSettings.nodeTypeSchema;
-                    await syncVectorIndex(effectiveStore, vectorConfig, chatIdForVector, {
-                        signal: extractionAbortController.signal,
-                        schema: effectiveSchema,
-                    });
-                    // syncVectorIndex mutates effectiveStore.vectorIndexState
-                    // in place. That field is meta-sidecar after Commit B, so
-                    // we explicitly persist here — the preceding
-                    // commitMemoryStoreDiffByChatKey ran *before* the sync and
-                    // already wrote its meta snapshot without the new hashes.
-                    try {
-                        await persistMemoryStoreByChatKey(runtimeContext, chatKey, effectiveStore, { syncPersistentProjection: false });
-                    } catch (persistError) {
-                        console.warn(`[${MODULE_NAME}] Failed to persist vectorIndexState after extraction-tail sync: ${persistError?.message || persistError}`);
-                    }
-                }
-            } catch (vecError) {
-                if (!isAbortError(vecError, extractionAbortController.signal)) {
-                    console.warn(`[${MODULE_NAME}] Vector index sync after extraction failed`, vecError);
-                }
-            }
-        }
-
-        const debug = finalStore?.lastExtractionDebug || workingStore.lastExtractionDebug || {};
+        const debug = store.lastExtractionDebug || {};
         updateUiStatus(i18nFormat(
             'Extraction ${0}: begin=${1} latest=${2} covered=${3}',
-            debug.extracted ? 'ok' : 'skip',
+            'skip',
             Number(debug.beginSeq || 0),
             Number(debug.latestSeq || 0),
             Number(debug.coveredSeqTo || 0),
         ));
-        clearPersistentRuntimeNotice();
         refreshUiStats();
-    } catch (error) {
-        if (isAbortError(error, extractionAbortController.signal)) {
-            updateUiStatus(i18n('Memory graph update cancelled by user.'));
+        return;
+    }
+    const extractionAbortController = new AbortController();
+    activeExtractionAbortController = extractionAbortController;
+    await runWithMemoryActivity(runtimeContext, {
+        source: 'memory-graph:update',
+        label: i18n('Memory graph update'),
+        abortController: extractionAbortController,
+    }, async () => {
+        try {
+            const workingStore = normalizeStoreForRuntime(store);
+            let committedStore = normalizeStoreForRuntime(store);
+            // Publish the pass's scope so `applyMutationInvalidationImpl`
+            // can decide per-mutation whether to abort, shrink the tail, or
+            // leave the pass alone. Stays live for the whole
+            // runExtractionForStore call and is cleared in the outer
+            // `finally` alongside `activeExtractionAbortController`.
+            activeExtractionScope = {
+                beginSeq: Number(preview.beginSeq || 0),
+                latestSeq: Number(preview.latestSeq || 0),
+                committedSeq: Number(preview.beginSeq || 0) - 1,
+                inFlightSeqFrom: null,
+                inFlightSeqTo: null,
+            };
+            const extractBatchTurns = Math.max(
+                1,
+                Math.floor(Number(settings?.extractBatchTurns || defaultSettings.extractBatchTurns || 1)),
+            );
+            const initialEndSeq = Math.min(
+                Number(preview.latestSeq || 0),
+                Number(preview.beginSeq || 1) + extractBatchTurns - 1,
+            );
+            showRuntimeInfoToast(formatExtractionRangeToast(preview.beginSeq, initialEndSeq, preview.latestSeq), {
+                stopLabel: i18n('Stop'),
+                onStop: () => {
+                    if (!extractionAbortController.signal.aborted) {
+                        extractionAbortController.abort();
+                    }
+                },
+            });
+            // Each batch + each compression round commit anchors at the floor of
+            // the triggering batch (seqToFloor(batchEndSeq)). Compression runs
+            // inline after every batch and uses the batch's endSeq, never the
+            // rollup parent's own seqTo — the parent can fold in pre-existing
+            // older nodes whose seqTo predates the current batch, which would
+            // anchor the commit at a much earlier floor and break log-append
+            // monotonicity (see tests/floor-state/compaction-floor-anchor.test.js
+            // for the failure mode this avoids).
+            await runExtractionForStore(runtimeContext, workingStore, {
+                abortSignal: extractionAbortController.signal,
+                getEffectiveLatestSeq: () => activeExtractionScope?.latestSeq ?? Number(preview.latestSeq || 0),
+                onBatchStart: ({ beginSeq, endSeq, latestSeq }) => {
+                    if (activeExtractionScope) {
+                        activeExtractionScope.inFlightSeqFrom = Number(beginSeq || 0);
+                        activeExtractionScope.inFlightSeqTo = Number(endSeq || 0);
+                    }
+                    updateRuntimeInfoToastMessage(formatExtractionRangeToast(beginSeq, endSeq, latestSeq));
+                },
+                onPhaseProgress: ({ beginSeq, endSeq, latestSeq, stage, done, total }) => {
+                    updateRuntimeInfoToastMessage(`${formatExtractionRangeToast(beginSeq, endSeq, latestSeq)} · ${formatExtractionPhaseToast(stage, done, total)}`);
+                },
+                onBatchApplied: async ({ endSeq }) => {
+                    const batchResult = await commitMemoryStoreDiffByChatKey(
+                        runtimeContext,
+                        chatKey,
+                        committedStore,
+                        workingStore,
+                        endSeq,
+                        { syncPersistentProjection: true, floor: seqToFloor(runtimeContext, endSeq) },
+                    );
+                    committedStore = batchResult.store;
+                    if (activeExtractionScope) {
+                        activeExtractionScope.committedSeq = Math.max(
+                            activeExtractionScope.committedSeq,
+                            Number(endSeq || 0),
+                        );
+                        activeExtractionScope.inFlightSeqFrom = null;
+                        activeExtractionScope.inFlightSeqTo = null;
+                    }
+                },
+                onCompressionApplied: async ({ beforeStore, batchEndSeq }) => {
+                    const compactionResult = await commitMemoryStoreDiffByChatKey(
+                        runtimeContext,
+                        chatKey,
+                        beforeStore,
+                        workingStore,
+                        batchEndSeq,
+                        { syncPersistentProjection: true, floor: seqToFloor(runtimeContext, batchEndSeq) },
+                    );
+                    committedStore = compactionResult.store;
+                    if (activeExtractionScope) {
+                        activeExtractionScope.committedSeq = Math.max(
+                            activeExtractionScope.committedSeq,
+                            Number(batchEndSeq || 0),
+                        );
+                    }
+                },
+            });
+            // A mutation may have shrunk the pass below its launch-time bound, or
+            // a batch may have bailed without processing. Anchor the tail commit
+            // at the last batch that actually committed — `preview.latestSeq` can
+            // point past extracted coverage and, after a tail delete, no longer
+            // map to an existing floor.
+            const finalSeq = Number(activeExtractionScope ? activeExtractionScope.committedSeq : preview.latestSeq);
+            const finalResult = await commitMemoryStoreDiffByChatKey(
+                runtimeContext,
+                chatKey,
+                committedStore,
+                workingStore,
+                finalSeq,
+                { syncPersistentProjection: true, floor: seqToFloor(runtimeContext, finalSeq) },
+            );
+            const finalStore = finalResult.store;
+            // Sync vector index after extraction (only when RAG recall is enabled)
+            const effectiveStore = finalStore || workingStore;
+            const recallMethod = String(settings.recallMethod || 'llm').trim().toLowerCase();
+            if (recallMethod !== 'llm' && effectiveStore) {
+                try {
+                    const vectorConfig = getVectorConfigFromSettings(settings);
+                    if (validateVectorConfig(vectorConfig).valid) {
+                        const chatIdForVector = String(chatKey || '').trim();
+                        const effectiveSchema = settings.nodeTypeSchema || defaultSettings.nodeTypeSchema;
+                        await syncVectorIndex(effectiveStore, vectorConfig, chatIdForVector, {
+                            signal: extractionAbortController.signal,
+                            schema: effectiveSchema,
+                        });
+                        // syncVectorIndex mutates effectiveStore.vectorIndexState
+                        // in place. That field is meta-sidecar after Commit B, so
+                        // we explicitly persist here — the preceding
+                        // commitMemoryStoreDiffByChatKey ran *before* the sync and
+                        // already wrote its meta snapshot without the new hashes.
+                        try {
+                            await persistMemoryStoreByChatKey(runtimeContext, chatKey, effectiveStore, { syncPersistentProjection: false });
+                        } catch (persistError) {
+                            console.warn(`[${MODULE_NAME}] Failed to persist vectorIndexState after extraction-tail sync: ${persistError?.message || persistError}`);
+                        }
+                    }
+                } catch (vecError) {
+                    if (!isAbortError(vecError, extractionAbortController.signal)) {
+                        console.warn(`[${MODULE_NAME}] Vector index sync after extraction failed`, vecError);
+                    }
+                }
+            }
+
+            const debug = finalStore?.lastExtractionDebug || workingStore.lastExtractionDebug || {};
+            updateUiStatus(i18nFormat(
+                'Extraction ${0}: begin=${1} latest=${2} covered=${3}',
+                debug.extracted ? 'ok' : 'skip',
+                Number(debug.beginSeq || 0),
+                Number(debug.latestSeq || 0),
+                Number(debug.coveredSeqTo || 0),
+            ));
             clearPersistentRuntimeNotice();
             refreshUiStats();
-            return;
+        } catch (error) {
+            if (isAbortError(error, extractionAbortController.signal)) {
+                updateUiStatus(i18n('Memory graph update cancelled by user.'));
+                clearPersistentRuntimeNotice();
+                refreshUiStats();
+                return;
+            }
+            console.warn(`[${MODULE_NAME}] Extraction failed`, error);
+            const failureText = i18nFormat('Memory graph operation failed (${0}): ${1}', 'extract', String(error?.message || error));
+            updateUiStatus(failureText);
+            showPersistentRuntimeNotice(failureText);
+        } finally {
+            if (activeExtractionAbortController === extractionAbortController) {
+                activeExtractionAbortController = null;
+                activeExtractionScope = null;
+            }
+            clearRuntimeInfoToast('extraction');
         }
-        console.warn(`[${MODULE_NAME}] Extraction failed`, error);
-        const failureText = i18nFormat('Recall injection failed (${0}): ${1}', 'extract', String(error?.message || error));
-        updateUiStatus(failureText);
-        showPersistentRuntimeNotice(failureText);
-    } finally {
-        if (activeExtractionAbortController === extractionAbortController) {
-            activeExtractionAbortController = null;
-            activeExtractionScope = null;
-        }
-        clearRuntimeInfoToast('extraction');
-    }
+    });
 }
 
 function scheduleExtraction(context) {
@@ -9422,2561 +8726,50 @@ function getStoreStats(store) {
     };
 }
 
-function clipMemoryGraphText(value, maxLength = 180) {
-    const text = normalizeText(value);
-    if (!text) {
-        return '';
-    }
-    if (text.length <= maxLength) {
-        return text;
-    }
-    return `${text.slice(0, Math.max(0, maxLength - 1)).trimEnd()}...`;
-}
-
-function getMemoryGraphNodeSearchText(node) {
-    if (!node || typeof node !== 'object') {
-        return '';
-    }
-    const fields = node.fields && typeof node.fields === 'object' && !Array.isArray(node.fields)
-        ? node.fields
-        : {};
-    const fieldText = Object.entries(fields)
-        .map(([key, value]) => `${key} ${toDisplayScalar(value)}`)
-        .filter(Boolean)
-        .join(' ');
-    return normalizeText([
-        node.id,
-        node.title,
-        node.type,
-        node.level,
-        getNodeSummary(node),
-        fieldText,
-    ].filter(Boolean).join(' '));
-}
-
-function getMemoryGraphSearchModel(store, searchState = {}) {
-    const allNodes = Object.values(store?.nodes || {}).sort(compareNodesByTimeline);
-    const typeCounts = new Map();
-    for (const node of allNodes) {
-        const type = String(node?.type || '').trim() || 'unknown';
-        typeCounts.set(type, Number(typeCounts.get(type) || 0) + 1);
-    }
-
-    const requestedType = String(searchState?.type || MEMORY_GRAPH_SEARCH_ALL_TYPE).trim() || MEMORY_GRAPH_SEARCH_ALL_TYPE;
-    const typeFilter = requestedType === MEMORY_GRAPH_SEARCH_ALL_TYPE || typeCounts.has(requestedType)
-        ? requestedType
-        : MEMORY_GRAPH_SEARCH_ALL_TYPE;
-    const query = normalizeText(searchState?.query || '');
-    const isSearchActive = Boolean(query) || typeFilter !== MEMORY_GRAPH_SEARCH_ALL_TYPE;
-    const typeFilteredNodes = typeFilter === MEMORY_GRAPH_SEARCH_ALL_TYPE
-        ? allNodes
-        : allNodes.filter(node => String(node?.type || '').trim() === typeFilter);
-
-    let matchedNodes = [];
-    if (isSearchActive && query) {
-        const searchData = typeFilteredNodes.map(node => ({
-            node,
-            id: String(node?.id || ''),
-            title: normalizeText(node?.title || ''),
-            summary: getNodeSummary(node),
-            type: String(node?.type || ''),
-            body: getMemoryGraphNodeSearchText(node),
-        }));
-        const fuzzyResults = performFuzzySearch(
-            'memory-graph-inspector',
-            searchData,
-            [
-                { name: 'title', weight: 0.45 },
-                { name: 'summary', weight: 0.25 },
-                { name: 'body', weight: 0.18 },
-                { name: 'id', weight: 0.08 },
-                { name: 'type', weight: 0.04 },
-            ],
-            query,
-        );
-        matchedNodes = fuzzyResults.map(result => ({ node: result.item.node, score: Number(result.score ?? 0) }));
-        if (!matchedNodes.length) {
-            const loweredQuery = query.toLowerCase();
-            matchedNodes = typeFilteredNodes
-                .filter(node => getMemoryGraphNodeSearchText(node).toLowerCase().includes(loweredQuery))
-                .map(node => ({ node, score: 0 }));
-        }
-    } else if (isSearchActive) {
-        matchedNodes = typeFilteredNodes.map(node => ({ node, score: 0 }));
-    }
-
-    const matchNodeIds = matchedNodes.map(item => String(item.node?.id || '')).filter(Boolean);
-    const matchNodeIdSet = new Set(matchNodeIds);
-    const visibleNodes = (isSearchActive
-        ? allNodes.filter(node => matchNodeIdSet.has(String(node?.id || '')))
-        : allNodes)
-        .slice(-220);
-    const visibleEdges = Array.isArray(store?.edges)
-        ? store.edges
-            .map((edge, index) => ({ ...edge, _index: index }))
-            .filter(edge => {
-                if (!isSearchActive) {
-                    return true;
-                }
-                return matchNodeIdSet.has(String(edge?.from || '')) || matchNodeIdSet.has(String(edge?.to || ''));
-            })
-            .sort((a, b) => Number(b._index || 0) - Number(a._index || 0))
-            .slice(0, 160)
-        : [];
-    const previewNodes = matchedNodes.slice(0, MEMORY_GRAPH_SEARCH_RESULT_PREVIEW_LIMIT);
-    const activeNodeId = matchNodeIdSet.has(String(searchState?.activeNodeId || ''))
-        ? String(searchState.activeNodeId)
-        : '';
-    const summaryText = isSearchActive
-        ? i18nFormat('Showing ${0} of ${1} matching nodes.', previewNodes.length, matchNodeIds.length)
-        : i18n('Start typing to search the graph.');
-
-    return {
-        active: isSearchActive,
-        query,
-        typeFilter,
-        activeNodeId,
-        matchNodeIds,
-        matchNodeIdSet,
-        typeOptions: [
-            {
-                value: MEMORY_GRAPH_SEARCH_ALL_TYPE,
-                label: i18n('All types'),
-                count: allNodes.length,
-            },
-            ...[...typeCounts.entries()]
-                .sort((a, b) => a[0].localeCompare(b[0]))
-                .map(([value, count]) => ({ value, label: value, count })),
-        ],
-        summaryText,
-        emptyText: isSearchActive ? i18n('No nodes match the current search.') : i18n('Start typing to search the graph.'),
-        emptyHint: isSearchActive ? i18n('Try a different keyword or type filter.') : i18n('Select a result to focus it in graph.'),
-        previewNodes,
-        visibleNodes,
-        visibleEdges,
-    };
-}
-
-function renderGraphInspectorHtml(store, options = {}) {
-    const stats = getStoreStats(store);
-    const searchModel = getMemoryGraphSearchModel(store, options.searchState);
-    const nodes = searchModel.visibleNodes;
-    const edges = searchModel.visibleEdges;
-    const activeTab = String(options.activeTab || 'graph');
-    const isSearchOpen = Boolean(options.isSearchOpen);
-
-    // --- Node table rows (desktop) ---
-    const nodeTableRows = nodes.map(node => `
-<tr>
-<td>${escapeHtml(String(node.id || ''))}</td>
-<td>${escapeHtml(String(node.type || ''))}</td>
-<td>${escapeHtml(String(node.title || ''))}</td>
-<td class="luker-graph-td-summary">${escapeHtml(clipMemoryGraphText(getNodeSummary(node), 120))}</td>
-<td>${node.seqTo ?? ''}</td>
-<td>
-    <div class="luker-graph-row-actions">
-        <div class="menu_button menu_button_small luker-graph-locate-node" data-node-id="${escapeHtml(node.id)}" title="${escapeHtml(i18n('Locate in Graph'))}"><i class="fa-solid fa-crosshairs fa-fw"></i></div>
-        <div class="menu_button menu_button_small luker-rpg-memory-node-view" data-node-id="${escapeHtml(node.id)}" title="${escapeHtml(i18n('View'))}"><i class="fa-solid fa-eye fa-fw"></i></div>
-        <div class="menu_button menu_button_small luker-rpg-memory-node-edit" data-node-id="${escapeHtml(node.id)}" title="${escapeHtml(i18n('Form Edit'))}"><i class="fa-solid fa-pen fa-fw"></i></div>
-        <div class="menu_button menu_button_small luker-rpg-memory-node-delete" data-node-id="${escapeHtml(node.id)}" title="${escapeHtml(i18n('Delete'))}"><i class="fa-solid fa-trash fa-fw"></i></div>
-    </div>
-</td>
-</tr>`).join('');
-
-    // --- Node card list (mobile) ---
-    const nodeCardList = nodes.map(node => {
-        const nodeId = escapeHtml(String(node.id || ''));
-        const summary = clipMemoryGraphText(getNodeSummary(node), 140);
-        return `
-<div class="luker-graph-card" data-node-id="${nodeId}">
-    <div class="luker-graph-card-head">
-        <span class="luker-graph-card-title">${escapeHtml(String(node.title || node.id || ''))}</span>
-        <span class="luker-graph-card-type">${escapeHtml(String(node.type || ''))}</span>
-    </div>
-    <div class="luker-graph-card-meta">#${nodeId} · seq ${escapeHtml(String(node.seqTo ?? ''))}</div>
-    ${summary ? `<div class="luker-graph-card-body">${escapeHtml(summary)}</div>` : ''}
-    <div class="luker-graph-card-actions">
-        <div class="menu_button menu_button_small luker-graph-locate-node" data-node-id="${nodeId}" title="${escapeHtml(i18n('Locate in Graph'))}"><i class="fa-solid fa-crosshairs fa-fw"></i></div>
-        <div class="menu_button menu_button_small luker-rpg-memory-node-view" data-node-id="${nodeId}" title="${escapeHtml(i18n('View'))}"><i class="fa-solid fa-eye fa-fw"></i></div>
-        <div class="menu_button menu_button_small luker-rpg-memory-node-edit" data-node-id="${nodeId}" title="${escapeHtml(i18n('Form Edit'))}"><i class="fa-solid fa-pen fa-fw"></i></div>
-        <div class="menu_button menu_button_small luker-rpg-memory-node-delete" data-node-id="${nodeId}" title="${escapeHtml(i18n('Delete'))}"><i class="fa-solid fa-trash fa-fw"></i></div>
-    </div>
-</div>`;
-    }).join('');
-
-    // --- Edge table rows (desktop) ---
-    const edgeTableRows = edges.map(edge => `
-<tr>
-<td>${escapeHtml(String(edge.from || ''))}</td>
-<td>${escapeHtml(String(edge.to || ''))}</td>
-<td>${escapeHtml(String(edge.type || ''))}</td>
-<td>${Number(edge._index)}</td>
-<td>
-    <div class="luker-graph-row-actions">
-        <div class="menu_button menu_button_small luker-graph-locate-edge" data-edge-index="${Number(edge._index)}" title="${escapeHtml(i18n('Locate in Graph'))}"><i class="fa-solid fa-crosshairs fa-fw"></i></div>
-        <div class="menu_button menu_button_small luker-rpg-memory-edge-edit-row" data-edge-index="${Number(edge._index)}" title="${escapeHtml(i18n('Edit'))}"><i class="fa-solid fa-pen fa-fw"></i></div>
-    </div>
-</td>
-</tr>`).join('');
-
-    // --- Edge card list (mobile) ---
-    const edgeCardList = edges.map(edge => `
-<div class="luker-graph-card">
-    <div class="luker-graph-card-head">
-        <span class="luker-graph-card-title">${escapeHtml(String(edge.from || ''))} → ${escapeHtml(String(edge.to || ''))}</span>
-        <span class="luker-graph-card-type">${escapeHtml(String(edge.type || ''))}</span>
-    </div>
-    <div class="luker-graph-card-meta">#${Number(edge._index)}</div>
-    <div class="luker-graph-card-actions">
-        <div class="menu_button menu_button_small luker-graph-locate-edge" data-edge-index="${Number(edge._index)}" title="${escapeHtml(i18n('Locate in Graph'))}"><i class="fa-solid fa-crosshairs fa-fw"></i></div>
-        <div class="menu_button menu_button_small luker-rpg-memory-edge-edit-row" data-edge-index="${Number(edge._index)}" title="${escapeHtml(i18n('Edit'))}"><i class="fa-solid fa-pen fa-fw"></i></div>
-    </div>
-</div>`).join('');
-
-    // --- Search filter chips ---
-    const searchFilterHtml = searchModel.typeOptions.map(option => `
-<button
-    type="button"
-    class="luker-rpg-memory-graph-search-filter${option.value === searchModel.typeFilter ? ' is-active' : ''}"
-    data-search-type="${escapeHtml(option.value)}"
->
-    <span>${escapeHtml(option.label)}</span>
-    <span class="luker-rpg-memory-graph-search-filter-count">${option.count}</span>
-</button>`).join('');
-
-    // --- Search result cards ---
-    const searchResultsHtml = searchModel.previewNodes.length > 0
-        ? searchModel.previewNodes.map(item => {
-            const node = item.node;
-            const nodeId = String(node?.id || '');
-            const summary = clipMemoryGraphText(getNodeSummary(node) || getMemoryGraphNodeSearchText(node), 160);
-            return `
-<div
-    class="luker-rpg-memory-graph-search-result${nodeId === searchModel.activeNodeId ? ' is-active' : ''}"
-    data-node-id="${escapeHtml(nodeId)}"
-    role="button"
-    tabindex="0"
->
-    <div class="luker-rpg-memory-graph-search-result-body">
-        <span class="luker-rpg-memory-graph-search-result-topline">
-            <span class="luker-rpg-memory-graph-search-result-title">${escapeHtml(String(node?.title || nodeId || ''))}</span>
-            <span class="luker-rpg-memory-graph-search-result-type">${escapeHtml(String(node?.type || 'unknown'))}</span>
-        </span>
-        <span class="luker-rpg-memory-graph-search-result-meta">#${escapeHtml(nodeId)} · seq ${escapeHtml(String(node?.seqTo ?? ''))}</span>
-        <span class="luker-rpg-memory-graph-search-result-summary">${escapeHtml(summary || String(node?.type || ''))}</span>
-    </div>
-    <div class="luker-rpg-memory-graph-search-result-actions">
-        <div class="menu_button menu_button_small luker-graph-locate-node luker-rpg-memory-graph-search-result-action" data-node-id="${escapeHtml(nodeId)}" title="${escapeHtml(i18n('Locate in Graph'))}"><i class="fa-solid fa-crosshairs fa-fw"></i></div>
-        <div class="menu_button menu_button_small luker-rpg-memory-node-view luker-rpg-memory-graph-search-result-action" data-node-id="${escapeHtml(nodeId)}" title="${escapeHtml(i18n('View'))}"><i class="fa-solid fa-eye fa-fw"></i></div>
-        <div class="menu_button menu_button_small luker-rpg-memory-node-edit luker-rpg-memory-graph-search-result-action" data-node-id="${escapeHtml(nodeId)}" title="${escapeHtml(i18n('Form Edit'))}"><i class="fa-solid fa-pen fa-fw"></i></div>
-        <div class="menu_button menu_button_small luker-rpg-memory-node-delete luker-rpg-memory-graph-search-result-action" data-node-id="${escapeHtml(nodeId)}" title="${escapeHtml(i18n('Delete'))}"><i class="fa-solid fa-trash fa-fw"></i></div>
-    </div>
-</div>`;
-        }).join('')
-        : `
-<div class="luker-rpg-memory-graph-search-empty">
-    <div>${escapeHtml(searchModel.emptyText)}</div>
-    <small>${escapeHtml(searchModel.emptyHint)}</small>
-</div>`;
-
-    // --- Tab helper ---
-    const tabClass = (name) => `luker-graph-tab${activeTab === name ? ' is-active' : ''}`;
-    const panelClass = (name) => `luker-graph-tab-panel${activeTab === name ? ' is-active' : ''}`;
-
-    return `
-<div class="luker-rpg-memory-graph-popup-inner">
-    <!-- HEADER -->
-    <div class="luker-graph-header">
-        <div class="luker-graph-header-left">
-            <h3 class="luker-graph-title">${escapeHtml(i18n('Memory Graph'))}</h3>
-            <div class="luker-graph-stats">
-                <span class="luker-graph-stat">${escapeHtml(i18n('Nodes'))} <b>${stats.nodeCount}</b></span>
-                <span class="luker-graph-stat">${escapeHtml(i18n('Edges'))} <b>${stats.edgeCount}</b></span>
-                <span class="luker-graph-stat">${escapeHtml(i18n('Turns'))} <b>${stats.messageCount}</b></span>
-                <span class="luker-graph-stat">${escapeHtml(i18n('Recall'))} <b>${stats.lastRecallSteps}</b></span>
-            </div>
-        </div>
-        <button type="button" class="luker-graph-search-toggle${isSearchOpen ? ' is-active' : ''}" title="${escapeHtml(i18n('Search'))}">
-            <i class="fa-solid fa-magnifying-glass"></i>
-        </button>
-    </div>
-
-    <!-- SEARCH (collapsible) -->
-    <div class="luker-graph-search-collapsible${isSearchOpen ? ' is-open' : ''}">
-        <div class="luker-rpg-memory-graph-search-shell">
-            <div class="luker-rpg-memory-graph-search-head">
-                <label class="luker-rpg-memory-graph-search-input-wrap">
-                    <i class="fa-solid fa-magnifying-glass"></i>
-                    <input
-                        type="search"
-                        class="text_pole luker-rpg-memory-graph-search-input"
-                        placeholder="${escapeHtml(i18n('Search nodes, summaries, IDs...'))}"
-                        value="${escapeHtml(searchModel.query)}"
-                    />
-                </label>
-                <div class="luker-rpg-memory-graph-search-actions">
-                    <button type="button" class="menu_button menu_button_small luker-rpg-memory-graph-search-prev"${searchModel.matchNodeIds.length > 1 ? '' : ' disabled'} title="${escapeHtml(i18n('Prev Result'))}"><i class="fa-solid fa-chevron-up fa-fw"></i></button>
-                    <button type="button" class="menu_button menu_button_small luker-rpg-memory-graph-search-next"${searchModel.matchNodeIds.length > 1 ? '' : ' disabled'} title="${escapeHtml(i18n('Next Result'))}"><i class="fa-solid fa-chevron-down fa-fw"></i></button>
-                    <button type="button" class="menu_button menu_button_small luker-rpg-memory-graph-search-clear"${searchModel.active ? '' : ' disabled'} title="${escapeHtml(i18n('Clear Search'))}"><i class="fa-solid fa-xmark fa-fw"></i></button>
-                </div>
-            </div>
-            <div class="luker-rpg-memory-graph-search-meta">
-                <div class="luker-rpg-memory-graph-search-filters">${searchFilterHtml}</div>
-                <small class="luker-rpg-memory-graph-search-summary">${escapeHtml(searchModel.summaryText)}</small>
-            </div>
-            <div class="luker-rpg-memory-graph-search-results">${searchResultsHtml}</div>
-        </div>
-    </div>
-
-    <!-- TAB BAR -->
-    <div class="luker-graph-tab-bar">
-        <button type="button" class="${tabClass('graph')}" data-tab="graph"><i class="fa-solid fa-diagram-project fa-fw"></i><span>${escapeHtml(i18n('Graph'))}</span></button>
-        <button type="button" class="${tabClass('nodes')}" data-tab="nodes"><i class="fa-solid fa-circle-nodes fa-fw"></i><span>${escapeHtml(i18n('Nodes'))}</span></button>
-        <button type="button" class="${tabClass('edges')}" data-tab="edges"><i class="fa-solid fa-arrows-left-right fa-fw"></i><span>${escapeHtml(i18n('Edges'))}</span></button>
-        <button type="button" class="${tabClass('recall')}" data-tab="recall"><i class="fa-solid fa-file-lines fa-fw"></i><span>${escapeHtml(i18n('Recall'))}</span></button>
-    </div>
-
-    <!-- TAB: Graph -->
-    <div class="${panelClass('graph')}" data-panel="graph">
-        <div class="luker-rpg-memory-graph-workspace">
-            <div class="luker-rpg-memory-graph-canvas-wrap">
-                <div class="luker-rpg-memory-graph-cy"></div>
-                <div class="luker-graph-canvas-toolbar">
-                    <div class="menu_button menu_button_small luker-rpg-memory-graph-fit" title="${escapeHtml(i18n('Fit View'))}"><i class="fa-solid fa-expand fa-fw"></i></div>
-                    <div class="menu_button menu_button_small luker-rpg-memory-graph-ai-edit" title="${escapeHtml(i18n('AI Edit Graph'))}"><i class="fa-solid fa-robot fa-fw"></i></div>
-                    <div class="menu_button menu_button_small luker-rpg-memory-edge-add" title="${escapeHtml(i18n('Add Edge'))}"><i class="fa-solid fa-plus fa-fw"></i></div>
-                    <div class="menu_button menu_button_small luker-rpg-memory-edge-edit" title="${escapeHtml(i18n('Edit Selected Edge'))}"><i class="fa-solid fa-pen fa-fw"></i></div>
-                    <div class="menu_button menu_button_small luker-rpg-memory-node-delete" title="${escapeHtml(i18n('Delete Selected Node'))}"><i class="fa-solid fa-trash fa-fw"></i></div>
-                    <div class="menu_button menu_button_small luker-rpg-memory-edge-delete" title="${escapeHtml(i18n('Delete Selected Edge'))}"><i class="fa-solid fa-link-slash fa-fw"></i></div>
-                    <div class="menu_button menu_button_small luker-rpg-memory-graph-raw-view" title="${escapeHtml(i18n('JSON View'))}"><i class="fa-solid fa-code fa-fw"></i></div>
-                    <div class="menu_button menu_button_small luker-rpg-memory-graph-raw-edit" title="${escapeHtml(i18n('JSON Edit'))}"><i class="fa-solid fa-file-code fa-fw"></i></div>
-                </div>
-                <small class="luker-rpg-memory-graph-selection">${escapeHtml(i18n('Click a node or edge to inspect.'))}</small>
-            </div>
-            <div class="luker-rpg-memory-graph-sidepanel">
-                <div class="luker-graph-inspector-header">
-                    <h4 class="margin0">${escapeHtml(i18n('Inspector'))}</h4>
-                    <button type="button" class="luker-graph-inspector-toggle" title="${escapeHtml(i18n('Toggle Inspector'))}"><i class="fa-solid fa-chevron-down fa-fw"></i></button>
-                </div>
-                <small class="luker-rpg-memory-graph-sidehint">${escapeHtml(i18n('Select a node or edge to edit.'))}</small>
-                <div class="luker-rpg-memory-graph-editor-slot"></div>
-            </div>
-        </div>
-    </div>
-
-    <!-- TAB: Nodes -->
-    <div class="${panelClass('nodes')}" data-panel="nodes">
-        <div class="luker-rpg-memory-graph-table-wrap luker-graph-desktop-only">
-            <table class="table luker-graph-table">
-                <thead><tr><th>${escapeHtml(i18n('ID'))}</th><th>${escapeHtml(i18n('Type'))}</th><th>${escapeHtml(i18n('Title'))}</th><th>${escapeHtml(i18n('Summary'))}</th><th>${escapeHtml(i18n('Seq'))}</th><th>${escapeHtml(i18n('Actions'))}</th></tr></thead>
-                <tbody>${nodeTableRows}</tbody>
-            </table>
-        </div>
-        <div class="luker-graph-card-list luker-graph-mobile-only">${nodeCardList}</div>
-    </div>
-
-    <!-- TAB: Edges -->
-    <div class="${panelClass('edges')}" data-panel="edges">
-        <div class="luker-graph-edges-toolbar">
-            <div class="menu_button menu_button_small luker-rpg-memory-edge-add" title="${escapeHtml(i18n('Add Edge'))}"><i class="fa-solid fa-plus fa-fw"></i> ${escapeHtml(i18n('Add Edge'))}</div>
-        </div>
-        <div class="luker-rpg-memory-graph-table-wrap luker-graph-desktop-only">
-            <table class="table luker-graph-table">
-                <thead><tr><th>${escapeHtml(i18n('From'))}</th><th>${escapeHtml(i18n('To'))}</th><th>${escapeHtml(i18n('Type'))}</th><th>${escapeHtml(i18n('ID'))}</th><th>${escapeHtml(i18n('Actions'))}</th></tr></thead>
-                <tbody>${edgeTableRows}</tbody>
-            </table>
-        </div>
-        <div class="luker-graph-card-list luker-graph-mobile-only">${edgeCardList}</div>
-    </div>
-
-    <!-- TAB: Recall -->
-    <div class="${panelClass('recall')}" data-panel="recall">
-        ${buildLastRecallCorePacketHtml(store, { showHeader: true })}
-    </div>
-</div>`;
-}
-
-function parseOptionalNumber(value) {
-    const text = String(value ?? '').trim();
-    if (!text.length) {
-        return undefined;
-    }
-    const number = Number(text);
-    return Number.isFinite(number) ? number : undefined;
-}
-
-function parseLooseScalar(value) {
-    const text = String(value ?? '').trim();
-    if (!text.length) {
-        return '';
-    }
-    const lower = text.toLowerCase();
-    if (lower === 'true') {
-        return true;
-    }
-    if (lower === 'false') {
-        return false;
-    }
-    if (lower === 'null') {
-        return null;
-    }
-    if (lower === 'undefined') {
-        return '';
-    }
-    const number = Number(text);
-    if (Number.isFinite(number) && /^[-+]?\d+(\.\d+)?$/.test(text)) {
-        return number;
-    }
-    return text;
-}
-
 function getLastRecallProjection(store) {
     return store?.lastRecallProjection && typeof store.lastRecallProjection === 'object'
         ? store.lastRecallProjection
         : null;
 }
 
-function getLastRecallCorePacketText(store) {
-    const projection = getLastRecallProjection(store);
-    if (!projection) {
-        return '';
-    }
-    const corePacket = normalizeMultilineText(projection?.blocks?.corePacket || '');
-    const focusPacket = normalizeMultilineText(projection?.blocks?.focusPacket || '');
-    const sections = [];
-    if (corePacket) {
-        sections.push(`[CORE_PACKET]\n${corePacket}`);
-    }
-    if (focusPacket) {
-        sections.push(`[FOCUS_PACKET]\n${focusPacket}`);
-    }
-    return sections.join('\n\n');
-}
-
-function parseMarkdownTableToHtml(mdTable) {
-    const lines = String(mdTable || '').split('\n').filter(l => l.trim());
-    if (lines.length < 2) {
-        return '';
-    }
-    const parseLine = (line) => {
-        const trimmed = line.trim();
-        const inner = trimmed.startsWith('|') ? trimmed.slice(1) : trimmed;
-        const chopped = inner.endsWith('|') ? inner.slice(0, -1) : inner;
-        return chopped.split('|').map(cell => cell.trim().replaceAll('\\|', '|'));
-    };
-    const headers = parseLine(lines[0]);
-    if (headers.length === 0) {
-        return '';
-    }
-    const sepLine = lines[1].trim();
-    const startIdx = /^\|?\s*-{2,}/.test(sepLine) ? 2 : 1;
-    const dataRows = lines.slice(startIdx).map(parseLine);
-    if (dataRows.length === 0) {
-        return '';
-    }
-    const thCells = headers.map(h => `<th>${escapeHtml(h)}</th>`).join('');
-    const bodyRows = dataRows.map(row => {
-        const cells = headers.map((_, i) => {
-            const val = row[i] ?? '';
-            const cls = val.length > 60 ? 'luker-injection-cell-wrap' : 'luker-injection-cell-tight';
-            return `<td class="${cls}">${escapeHtml(val)}</td>`;
-        }).join('');
-        return `<tr>${cells}</tr>`;
-    }).join('');
-    return `<table class="luker-injection-table"><thead><tr>${thCells}</tr></thead><tbody>${bodyRows}</tbody></table>`;
-}
-
-function renderPacketSectionsAsHtml(packetText) {
-    if (!packetText || !packetText.trim()) {
-        return '';
-    }
-    const sectionRegex = /\[Table:\s*(.+?)\]\s*\n((?:(?!\[Table:)[\s\S])*)/g;
-    const sections = [];
-    let match;
-    while ((match = sectionRegex.exec(packetText)) !== null) {
-        sections.push({ title: match[1].trim(), body: match[2].trim() });
-    }
-    if (sections.length === 0) {
-        return `<pre class="luker-injection-rawpre">${escapeHtml(packetText)}</pre>`;
-    }
-    return sections.map(section => {
-        const tableHtml = parseMarkdownTableToHtml(section.body);
-        const content = tableHtml || `<pre class="luker-injection-rawpre">${escapeHtml(section.body)}</pre>`;
-        return `<div class="luker-injection-section">
-    <div class="luker-injection-section-head">
-        <span class="luker-injection-section-title">${escapeHtml(section.title)}</span>
-    </div>
-    <div class="luker-injection-section-body">${content}</div>
-</div>`;
-    }).join('');
-}
-
-function buildLastRecallCorePacketHtml(store, options = {}) {
-    const projection = getLastRecallProjection(store);
-    const showHeader = options?.showHeader !== false;
-    const headerLabel = escapeHtml(i18n('Injection Content'));
-
-    if (!projection) {
-        return `
-<div class="luker-injection-shell">
-    ${showHeader ? `<div class="luker-injection-header"><div class="luker-injection-title">${headerLabel}</div></div>` : ''}
-    <div class="luker-injection-empty">${escapeHtml(i18n('No recall injection result yet.'))}</div>
-</div>`;
-    }
-
-    const at = Number(projection?.at);
-    const renderedAt = Number.isFinite(at) ? new Date(at).toLocaleString() : '';
-    const corePacket = normalizeMultilineText(projection?.blocks?.corePacket || '');
-    const focusPacket = normalizeMultilineText(projection?.blocks?.focusPacket || '');
-
-    const headerHtml = showHeader
-        ? `
-<div class="luker-injection-header">
-    <div class="luker-injection-title">${headerLabel}</div>
-    ${renderedAt ? `<div class="luker-injection-time"><i class="fa-regular fa-clock"></i> ${escapeHtml(renderedAt)}</div>` : ''}
-    <div class="luker-injection-header-actions">
-        <button type="button" class="menu_button menu_button_small luker-injection-copy-all" title="${escapeHtml(i18n('Copy'))}"><i class="fa-solid fa-copy fa-fw"></i></button>
-    </div>
-</div>`
-        : '';
-
-    if (!corePacket && !focusPacket) {
-        return `
-<div class="luker-injection-shell">
-    ${headerHtml}
-    <div class="luker-injection-empty">${escapeHtml(i18n('Injection content is empty.'))}</div>
-</div>`;
-    }
-
-    const buildBlock = (label, packet, variant) => {
-        if (!packet) return '';
-        return `
-<section class="luker-injection-block luker-injection-block-${variant}" data-variant="${variant}">
-    <header class="luker-injection-block-head">
-        <span class="luker-injection-block-badge">${escapeHtml(label)}</span>
-        <button type="button" class="menu_button menu_button_small luker-injection-view-source" data-variant="${variant}" title="${escapeHtml(i18n('View Source'))}"><i class="fa-solid fa-code fa-fw"></i></button>
-        <button type="button" class="menu_button menu_button_small luker-injection-copy-block" data-variant="${variant}" title="${escapeHtml(i18n('Copy'))}"><i class="fa-solid fa-copy fa-fw"></i></button>
-    </header>
-    <textarea class="luker-injection-block-source" data-variant="${variant}" readonly hidden>${escapeHtml(packet)}</textarea>
-    <div class="luker-injection-block-body">${renderPacketSectionsAsHtml(packet)}</div>
-</section>`;
-    };
-
-    const blocksHtml = [
-        buildBlock('CORE', corePacket, 'core'),
-        buildBlock('FOCUS', focusPacket, 'focus'),
-    ].filter(Boolean).join('');
-
-    return `
-<div class="luker-injection-shell">
-    ${headerHtml}
-    <div class="luker-injection-content">
-        ${blocksHtml}
-    </div>
-</div>`;
-}
-
-async function copyTextToClipboard(text) {
-    const value = String(text ?? '');
-    if (!value) return false;
-    try {
-        if (navigator?.clipboard?.writeText) {
-            await navigator.clipboard.writeText(value);
-            return true;
-        }
-    } catch (_err) { /* fall through to legacy */ }
-    try {
-        const ta = document.createElement('textarea');
-        ta.value = value;
-        ta.setAttribute('readonly', '');
-        ta.style.position = 'fixed';
-        ta.style.opacity = '0';
-        document.body.appendChild(ta);
-        ta.select();
-        const ok = document.execCommand && document.execCommand('copy');
-        document.body.removeChild(ta);
-        return Boolean(ok);
-    } catch (_err) {
-        return false;
-    }
-}
-
-let injectionViewerBindingsInstalled = false;
-function ensureInjectionViewerBindings() {
-    if (injectionViewerBindingsInstalled) return;
-    injectionViewerBindingsInstalled = true;
-    const ns = '.luker-injection-viewer';
-    jQuery(document).off(ns)
-        .on(`click${ns}`, '.luker-injection-view-source', async function (event) {
-            event.preventDefault();
-            event.stopPropagation();
-            const block = jQuery(this).closest('.luker-injection-block');
-            const text = String(block.find('.luker-injection-block-source').val() || '');
-            if (!text) {
-                notifyInfo(i18n('Injection content is empty.'));
-                return;
-            }
-            const variant = String(block.data('variant') || '').toUpperCase();
-            const title = variant
-                ? i18nFormat('${0} Injection Source', variant)
-                : i18n('Injection Source');
-            const ctx = getContext();
-            await ctx.callGenericPopup(
-                `<div class="luker-injection-source-popup">
-                    <h3 class="margin0">${escapeHtml(title)}</h3>
-                    <pre class="luker-injection-source-pre">${escapeHtml(text)}</pre>
-                </div>`,
-                ctx.POPUP_TYPE.TEXT,
-                '',
-                { wide: true, large: true, allowVerticalScrolling: true },
-            );
-        })
-        .on(`click${ns}`, '.luker-injection-copy-block', async function (event) {
-            event.preventDefault();
-            event.stopPropagation();
-            const block = jQuery(this).closest('.luker-injection-block');
-            const text = String(block.find('.luker-injection-block-source').val() || '');
-            const ok = await copyTextToClipboard(text);
-            if (ok) {
-                notifySuccess(i18n('Copied.'));
-            } else {
-                notifyError(i18n('Copy failed.'));
-            }
-        })
-        .on(`click${ns}`, '.luker-injection-copy-all', async function (event) {
-            event.preventDefault();
-            event.stopPropagation();
-            const shell = jQuery(this).closest('.luker-injection-shell');
-            const parts = [];
-            shell.find('.luker-injection-block').each(function () {
-                const variant = String(jQuery(this).data('variant') || '').toUpperCase();
-                const text = String(jQuery(this).find('.luker-injection-block-source').val() || '').trim();
-                if (!text) return;
-                parts.push(variant ? `[${variant}_PACKET]\n${text}` : text);
-            });
-            const all = parts.join('\n\n');
-            if (!all) {
-                notifyInfo(i18n('Injection content is empty.'));
-                return;
-            }
-            const ok = await copyTextToClipboard(all);
-            if (ok) {
-                notifySuccess(i18n('Copied.'));
-            } else {
-                notifyError(i18n('Copy failed.'));
-            }
-        });
-}
-
-function encodeFieldsAsLines(fields) {
-    if (!fields || typeof fields !== 'object' || Array.isArray(fields)) {
-        return '';
-    }
-    return Object.entries(fields)
-        .filter(([key]) => String(key || '').trim().toLowerCase() !== 'summary')
-        .map(([key, value]) => {
-            let encoded = value;
-            if (value && typeof value === 'object') {
-                encoded = JSON.stringify(value);
-            }
-            return `${key}=${String(encoded ?? '')}`;
-        })
-        .join('\n');
-}
-
-function decodeFieldsFromLines(text) {
-    const out = {};
-    for (const rawLine of String(text || '').split('\n')) {
-        const line = rawLine.trim();
-        if (!line) {
-            continue;
-        }
-        const sep = line.indexOf('=');
-        if (sep <= 0) {
-            continue;
-        }
-        const key = line.slice(0, sep).trim();
-        const valueRaw = line.slice(sep + 1).trim();
-        if (!key) {
-            continue;
-        }
-        if ((valueRaw.startsWith('{') && valueRaw.endsWith('}')) || (valueRaw.startsWith('[') && valueRaw.endsWith(']'))) {
-            try {
-                out[key] = JSON.parse(valueRaw);
-                continue;
-            } catch {
-                // scalar parsing below
-            }
-        }
-        out[key] = parseLooseScalar(valueRaw);
-    }
-    return out;
-}
-
-function getNodeTypeOptionsHtml(settings, store, currentType = '') {
-    const candidates = new Set();
-    for (const entry of getEffectiveNodeTypeSchema(null, settings)) {
-        candidates.add(String(entry.id || '').trim());
-    }
-    for (const node of Object.values(store.nodes || {})) {
-        const type = String(node?.type || '').trim();
-        if (type) {
-            candidates.add(type);
-        }
-    }
-    const selected = String(currentType || '').trim();
-    if (selected) {
-        candidates.add(selected);
-    }
-    return [...candidates]
-        .filter(Boolean)
-        .sort((a, b) => a.localeCompare(b))
-        .map(type => `<option value="${escapeHtml(type)}"${type === selected ? ' selected' : ''}>${escapeHtml(type)}</option>`)
-        .join('');
-}
-
-function getNodeParentOptionsHtml(store, selfId, selectedParentId = '') {
-    const selected = String(selectedParentId || '').trim();
-    const options = [`<option value="">${escapeHtml(i18n('(none)'))}</option>`];
-    const nodes = Object.values(store.nodes || {})
-        .filter(node => node && String(node.id || '') !== String(selfId || ''))
-        .sort(compareNodesByTimeline);
-    for (const node of nodes) {
-        const id = String(node.id || '');
-        const title = String(node.title || '').trim();
-        const label = `${id} | ${node.level}/${node.type} | ${title}`;
-        options.push(`<option value="${escapeHtml(id)}"${id === selected ? ' selected' : ''}>${escapeHtml(label)}</option>`);
-    }
-    if (selected && !nodes.find(node => String(node.id || '') === selected)) {
-        options.push(`<option value="${escapeHtml(selected)}" selected>${escapeHtml(selected)} ${escapeHtml(i18n('(missing)'))}</option>`);
-    }
-    return options.join('');
-}
-
-function renderNodeFormEditorHtml(node, store, settings, editorId) {
-    const levelOptions = [LEVEL.SEMANTIC]
-        .map(level => `<option value="${level}"${String(node.level || '') === level ? ' selected' : ''}>${level}</option>`).join('');
-
-    return `
-<div id="${editorId}" class="flex-container flexFlowColumn luker-rpg-memory-node-form">
-    <small style="opacity:0.85">${escapeHtml(i18n('Form editor for one node. Parent/child relationships and graph persistence are applied automatically.'))}</small>
-    <div class="luker-rpg-memory-node-form-grid">
-        <label>${escapeHtml(i18n('Node ID'))}
-            <input data-field="id" class="text_pole" type="text" value="${escapeHtml(node.id)}" readonly />
-        </label>
-        <label>${escapeHtml(i18n('Parent Node'))}
-            <select data-field="parentId" class="text_pole">${getNodeParentOptionsHtml(store, node.id, node.parentId || '')}</select>
-        </label>
-        <label>${escapeHtml(i18n('Type'))}
-            <select data-field="type" class="text_pole">${getNodeTypeOptionsHtml(settings, store, node.type || '')}</select>
-        </label>
-        <label>${escapeHtml(i18n('Level'))}
-            <select data-field="level" class="text_pole">${levelOptions}</select>
-        </label>
-        <label>${escapeHtml(i18n('Sequence'))}
-            <input data-field="seqTo" class="text_pole" type="number" step="1" value="${escapeHtml(node.seqTo ?? '')}" />
-        </label>
-    </div>
-    <div class="luker-rpg-memory-node-form-flags">
-        <label class="checkbox_label"><input data-field="archived" type="checkbox" ${node.archived ? 'checked' : ''} /> ${escapeHtml(i18n('Archived'))}</label>
-    </div>
-    <label>${escapeHtml(i18n('Title'))}
-        <input data-field="title" class="text_pole" type="text" value="${escapeHtml(node.title || '')}" />
-    </label>
-    <label>${escapeHtml(i18n('Summary'))}
-        <textarea data-field="summary" class="text_pole textarea_compact" rows="3">${escapeHtml(getNodeSummary(node))}</textarea>
-    </label>
-    <label>${escapeHtml(i18n('Fields (one key=value per line)'))}
-        <textarea data-field="fieldsLines" class="text_pole textarea_compact" rows="6">${escapeHtml(encodeFieldsAsLines(node.fields || {}))}</textarea>
-    </label>
-</div>`;
-}
-
-function willCreateParentCycle(store, nodeId, parentId) {
-    const childId = String(nodeId || '').trim();
-    let current = String(parentId || '').trim();
-    if (!childId || !current) {
-        return false;
-    }
-
-    let guard = 0;
-    while (current && guard < 3000) {
-        if (current === childId) {
-            return true;
-        }
-        const node = store.nodes?.[current];
-        current = String(node?.parentId || '').trim();
-        guard += 1;
-    }
-    return false;
-}
-
-async function ensureCytoscapeLoaded() {
-    if (window.cytoscape) {
-        return window.cytoscape;
-    }
-    if (cytoscapeLoadPromise) {
-        return cytoscapeLoadPromise;
-    }
-
-    const scriptId = 'luker_rpg_memory_cytoscape_script';
-    const src = '/lib/cytoscape.min.js';
-    cytoscapeLoadPromise = new Promise((resolve, reject) => {
-        // A previous failed attempt may have left a dead <script> in the DOM.
-        // Its load/error events have already fired, so attaching new listeners
-        // would hang forever — just drop it and start over.
-        const existing = document.getElementById(scriptId);
-        if (existing) {
-            if (window.cytoscape) {
-                resolve(window.cytoscape);
-                return;
-            }
-            existing.remove();
-        }
-
-        // Some third-party SillyTavern extensions inject an AMD loader (RequireJS
-        // or similar) at the page level. Cytoscape's UMD wrapper would then take
-        // the `define([], factory)` branch instead of `window.cytoscape = factory()`,
-        // and we'd never see the global. Temporarily mask the CommonJS/AMD hooks
-        // around the script load so the wrapper falls through to the window branch.
-        const hadModule = 'module' in window;
-        const hadExports = 'exports' in window;
-        const hadDefine = 'define' in window;
-        const savedModule = window.module;
-        const savedExports = window.exports;
-        const savedDefine = window.define;
-        window.module = undefined;
-        window.exports = undefined;
-        window.define = undefined;
-
-        const restoreGlobals = () => {
-            if (hadModule) window.module = savedModule; else delete window.module;
-            if (hadExports) window.exports = savedExports; else delete window.exports;
-            if (hadDefine) window.define = savedDefine; else delete window.define;
-        };
-
-        const script = document.createElement('script');
-        script.id = scriptId;
-        script.src = src;
-        script.async = true;
-        script.onload = () => {
-            restoreGlobals();
-            if (window.cytoscape) {
-                resolve(window.cytoscape);
-            } else {
-                reject(new Error(`Cytoscape script loaded but did not expose window.cytoscape (page may have a CommonJS/AMD shim that intercepted the UMD wrapper)`));
-            }
-        };
-        script.onerror = () => {
-            restoreGlobals();
-            reject(new Error(`Failed to load Cytoscape from ${src}`));
-        };
-        document.head.append(script);
-    });
-
-    try {
-        return await cytoscapeLoadPromise;
-    } catch (error) {
-        cytoscapeLoadPromise = null;
-        throw error;
-    }
-}
-
-function buildGraphCytoscapeElements(store) {
-    const sortedNodes = Object.values(store.nodes || {})
-        .sort(compareNodesByTimeline);
-    const maxVisualNodes = 450;
-    const scopedNodes = sortedNodes.slice(-maxVisualNodes);
-    const scopedNodeIds = new Set(scopedNodes.map(node => String(node.id || '')));
-    const scopedNodeList = [...scopedNodeIds]
-        .map(id => store.nodes[id])
-        .filter(Boolean);
-    const nodeById = new Map(scopedNodeList.map(node => [String(node.id || ''), node]));
-    const timelineNodes = scopedNodeList
-        .slice()
-        .sort((a, b) => {
-            const at = Number(a.seqTo ?? 0);
-            const bt = Number(b.seqTo ?? 0);
-            if (at !== bt) {
-                return at - bt;
-            }
-            const typeCompare = String(a.type || '').localeCompare(String(b.type || ''));
-            if (typeCompare !== 0) {
-                return typeCompare;
-            }
-            return String(a.id || '').localeCompare(String(b.id || ''));
-        });
-    // Keep event nodes on per-depth horizontal rails (L0 at the bottom, L1/L2 rollups stacked above),
-    // then fan secondary nodes into parallel lanes that clear the highest rollup tier.
-    const eventDepthOf = (node) => {
-        const raw = Number(node?.semanticDepth);
-        return Number.isFinite(raw) && raw >= 0 ? Math.floor(raw) : 0;
-    };
-    const eventNodesScoped = timelineNodes.filter(node => String(node.type || '').trim() === 'event');
-    const eventsByDepth = new Map();
-    for (const ev of eventNodesScoped) {
-        const d = eventDepthOf(ev);
-        if (!eventsByDepth.has(d)) {
-            eventsByDepth.set(d, []);
-        }
-        eventsByDepth.get(d).push(ev);
-    }
-    const compareEventsForRail = (a, b) => {
-        const at = Number(a?.seqTo ?? 0);
-        const bt = Number(b?.seqTo ?? 0);
-        if (at !== bt) {
-            return at - bt;
-        }
-        return String(a?.id || '').localeCompare(String(b?.id || ''));
-    };
-    for (const tier of eventsByDepth.values()) {
-        tier.sort(compareEventsForRail);
-    }
-    const eventDepths = [...eventsByDepth.keys()].sort((a, b) => a - b);
-    const primaryEventDepth = eventDepths.length > 0 ? eventDepths[0] : 0;
-    const maxEventDepth = eventDepths.length > 0 ? eventDepths[eventDepths.length - 1] : 0;
-    const primaryEventTier = eventsByDepth.get(primaryEventDepth) || [];
-    const primaryRailNodes = primaryEventTier.length > 0 ? primaryEventTier : timelineNodes;
-    const railIndexByNodeId = new Map();
-    primaryRailNodes.forEach((node, index) => {
-        railIndexByNodeId.set(String(node.id || ''), index);
-    });
-
-    const preferredTypeOrder = ['event', 'character_sheet', 'location_state', 'rule_constraint'];
-    const typeRank = new Map(preferredTypeOrder.map((type, index) => [type, index]));
-    const types = [...new Set(scopedNodeList.map(node => String(node.type || 'unknown').trim() || 'unknown'))]
-        .sort((a, b) => {
-            const ar = typeRank.has(a) ? Number(typeRank.get(a)) : 999;
-            const br = typeRank.has(b) ? Number(typeRank.get(b)) : 999;
-            if (ar !== br) {
-                return ar - br;
-            }
-            return a.localeCompare(b);
-        });
-
-    const secondaryTypes = types.filter(type => type !== 'event');
-    const preferredLaneSlots = new Map([
-        ['character_sheet', { side: -1, depth: 0 }],
-        ['location_state', { side: 1, depth: 0 }],
-        ['rule_constraint', { side: 1, depth: 1 }],
-    ]);
-    const laneSlotByType = new Map([['event', { side: 0, depth: 0 }]]);
-    let fallbackLaneIndex = 0;
-    for (const type of secondaryTypes) {
-        if (preferredLaneSlots.has(type)) {
-            laneSlotByType.set(type, preferredLaneSlots.get(type));
-            continue;
-        }
-        const depth = 1 + Math.floor((fallbackLaneIndex + 1) / 2);
-        const side = fallbackLaneIndex % 2 === 0 ? -1 : 1;
-        laneSlotByType.set(type, { side, depth });
-        fallbackLaneIndex += 1;
-    }
-
-    const railCount = Math.max(1, primaryRailNodes.length);
-    const colGap = railCount <= 8 ? 250 : railCount <= 16 ? 220 : railCount <= 28 ? 184 : 152;
-    const railCenter = (railCount - 1) / 2;
-    const laneBaseOffset = 220;
-    const laneDepthGap = 170;
-    const laneFanX = railCount <= 10 ? 92 : railCount <= 24 ? 76 : 64;
-    const laneFanY = 60;
-    // Vertical spacing between event compression tiers; rollups float above the L0 rail.
-    const eventLayerGap = 180;
-    const rollupTierSpan = Math.max(0, (maxEventDepth - primaryEventDepth)) * eventLayerGap;
-    const getRailX = (railIndex) => (railIndex - railCenter) * colGap;
-    const getEventLayerY = (depth) => -(Math.max(0, Number(depth) - primaryEventDepth)) * eventLayerGap;
-    const getLaneCenterY = (type) => {
-        const slot = laneSlotByType.get(type) || { side: 1, depth: 1 };
-        if (slot.side === 0) {
-            return 0;
-        }
-        if (slot.side < 0) {
-            // Push above-event lanes past every rollup tier so they never collide with L1/L2 rows.
-            return -(rollupTierSpan + laneBaseOffset + (slot.depth * laneDepthGap));
-        }
-        return laneBaseOffset + (slot.depth * laneDepthGap);
-    };
-    const getLaneStackOffset = (index, side) => {
-        if (index <= 0) {
-            return { x: 0, y: 0 };
-        }
-        const layer = Math.floor(index / 3);
-        const slot = index % 3;
-        const xPattern = [0, -laneFanX, laneFanX];
-        const xScale = 1 + (Math.floor(layer / 2) * 0.35);
-        return {
-            x: xPattern[slot] * xScale,
-            y: side * layer * laneFanY,
-        };
-    };
-
-    const scopedEdges = Array.isArray(store.edges)
-        ? store.edges
-            .map((edge, index) => ({ edge, index }))
-            .filter(item => {
-                const from = String(item.edge?.from || '');
-                const to = String(item.edge?.to || '');
-                return from && to && scopedNodeIds.has(from) && scopedNodeIds.has(to);
-            })
-        : [];
-    const adjacency = new Map();
-    const linkAdjacency = (from, to) => {
-        if (!adjacency.has(from)) {
-            adjacency.set(from, new Set());
-        }
-        adjacency.get(from).add(to);
-    };
-    for (const item of scopedEdges) {
-        const from = String(item.edge?.from || '');
-        const to = String(item.edge?.to || '');
-        if (!from || !to) {
-            continue;
-        }
-        linkAdjacency(from, to);
-        linkAdjacency(to, from);
-    }
-
-    const resolveNearestRailIndex = (node) => {
-        const nodeId = String(node?.id || '');
-        if (railIndexByNodeId.has(nodeId)) {
-            return Number(railIndexByNodeId.get(nodeId) ?? 0);
-        }
-        if (primaryRailNodes.length === 0) {
-            return 0;
-        }
-        const nodeSeq = Number(node?.seqTo ?? NaN);
-        let bestIndex = 0;
-        let bestDistance = Number.POSITIVE_INFINITY;
-        primaryRailNodes.forEach((railNode, index) => {
-            const railSeq = Number(railNode?.seqTo ?? NaN);
-            const distance = Number.isFinite(nodeSeq) && Number.isFinite(railSeq)
-                ? Math.abs(nodeSeq - railSeq)
-                : Math.abs(index - ((railCount - 1) / 2));
-            if (distance < bestDistance) {
-                bestDistance = distance;
-                bestIndex = index;
-            }
-        });
-        return bestIndex;
-    };
-    const directEventLinkCountByNodeId = new Map();
-    const anchoredRailIndexByNodeId = new Map();
-    for (const node of scopedNodeList) {
-        const nodeId = String(node.id || '');
-        const type = String(node.type || 'unknown').trim() || 'unknown';
-        if (type === 'event' && railIndexByNodeId.has(nodeId)) {
-            anchoredRailIndexByNodeId.set(nodeId, Number(railIndexByNodeId.get(nodeId) ?? 0));
-            directEventLinkCountByNodeId.set(nodeId, Number.MAX_SAFE_INTEGER);
-            continue;
-        }
-
-        const linkedEventIndices = new Set();
-        const linkedNodeIds = adjacency.get(nodeId);
-        if (linkedNodeIds) {
-            for (const linkedNodeId of linkedNodeIds) {
-                const linkedNode = nodeById.get(linkedNodeId);
-                if (String(linkedNode?.type || '').trim() !== 'event') {
-                    continue;
-                }
-                if (railIndexByNodeId.has(linkedNodeId)) {
-                    linkedEventIndices.add(Number(railIndexByNodeId.get(linkedNodeId) ?? 0));
-                }
-            }
-        }
-        const parentId = String(node.parentId || '').trim();
-        if (parentId) {
-            const parentNode = nodeById.get(parentId);
-            if (String(parentNode?.type || '').trim() === 'event' && railIndexByNodeId.has(parentId)) {
-                linkedEventIndices.add(Number(railIndexByNodeId.get(parentId) ?? 0));
-            }
-        }
-
-        const linkedIndices = [...linkedEventIndices];
-        directEventLinkCountByNodeId.set(nodeId, linkedIndices.length);
-        if (linkedIndices.length > 0) {
-            const averageRailIndex = linkedIndices.reduce((sum, value) => sum + value, 0) / linkedIndices.length;
-            anchoredRailIndexByNodeId.set(nodeId, averageRailIndex);
-            continue;
-        }
-        anchoredRailIndexByNodeId.set(nodeId, resolveNearestRailIndex(node));
-    }
-
-    const secondaryBuckets = new Map();
-    for (const node of scopedNodeList) {
-        const nodeId = String(node.id || '');
-        const type = String(node.type || 'unknown').trim() || 'unknown';
-        if (type === 'event') {
-            continue;
-        }
-        const anchorRailIndex = Number(anchoredRailIndexByNodeId.get(nodeId) ?? 0);
-        const bucketRailIndex = Math.round(anchorRailIndex * 2) / 2;
-        const bucketKey = `${type}|${bucketRailIndex}`;
-        if (!secondaryBuckets.has(bucketKey)) {
-            secondaryBuckets.set(bucketKey, {
-                type,
-                bucketRailIndex,
-                nodes: [],
-            });
-        }
-        secondaryBuckets.get(bucketKey).nodes.push(node);
-    }
-
-    const positionByNodeId = new Map();
-    // Place L0 (primary) events first, then iteratively place each higher rollup tier
-    // at the X-mean of its already-placed children so parent rollups float visually
-    // above the events they summarize.
-    for (const node of primaryEventTier) {
-        const nodeId = String(node.id || '');
-        const railIndex = Number(railIndexByNodeId.get(nodeId) ?? 0);
-        positionByNodeId.set(nodeId, {
-            x: getRailX(railIndex),
-            y: getEventLayerY(primaryEventDepth),
-        });
-    }
-    for (const depth of eventDepths) {
-        if (depth === primaryEventDepth) {
-            continue;
-        }
-        const layerY = getEventLayerY(depth);
-        const tier = eventsByDepth.get(depth) || [];
-        for (const node of tier) {
-            const nodeId = String(node.id || '');
-            const childIds = Array.isArray(node.childrenIds) ? node.childrenIds : [];
-            const childPositions = childIds
-                .map(cid => positionByNodeId.get(String(cid)))
-                .filter(pos => pos && Number.isFinite(pos.x));
-            let x;
-            if (childPositions.length > 0) {
-                x = childPositions.reduce((sum, p) => sum + p.x, 0) / childPositions.length;
-            } else {
-                const railIndex = Number(anchoredRailIndexByNodeId.get(nodeId) ?? 0);
-                x = getRailX(railIndex);
-            }
-            positionByNodeId.set(nodeId, { x, y: layerY });
-        }
-    }
-    for (const bucket of secondaryBuckets.values()) {
-        const type = String(bucket.type || 'unknown').trim() || 'unknown';
-        const laneSlot = laneSlotByType.get(type) || { side: 1, depth: 1 };
-        const laneSide = laneSlot.side === 0 ? 1 : laneSlot.side;
-        const baseX = getRailX(Number(bucket.bucketRailIndex || 0));
-        const baseY = getLaneCenterY(type);
-        bucket.nodes
-            .sort((a, b) => {
-                const aLinkedCount = Number(directEventLinkCountByNodeId.get(String(a.id || '')) ?? 0);
-                const bLinkedCount = Number(directEventLinkCountByNodeId.get(String(b.id || '')) ?? 0);
-                if (aLinkedCount !== bLinkedCount) {
-                    return bLinkedCount - aLinkedCount;
-                }
-                const aSeq = Number(a?.seqTo ?? 0);
-                const bSeq = Number(b?.seqTo ?? 0);
-                if (aSeq !== bSeq) {
-                    return aSeq - bSeq;
-                }
-                return String(a.id || '').localeCompare(String(b.id || ''));
-            })
-            .forEach((node, index) => {
-                const offset = getLaneStackOffset(index, laneSide);
-                positionByNodeId.set(String(node.id || ''), {
-                    x: baseX + offset.x,
-                    y: baseY + offset.y,
-                });
-            });
-    }
-
-    const nodes = scopedNodeList
-        .map(node => {
-            const isEvent = String(node.type || '').trim() === 'event';
-            const depth = isEvent ? eventDepthOf(node) : -1;
-            const tierLabel = isEvent
-                ? `L${depth}`
-                : String(node.level || '');
-            const labelLine2 = `${tierLabel}${tierLabel ? '/' : ''}${String(node.type || '')}`;
-            return {
-                data: {
-                    id: `node:${node.id}`,
-                    nodeId: String(node.id),
-                    label: `${String(node.title || node.id)}\n${labelLine2}`,
-                    level: String(node.level || ''),
-                    type: String(node.type || ''),
-                    depth: String(depth),
-                    archived: Boolean(node.archived),
-                },
-                position: positionByNodeId.get(String(node.id)) || { x: 0, y: 0 },
-            };
-        });
-
-    const edges = scopedEdges
-        .map(item => {
-            const from = String(item.edge?.from || '');
-            const to = String(item.edge?.to || '');
-            const fromType = String(nodeById.get(from)?.type || '').trim();
-            const toType = String(nodeById.get(to)?.type || '').trim();
-            return {
-                data: {
-                    id: `edge:${item.index}`,
-                    edgeIndex: Number(item.index),
-                    source: `node:${from}`,
-                    target: `node:${to}`,
-                    type: String(item.edge?.type || 'related'),
-                    eventBridge: (fromType === 'event') !== (toType === 'event') ? 1 : 0,
-                    eventToEvent: fromType === 'event' && toType === 'event' ? 1 : 0,
-                },
-            };
-        });
-
-    // Tier guide labels (non-interactive) sit on the left margin of each compression row
-    // so users can read off "L0 / L1 / L2" without inspecting node titles.
-    const tierLabelNodes = [];
-    if (eventDepths.length >= 2) {
-        const labelX = getRailX(-1.6);
-        for (const depth of eventDepths) {
-            tierLabelNodes.push({
-                data: {
-                    id: `tier:${depth}`,
-                    nodeId: `tier:${depth}`,
-                    label: `L${depth}`,
-                    tierLabel: 1,
-                    type: 'tier',
-                    level: '',
-                    depth: String(depth),
-                    archived: false,
-                },
-                position: { x: labelX, y: getEventLayerY(depth) },
-                grabbable: false,
-                selectable: false,
-            });
-        }
-    }
-
-    return { nodes: [...tierLabelNodes, ...nodes], edges };
-}
-
-function getEdgeNodeOptionsHtml(store, selectedNodeId = '') {
-    const selected = String(selectedNodeId || '').trim();
-    const options = [`<option value="">${escapeHtml(i18n('(select node)'))}</option>`];
-    const nodes = Object.values(store.nodes || {})
-        .sort(compareNodesByTimeline);
-    for (const node of nodes) {
-        const id = String(node.id || '');
-        if (!id) {
-            continue;
-        }
-        const label = `${id} | ${node.level}/${node.type} | ${(node.title || '')}`;
-        options.push(`<option value="${escapeHtml(id)}"${id === selected ? ' selected' : ''}>${escapeHtml(label)}</option>`);
-    }
-    if (selected && !nodes.find(node => String(node.id || '') === selected)) {
-        options.push(`<option value="${escapeHtml(selected)}" selected>${escapeHtml(selected)} ${escapeHtml(i18n('(missing)'))}</option>`);
-    }
-    return options.join('');
-}
-
-function getEdgeTypeOptionsHtml(store, selectedType = 'related') {
-    const selected = String(selectedType || 'related').trim() || 'related';
-    const presets = [...CANONICAL_EXTRACT_RELATION_TYPES, 'contains'];
-    const known = new Set(presets);
-    for (const edge of store.edges || []) {
-        const type = String(edge?.type || '').trim();
-        if (type) {
-            known.add(type);
-        }
-    }
-    known.add(selected);
-    return [...known]
-        .sort((a, b) => a.localeCompare(b))
-        .map(type => `<option value="${escapeHtml(type)}"${type === selected ? ' selected' : ''}>${escapeHtml(type)}</option>`)
-        .join('');
-}
-
-function renderEdgeFormEditorHtml(store, editorId, edge = {}, edgeIndex = -1) {
-    const from = String(edge?.from || '').trim();
-    const to = String(edge?.to || '').trim();
-    const type = String(edge?.type || 'related').trim() || 'related';
-
-    return `
-<div id="${editorId}" class="flex-container flexFlowColumn">
-    <small style="opacity:0.85">${escapeHtml(i18nFormat('Edge ${0}: configure relation between two nodes.', edgeIndex >= 0 ? `#${edgeIndex}` : i18n('(new)')))}</small>
-    <div class="luker-rpg-memory-edge-form-grid">
-        <label>${escapeHtml(i18n('From Node'))}
-            <select data-field="from" class="text_pole">${getEdgeNodeOptionsHtml(store, from)}</select>
-        </label>
-        <label>${escapeHtml(i18n('To Node'))}
-            <select data-field="to" class="text_pole">${getEdgeNodeOptionsHtml(store, to)}</select>
-        </label>
-        <label>${escapeHtml(i18n('Type'))}
-            <select data-field="type" class="text_pole">${getEdgeTypeOptionsHtml(store, type)}</select>
-        </label>
-    </div>
-</div>`;
-}
-
-async function openGraphInspectorPopup(context) {
-    await ensureStoreSyncedWithChat(context);
-    ensureInjectionViewerBindings();
-    const chatKey = getChatKey(context);
-    const store = getMemoryStore(context);
-    if (!store) {
-        notifyError(i18n('No active chat selected.'));
-        return;
-    }
-
-    const popupId = `luker_rpg_memory_graph_popup_${Date.now()}`;
-    const selector = `#${popupId}`;
-    const namespace = `.lukerGraphPopup_${popupId}`;
-    let cy = null;
-    let selectedEdgeIndex = -1;
-    let selectedNodeId = '';
-    let searchQuery = '';
-    let searchType = MEMORY_GRAPH_SEARCH_ALL_TYPE;
-    let activeSearchNodeId = '';
-    let isSearchComposing = false;
-    let currentTab = 'graph';
-    let isSearchOpen = false;
-    let runLayout = null;
-    let mountRetryTimer = null;
-    const popupHtml = `<div id="${popupId}" class="luker-rpg-memory-graph-popup">${renderGraphInspectorHtml(store, {
-        searchState: { query: searchQuery, type: searchType, activeNodeId: activeSearchNodeId },
-        activeTab: currentTab,
-        isSearchOpen,
-    })}</div>`;
-
-    const popupPromise = context.callGenericPopup(
-        popupHtml,
-        context.POPUP_TYPE.TEXT,
-        '',
-        { wide: true, wider: true, large: true, allowVerticalScrolling: true, allowHorizontalScrolling: true },
-    );
-
-    const getStore = () => memoryStoreCache.get(chatKey) || store;
-    const getPopupRoot = () => jQuery(selector);
-    const getSearchState = () => ({
-        query: searchQuery,
-        type: searchType,
-        activeNodeId: activeSearchNodeId,
-    });
-    const getSearchModel = (currentStore = getStore()) => getMemoryGraphSearchModel(currentStore, getSearchState());
-    const syncSearchState = (currentStore = getStore()) => {
-        const initialModel = getSearchModel(currentStore);
-        if (!initialModel.active) {
-            activeSearchNodeId = '';
-            return initialModel;
-        }
-        if (selectedNodeId && initialModel.matchNodeIdSet.has(selectedNodeId)) {
-            activeSearchNodeId = selectedNodeId;
-            return getSearchModel(currentStore);
-        }
-        if (activeSearchNodeId && initialModel.matchNodeIdSet.has(activeSearchNodeId)) {
-            return initialModel;
-        }
-        activeSearchNodeId = initialModel.matchNodeIds[0] || '';
-        return getSearchModel(currentStore);
-    };
-    const getDefaultSelectionText = () => i18n('Click a node or edge to inspect.');
-    const updateSelectionText = (text = '') => {
-        const popupRoot = getPopupRoot();
-        if (!popupRoot.length) {
-            return;
-        }
-        popupRoot.find('.luker-rpg-memory-graph-selection').text(String(text || getDefaultSelectionText()));
-    };
-    const syncSearchResultSelectionUi = () => {
-        const popupRoot = getPopupRoot();
-        if (!popupRoot.length) {
-            return;
-        }
-        popupRoot.find('.luker-rpg-memory-graph-search-result').each(function () {
-            const button = jQuery(this);
-            button.toggleClass('is-active', String(button.data('node-id') || '') === activeSearchNodeId);
-        });
-    };
-    const updateInspectorPanel = () => {
-        const popupRoot = getPopupRoot();
-        const latest = getStore();
-        if (!popupRoot.length || !latest) {
-            return;
-        }
-        const slot = popupRoot.find('.luker-rpg-memory-graph-editor-slot');
-        if (!slot.length) {
-            return;
-        }
-        if (selectedNodeId) {
-            const node = latest.nodes?.[selectedNodeId];
-            if (!node) {
-                slot.html(`<div class="luker-rpg-memory-graph-editor-empty">${escapeHtml(i18nFormat('Node not found: ${0}', selectedNodeId))}</div>`);
-                return;
-            }
-            const editorId = `${popupId}_inline_node_editor`;
-            slot.html(`
-<div class="luker-rpg-memory-graph-editor-box">
-${renderNodeFormEditorHtml(node, latest, getSettings(), editorId)}
-<div class="luker-rpg-memory-graph-inline-actions">
-    <div class="menu_button luker-rpg-memory-inline-node-apply">${escapeHtml(i18n('Apply Changes'))}</div>
-    <div class="menu_button luker-rpg-memory-inline-node-view" data-node-id="${escapeHtml(selectedNodeId)}">${escapeHtml(i18n('View'))}</div>
-    <div class="menu_button luker-rpg-memory-inline-node-delete" data-node-id="${escapeHtml(selectedNodeId)}">${escapeHtml(i18n('Delete'))}</div>
-</div>
-</div>`);
-            return;
-        }
-        if (Number.isInteger(selectedEdgeIndex) && selectedEdgeIndex >= 0) {
-            const edge = latest.edges?.[selectedEdgeIndex];
-            if (!edge) {
-                slot.html(`<div class="luker-rpg-memory-graph-editor-empty">${escapeHtml(i18nFormat('Selected edge index ${0} (missing).', selectedEdgeIndex))}</div>`);
-                return;
-            }
-            const editorId = `${popupId}_inline_edge_editor`;
-            slot.html(`
-<div class="luker-rpg-memory-graph-editor-box">
-${renderEdgeFormEditorHtml(latest, editorId, edge, selectedEdgeIndex)}
-<div class="luker-rpg-memory-graph-inline-actions">
-    <div class="menu_button luker-rpg-memory-inline-edge-apply">${escapeHtml(i18n('Apply Changes'))}</div>
-    <div class="menu_button luker-rpg-memory-inline-edge-delete">${escapeHtml(i18n('Delete'))}</div>
-</div>
-</div>`);
-            return;
-        }
-        slot.html(`<div class="luker-rpg-memory-graph-editor-empty">${escapeHtml(i18n('Select a node or edge to edit.'))}</div>`);
-    };
-    const applySearchGraphState = () => {
-        if (!cy) {
-            return;
-        }
-        const latest = getStore();
-        const searchModel = syncSearchState(latest);
-        cy.startBatch();
-        cy.nodes().forEach(nodeElement => {
-            if (Number(nodeElement.data('tierLabel')) === 1) {
-                nodeElement.removeClass('luker-search-match');
-                nodeElement.removeClass('luker-search-dimmed');
-                return;
-            }
-            const nodeId = String(nodeElement.data('nodeId') || '');
-            const matched = !searchModel.active || searchModel.matchNodeIdSet.has(nodeId);
-            nodeElement.toggleClass('luker-search-match', searchModel.active && matched);
-            nodeElement.toggleClass('luker-search-dimmed', searchModel.active && !matched);
-        });
-        cy.edges().forEach(edgeElement => {
-            const sourceId = String(edgeElement.data('source') || '').replace(/^node:/, '');
-            const targetId = String(edgeElement.data('target') || '').replace(/^node:/, '');
-            const matched = !searchModel.active
-                || searchModel.matchNodeIdSet.has(sourceId)
-                || searchModel.matchNodeIdSet.has(targetId);
-            edgeElement.toggleClass('luker-search-dimmed', searchModel.active && !matched);
-        });
-        cy.endBatch();
-        syncSearchResultSelectionUi();
-    };
-    const focusNodeInGraph = (nodeId) => {
-        if (!cy || !nodeId) {
-            return;
-        }
-        const nodeElement = cy.$id(`node:${nodeId}`);
-        if (!nodeElement || !nodeElement.length) {
-            return;
-        }
-        const connectedEdges = nodeElement.connectedEdges();
-        const neighborhood = nodeElement.union(connectedEdges.connectedNodes()).union(connectedEdges);
-        cy.animate({
-            fit: {
-                eles: neighborhood.length > 1 ? neighborhood : nodeElement,
-                padding: 120,
-            },
-            duration: 180,
-        });
-    };
-    const selectNodeForInspection = (nodeId, { focusGraph = false } = {}) => {
-        const latest = getStore();
-        if (!latest?.nodes?.[nodeId]) {
-            return;
-        }
-        selectedNodeId = nodeId;
-        selectedEdgeIndex = -1;
-        const searchModel = syncSearchState(latest);
-        if (searchModel.matchNodeIdSet.has(nodeId)) {
-            activeSearchNodeId = nodeId;
-        }
-        updateSelectionText(i18nFormat('Selected node: ${0}. Tip: click an edge to edit relation.', nodeId));
-        updateInspectorPanel();
-        if (cy) {
-            cy.elements().unselect();
-            const nodeElement = cy.$id(`node:${nodeId}`);
-            if (nodeElement.length) {
-                nodeElement.select();
-            }
-            applySearchGraphState();
-            if (focusGraph) {
-                focusNodeInGraph(nodeId);
-            }
-        } else {
-            syncSearchResultSelectionUi();
-        }
-    };
-    const selectEdgeForInspection = (edgeIndex, { focusGraph = false } = {}) => {
-        const latest = getStore();
-        const edge = latest?.edges?.[edgeIndex];
-        if (!edge) {
-            updateSelectionText(i18nFormat('Selected edge index ${0} (missing).', edgeIndex));
-            updateInspectorPanel();
-            return;
-        }
-        selectedEdgeIndex = edgeIndex;
-        selectedNodeId = '';
-        syncSearchState(latest);
-        updateSelectionText(i18nFormat(
-            'Selected edge #${0}: ${1} -> ${2} [${3}]',
-            edgeIndex,
-            edge.from,
-            edge.to,
-            edge.type,
-        ));
-        updateInspectorPanel();
-        if (cy) {
-            cy.elements().unselect();
-            const edgeElement = cy.$id(`edge:${edgeIndex}`);
-            if (edgeElement.length) {
-                edgeElement.select();
-                if (focusGraph) {
-                    cy.animate({
-                        fit: {
-                            eles: edgeElement,
-                            padding: 120,
-                        },
-                        duration: 180,
-                    });
-                }
-            }
-            applySearchGraphState();
-        } else {
-            syncSearchResultSelectionUi();
-        }
-    };
-    const clearInspectorSelection = () => {
-        selectedNodeId = '';
-        selectedEdgeIndex = -1;
-        updateSelectionText('');
-        updateInspectorPanel();
-        if (cy) {
-            cy.elements().unselect();
-            applySearchGraphState();
-        } else {
-            syncSearchResultSelectionUi();
-        }
-    };
-    const persistLatest = async (latest, successText, statusText, { beforeStore = null, replaceGraph = false, seq = null } = {}) => {
-        const innerResult = await commitGraphUiMutation(context, chatKey, {
-            beforeStore,
-            afterStore: latest,
-            replaceGraph,
-            seq,
-        });
-        if (statusText) {
-            updateUiStatus(statusText);
-        }
-        if (innerResult && innerResult.skipped) {
-            // Commit was silently skipped (typically VALIDATION_TARGET when
-            // the user switched chats mid-edit). Surface the real reason
-            // instead of firing a success toast over a write that didn't land.
-            notifyError(i18nFormat('Memory save skipped: ${0}', innerResult.hint || innerResult.reason || i18n('reason unknown')));
-            return;
-        }
-        if (successText) {
-            notifySuccess(successText);
-        }
-    };
-    const mountGraph = async () => {
-        const popupRoot = getPopupRoot();
-        const latest = getStore();
-        if (!popupRoot.length || !latest) {
-            return false;
-        }
-        if (cy) {
-            cy.destroy();
-            cy = null;
-        }
-
-        const container = popupRoot.find('.luker-rpg-memory-graph-cy').get(0);
-        if (!container) {
-            return false;
-        }
-
-        try {
-            const cytoscape = await ensureCytoscapeLoaded();
-            const elements = buildGraphCytoscapeElements(latest);
-            cy = cytoscape({
-                container,
-                elements,
-                wheelSensitivity: 0.2,
-                layout: { name: 'preset', fit: true, padding: 20 },
-                minZoom: 0.02,
-                maxZoom: 5,
-                panningEnabled: true,
-                userPanningEnabled: true,
-                zoomingEnabled: true,
-                userZoomingEnabled: true,
-                boxSelectionEnabled: false,
-                style: [
-                    {
-                        selector: 'node',
-                        style: {
-                            label: 'data(label)',
-                            'font-size': 12,
-                            'text-wrap': 'wrap',
-                            'text-max-width': 220,
-                            'text-valign': 'center',
-                            'text-halign': 'center',
-                            color: '#f5f5f5',
-                            'text-outline-width': 2,
-                            'text-outline-color': '#1a1a1a',
-                            'background-color': '#4f7ba7',
-                            shape: 'round-rectangle',
-                            width: 'label',
-                            height: 'label',
-                            padding: '14px',
-                        },
-                    },
-                    { selector: 'node[level = "semantic"]', style: { 'background-color': '#3c9b7b' } },
-                    {
-                        selector: 'node[type = "event"]',
-                        style: {
-                            'background-color': '#2f74bd',
-                            'border-width': 2,
-                            'border-color': '#8ec6ff',
-                            padding: '18px',
-                            'font-size': 13,
-                            'text-outline-color': '#14283d',
-                        },
-                    },
-                    { selector: 'node[type = "event"][depth = "1"]', style: { 'background-color': '#5ba0d8', 'border-color': '#bcdfff' } },
-                    { selector: 'node[type = "event"][depth = "2"]', style: { 'background-color': '#84bce3', 'border-color': '#dcefff' } },
-                    { selector: 'node[type = "event"][depth = "3"]', style: { 'background-color': '#aed4ee', 'border-color': '#eef7ff' } },
-                    { selector: 'node[type = "event"][depth = "4"]', style: { 'background-color': '#cde6f5', 'border-color': '#f4faff' } },
-                    {
-                        selector: 'node[tierLabel = 1]',
-                        style: {
-                            label: 'data(label)',
-                            'background-opacity': 0,
-                            'border-opacity': 0,
-                            'text-valign': 'center',
-                            'text-halign': 'center',
-                            color: 'rgba(255,255,255,0.55)',
-                            'font-size': 18,
-                            'font-weight': 700,
-                            'text-outline-color': 'rgba(0,0,0,0.6)',
-                            'text-outline-width': 2,
-                            width: 56,
-                            height: 32,
-                            events: 'no',
-                            'overlay-opacity': 0,
-                        },
-                    },
-                    { selector: 'node[type = "character_sheet"]', style: { 'background-color': '#a55c3f' } },
-                    { selector: 'node[type = "location_state"]', style: { 'background-color': '#2f8c6d' } },
-                    { selector: 'node[type = "rule_constraint"]', style: { 'background-color': '#8b6a24' } },
-                    { selector: 'node[archived = true]', style: { opacity: 0.45 } },
-                    { selector: 'node.luker-search-match', style: { 'border-width': 2, 'border-color': '#9ed8b3' } },
-                    { selector: 'node.luker-search-dimmed', style: { opacity: 0.16 } },
-                    {
-                        selector: 'edge',
-                        style: {
-                            label: '',
-                            'font-size': 9,
-                            'curve-style': 'bezier',
-                            'control-point-step-size': 30,
-                            'target-arrow-shape': 'vee',
-                            'target-arrow-color': '#8e95a0',
-                            'line-color': '#8e95a0',
-                            width: 2,
-                            'line-opacity': 0.75,
-                            color: '#d3d9e2',
-                            'text-outline-width': 2,
-                            'text-outline-color': '#20242b',
-                            'text-opacity': 0,
-                        },
-                    },
-                    {
-                        selector: 'edge[eventBridge = 1]',
-                        style: {
-                            'curve-style': 'taxi',
-                            'taxi-direction': 'vertical',
-                            'taxi-turn': 34,
-                            'taxi-turn-min-distance': 16,
-                        },
-                    },
-                    {
-                        selector: 'edge[eventToEvent = 1]',
-                        style: {
-                            'curve-style': 'bezier',
-                            'control-point-step-size': 26,
-                            width: 2.6,
-                            'line-opacity': 0.85,
-                        },
-                    },
-                    {
-                        selector: 'edge[type = "contains"]',
-                        style: {
-                            'line-color': '#3fa66f',
-                            'target-arrow-color': '#3fa66f',
-                        },
-                    },
-                    {
-                        selector: 'edge.luker-search-dimmed',
-                        style: {
-                            opacity: 0.08,
-                            'line-opacity': 0.08,
-                            'target-arrow-color': '#5e6772',
-                            'line-color': '#5e6772',
-                        },
-                    },
-                    {
-                        selector: 'edge:selected',
-                        style: {
-                            label: 'data(type)',
-                            'text-opacity': 1,
-                            'line-color': '#ffd96c',
-                            'target-arrow-color': '#ffd96c',
-                            width: 4,
-                        },
-                    },
-                    {
-                        selector: ':selected',
-                        style: {
-                            'overlay-color': '#ffd96c',
-                            'overlay-padding': 6,
-                            'overlay-opacity': 0.2,
-                            'border-width': 3,
-                            'border-color': '#ffd96c',
-                        },
-                    },
-                ],
-            });
-            const applyViewportFit = () => {
-                if (!cy) {
-                    return;
-                }
-                const nodeCount = Number(cy.nodes().length || 0);
-                const padding = nodeCount <= 10 ? 20 : nodeCount <= 24 ? 32 : nodeCount <= 48 ? 48 : 64;
-                const minComfortZoom = nodeCount <= 8 ? 1.2 : nodeCount <= 16 ? 1.0 : nodeCount <= 32 ? 0.85 : 0.65;
-                cy.resize();
-                cy.fit(cy.elements(), padding);
-                if (cy.zoom() < minComfortZoom) {
-                    cy.zoom(minComfortZoom);
-                }
-                cy.center();
-            };
-            runLayout = () => {
-                if (!cy) {
-                    return;
-                }
-                const current = getStore();
-                const refreshed = buildGraphCytoscapeElements(current);
-                const positionMap = new Map(
-                    refreshed.nodes
-                        .map(node => [String(node?.data?.nodeId || ''), node.position])
-                        .filter(([id, pos]) => id && pos && Number.isFinite(pos.x) && Number.isFinite(pos.y)),
-                );
-                cy.startBatch();
-                cy.nodes().forEach(node => {
-                    const nodeId = String(node.data('nodeId') || '');
-                    const nextPos = positionMap.get(nodeId);
-                    if (nextPos) {
-                        node.position(nextPos);
-                    }
-                });
-                cy.endBatch();
-                applyViewportFit();
-            };
-            runLayout();
-            setTimeout(() => {
-                applyViewportFit();
-            }, 0);
-            setTimeout(() => {
-                applyViewportFit();
-            }, 60);
-            setTimeout(() => {
-                applyViewportFit();
-            }, 220);
-            applySearchGraphState();
-
-            cy.on('tap', 'node', (event) => {
-                if (Number(event.target.data('tierLabel')) === 1) {
-                    return;
-                }
-                const nodeId = String(event.target.data('nodeId') || '');
-                selectNodeForInspection(nodeId);
-            });
-            cy.on('tap', 'edge', (event) => {
-                const edgeIndex = Number(event.target.data('edgeIndex'));
-                if (!Number.isInteger(edgeIndex) || edgeIndex < 0) {
-                    return;
-                }
-                selectEdgeForInspection(edgeIndex);
-            });
-            cy.on('tap', (event) => {
-                if (event.target !== cy) {
-                    return;
-                }
-                clearInspectorSelection();
-            });
-        } catch (error) {
-            console.warn(`[${MODULE_NAME}] Cytoscape mount failed`, error);
-            updateSelectionText(i18n('Visual graph unavailable: failed to load Cytoscape.'));
-            return false;
-        }
-        return true;
-    };
-    const mountGraphWithRetry = async (attempt = 0) => {
-        const mounted = await mountGraph();
-        if (mounted || attempt >= 25) {
-            return mounted;
-        }
-        if (mountRetryTimer) {
-            clearTimeout(mountRetryTimer);
-            mountRetryTimer = null;
-        }
-        await new Promise(resolve => {
-            mountRetryTimer = setTimeout(resolve, 80);
-        });
-        mountRetryTimer = null;
-        return await mountGraphWithRetry(attempt + 1);
-    };
-    const rerender = async () => {
-        const popupRoot = jQuery(selector);
-        const latest = getStore();
-        if (!popupRoot.length || !latest) {
-            return;
-        }
-        if (cy) {
-            cy.destroy();
-            cy = null;
-        }
-        syncSearchState(latest);
-        popupRoot.html(renderGraphInspectorHtml(latest, {
-            searchState: getSearchState(),
-            activeTab: currentTab,
-            isSearchOpen: isSearchOpen || Boolean(searchQuery),
-        }));
-        if (!latest.edges?.[selectedEdgeIndex]) {
-            selectedEdgeIndex = -1;
-        }
-        if (!latest.nodes?.[selectedNodeId]) {
-            selectedNodeId = '';
-        }
-        if (currentTab === 'graph') {
-            await mountGraphWithRetry();
-            if (cy && selectedNodeId && latest.nodes?.[selectedNodeId]) {
-                cy.$id(`node:${selectedNodeId}`).select();
-            } else if (cy && selectedEdgeIndex >= 0 && latest.edges?.[selectedEdgeIndex]) {
-                cy.$id(`edge:${selectedEdgeIndex}`).select();
-            }
-            applySearchGraphState();
-        }
-        if (selectedNodeId && latest.nodes?.[selectedNodeId]) {
-            updateSelectionText(i18nFormat('Selected node: ${0}. Tip: click an edge to edit relation.', selectedNodeId));
-        } else if (selectedEdgeIndex >= 0 && latest.edges?.[selectedEdgeIndex]) {
-            const edge = latest.edges[selectedEdgeIndex];
-            updateSelectionText(i18nFormat(
-                'Selected edge #${0}: ${1} -> ${2} [${3}]',
-                selectedEdgeIndex,
-                edge.from,
-                edge.to,
-                edge.type,
-            ));
-        } else {
-            updateSelectionText('');
-        }
-        updateInspectorPanel();
-    };
-    const openEdgeEditor = async (edgeIndex = -1) => {
-        const latest = getStore();
-        if (!latest) {
-            return;
-        }
-        const isEdit = Number.isInteger(edgeIndex) && edgeIndex >= 0;
-        const sourceEdge = isEdit ? latest.edges?.[edgeIndex] : null;
-        if (isEdit && !sourceEdge) {
-            notifyError(i18nFormat('Edge not found: #${0}', edgeIndex));
-            return;
-        }
-        const editorId = `luker_rpg_memory_edge_editor_${Date.now()}`;
-        const editorHtml = renderEdgeFormEditorHtml(
-            latest,
-            editorId,
-            sourceEdge || { from: '', to: '', type: 'related' },
-            isEdit ? edgeIndex : -1,
-        );
-        let capturedValues = null;
-        const result = await context.callGenericPopup(
-            editorHtml,
-            context.POPUP_TYPE.CONFIRM,
-            '',
-            {
-                okButton: isEdit ? i18n('Apply Edge') : i18n('Create Edge'),
-                cancelButton: i18n('Cancel'),
-                wide: true,
-                wider: true,
-                large: false,
-                allowVerticalScrolling: true,
-                allowHorizontalScrolling: true,
-                onClosing: (popup) => {
-                    if (popup.result !== context.POPUP_RESULT.AFFIRMATIVE) {
-                        return true;
-                    }
-                    const editorRoot = jQuery(popup.dlg).find(`#${editorId}`);
-                    if (!editorRoot.length) {
-                        return true;
-                    }
-                    capturedValues = {
-                        from: String(editorRoot.find('[data-field="from"]').val() || '').trim(),
-                        to: String(editorRoot.find('[data-field="to"]').val() || '').trim(),
-                        type: String(editorRoot.find('[data-field="type"]').val() || 'related').trim() || 'related',
-                    };
-                    return true;
-                },
-            },
-        );
-        if (result !== context.POPUP_RESULT.AFFIRMATIVE) {
-            return;
-        }
-
-        try {
-            if (!capturedValues) {
-                throw new Error(i18n('Edge form not found'));
-            }
-            const { from, to, type } = capturedValues;
-
-            if (!from || !to) {
-                throw new Error(i18n('From/To node is required'));
-            }
-            if (!latest.nodes[from] || !latest.nodes[to]) {
-                throw new Error(i18n('From/To node does not exist'));
-            }
-            if (from === to) {
-                throw new Error(i18n('From and To cannot be the same node'));
-            }
-
-            const next = {
-                from,
-                to,
-                type,
-            };
-            const beforeStore = normalizeStoreForRuntime(latest);
-
-            if (isEdit) {
-                latest.edges[edgeIndex] = next;
-                selectedEdgeIndex = edgeIndex;
-                await persistLatest(
-                    latest,
-                    i18nFormat('Edge updated (#${0})', edgeIndex),
-                    i18nFormat('Updated edge #${0}.', edgeIndex),
-                    { beforeStore },
-                );
-            } else {
-                latest.edges.push(next);
-                selectedEdgeIndex = latest.edges.length - 1;
-                await persistLatest(
-                    latest,
-                    i18n('Edge created.'),
-                    i18nFormat('Created edge #${0}.', selectedEdgeIndex),
-                    { beforeStore },
-                );
-            }
-            await rerender();
-        } catch (error) {
-            notifyError(i18nFormat('Edge edit failed: ${0}', error?.message || error));
-        }
-    };
-    const applyNodeEditorFromRoot = async (editorRoot, nodeId) => {
-        const latest = getStore();
-        if (!latest) {
-            return;
-        }
-        const node = latest?.nodes?.[nodeId];
-        if (!node) {
-            throw new Error(i18nFormat('Node not found: ${0}', nodeId));
-        }
-        if (!editorRoot || !editorRoot.length) {
-            throw new Error(i18n('Node form not found'));
-        }
-        const parsedParentId = String(editorRoot.find('[data-field="parentId"]').val() || '').trim();
-        if (parsedParentId && !latest.nodes[parsedParentId]) {
-            throw new Error(i18nFormat('Parent node does not exist: ${0}', parsedParentId));
-        }
-        if (parsedParentId === nodeId) {
-            throw new Error(i18n('Parent node cannot be itself'));
-        }
-        if (willCreateParentCycle(latest, nodeId, parsedParentId)) {
-            throw new Error(i18n('Parent selection would create a cycle'));
-        }
-        const beforeStore = normalizeStoreForRuntime(latest);
-
-        const target = latest.nodes[nodeId];
-        const oldParentId = String(target.parentId || '').trim();
-
-        target.type = String(editorRoot.find('[data-field="type"]').val() || target.type || 'unknown').trim() || 'unknown';
-        target.level = String(editorRoot.find('[data-field="level"]').val() || target.level || LEVEL.SEMANTIC).trim() || LEVEL.SEMANTIC;
-        target.title = normalizeText(editorRoot.find('[data-field="title"]').val() || target.title || nodeId);
-        target.seqTo = parseOptionalNumber(editorRoot.find('[data-field="seqTo"]').val());
-        target.archived = Boolean(editorRoot.find('[data-field="archived"]').prop('checked'));
-        target.fields = decodeFieldsFromLines(editorRoot.find('[data-field="fieldsLines"]').val());
-        setNodeSummary(target, editorRoot.find('[data-field="summary"]').val() || '');
-
-        if (parsedParentId !== oldParentId) {
-            if (oldParentId && latest.nodes[oldParentId]) {
-                const oldParent = latest.nodes[oldParentId];
-                oldParent.childrenIds = (oldParent.childrenIds || []).filter(id => id !== nodeId);
-            }
-            if (parsedParentId && latest.nodes[parsedParentId]) {
-                reparentNode(latest, nodeId, parsedParentId);
-            } else {
-                target.parentId = '';
-            }
-        } else if (parsedParentId && latest.nodes[parsedParentId]) {
-            const parent = latest.nodes[parsedParentId];
-            if (!Array.isArray(parent.childrenIds)) {
-                parent.childrenIds = [];
-            }
-            if (!parent.childrenIds.includes(nodeId)) {
-                parent.childrenIds.push(nodeId);
-            }
-        }
-
-        selectedNodeId = nodeId;
-        selectedEdgeIndex = -1;
-        await persistLatest(
-            latest,
-            i18nFormat('Node updated: ${0}', nodeId),
-            i18nFormat('Updated node ${0}.', nodeId),
-            { beforeStore },
-        );
-        await rerender();
-    };
-    const applyEdgeEditorFromRoot = async (editorRoot, edgeIndex) => {
-        const latest = getStore();
-        if (!latest) {
-            return;
-        }
-        const edge = latest.edges?.[edgeIndex];
-        if (!edge) {
-            throw new Error(i18nFormat('Edge not found: #${0}', edgeIndex));
-        }
-        if (!editorRoot || !editorRoot.length) {
-            throw new Error(i18n('Edge form not found'));
-        }
-        const from = String(editorRoot.find('[data-field="from"]').val() || '').trim();
-        const to = String(editorRoot.find('[data-field="to"]').val() || '').trim();
-        const type = String(editorRoot.find('[data-field="type"]').val() || 'related').trim() || 'related';
-
-        if (!from || !to) {
-            throw new Error(i18n('From/To node is required'));
-        }
-        if (!latest.nodes[from] || !latest.nodes[to]) {
-            throw new Error(i18n('From/To node does not exist'));
-        }
-        if (from === to) {
-            throw new Error(i18n('From and To cannot be the same node'));
-        }
-        const beforeStore = normalizeStoreForRuntime(latest);
-
-        latest.edges[edgeIndex] = {
-            from,
-            to,
-            type,
-        };
-        selectedEdgeIndex = edgeIndex;
-        selectedNodeId = '';
-        await persistLatest(
-            latest,
-            i18nFormat('Edge updated (#${0})', edgeIndex),
-            i18nFormat('Updated edge #${0}.', edgeIndex),
-            { beforeStore },
-        );
-        await rerender();
-    };
-    const deleteNodeById = async (nodeIdHint = '') => {
-        const latest = getStore();
-        if (!latest) {
-            return;
-        }
-        const nodeId = String(nodeIdHint || selectedNodeId || '').trim();
-        if (!nodeId) {
-            notifyError(i18n('No node selected. Click a node in graph first.'));
-            return;
-        }
-        const node = latest.nodes?.[nodeId];
-        if (!node) {
-            notifyError(i18nFormat('Node not found: ${0}', nodeId));
-            return;
-        }
-        const confirm = await context.callGenericPopup(
-            i18nFormat(
-                'Delete node ${0}: ${1}? This will remove its subtree and related edges.',
-                nodeId,
-                String(node.title || ''),
-            ),
-            context.POPUP_TYPE.CONFIRM,
-            '',
-            { okButton: i18n('Delete'), cancelButton: i18n('Cancel') },
-        );
-        if (confirm !== context.POPUP_RESULT.AFFIRMATIVE) {
-            return;
-        }
-        const beforeStore = normalizeStoreForRuntime(latest);
-        dropNode(latest, nodeId, true);
-        await persistLatest(
-            latest,
-            i18nFormat('Deleted node ${0}.', nodeId),
-            i18n('Deleted selected node.'),
-            { beforeStore },
-        );
-        selectedNodeId = '';
-        if (!latest.edges?.[selectedEdgeIndex]) {
-            selectedEdgeIndex = -1;
-        }
-        await rerender();
-    };
-    const applySearchControls = async ({ nextQuery = searchQuery, nextType = searchType, restoreCursor = null } = {}) => {
-        searchQuery = String(nextQuery ?? '');
-        searchType = String(nextType || MEMORY_GRAPH_SEARCH_ALL_TYPE).trim() || MEMORY_GRAPH_SEARCH_ALL_TYPE;
-        const searchModel = syncSearchState(getStore());
-        if (searchModel.active) {
-            if (searchModel.matchNodeIds.length > 0) {
-                selectedNodeId = activeSearchNodeId || searchModel.matchNodeIds[0];
-                selectedEdgeIndex = -1;
-            } else {
-                selectedNodeId = '';
-                selectedEdgeIndex = -1;
-                activeSearchNodeId = '';
-            }
-        }
-        await rerender();
-        if (selectedNodeId) {
-            focusNodeInGraph(selectedNodeId);
-        }
-        if (restoreCursor !== null) {
-            const input = getPopupRoot().find('.luker-rpg-memory-graph-search-input').get(0);
-            if (input) {
-                input.focus();
-                const cursor = Math.max(0, Math.min(Number(restoreCursor) || 0, String(input.value || '').length));
-                if (typeof input.setSelectionRange === 'function') {
-                    input.setSelectionRange(cursor, cursor);
-                }
-            }
-        }
-    };
-    const stepSearchResult = (direction = 1) => {
-        const searchModel = syncSearchState(getStore());
-        if (!searchModel.active || searchModel.matchNodeIds.length < 1) {
-            return;
-        }
-        const currentNodeId = searchModel.matchNodeIdSet.has(selectedNodeId)
-            ? selectedNodeId
-            : (searchModel.matchNodeIdSet.has(activeSearchNodeId) ? activeSearchNodeId : searchModel.matchNodeIds[0]);
-        const currentIndex = Math.max(0, searchModel.matchNodeIds.indexOf(currentNodeId));
-        const nextIndex = (currentIndex + direction + searchModel.matchNodeIds.length) % searchModel.matchNodeIds.length;
-        activeSearchNodeId = searchModel.matchNodeIds[nextIndex];
-        selectNodeForInspection(activeSearchNodeId, { focusGraph: true });
-    };
-
-    jQuery(document).off(namespace);
-
-    // --- Tab switching ---
-    const switchToTab = async (tabName) => {
-        if (tabName === currentTab) {
-            return;
-        }
-        currentTab = tabName;
-        const popupRoot = getPopupRoot();
-        if (!popupRoot.length) {
-            return;
-        }
-        popupRoot.find('.luker-graph-tab').each(function () {
-            jQuery(this).toggleClass('is-active', String(jQuery(this).data('tab') || '') === tabName);
-        });
-        popupRoot.find('.luker-graph-tab-panel').each(function () {
-            jQuery(this).toggleClass('is-active', String(jQuery(this).data('panel') || '') === tabName);
-        });
-        if (tabName === 'graph') {
-            if (cy) {
-                requestAnimationFrame(() => {
-                    if (cy) {
-                        cy.resize();
-                        cy.fit(cy.elements(), 20);
-                    }
-                });
-            } else {
-                await mountGraphWithRetry();
-                applySearchGraphState();
-                updateInspectorPanel();
-            }
-        }
-    };
-    jQuery(document).on(`click${namespace}`, `${selector} .luker-graph-tab`, async function () {
-        await switchToTab(String(jQuery(this).data('tab') || 'graph'));
-    });
-
-    // --- Locate node/edge in graph ---
-    jQuery(document).on(`click${namespace}`, `${selector} .luker-graph-locate-node`, async function () {
-        const nodeId = String(jQuery(this).data('node-id') || '').trim();
-        if (!nodeId) return;
-        await switchToTab('graph');
-        selectNodeForInspection(nodeId, { focusGraph: true });
-    });
-    jQuery(document).on(`click${namespace}`, `${selector} .luker-graph-locate-edge`, async function () {
-        const edgeIndex = Number(jQuery(this).data('edge-index'));
-        if (!Number.isInteger(edgeIndex) || edgeIndex < 0) return;
-        await switchToTab('graph');
-        selectEdgeForInspection(edgeIndex, { focusGraph: true });
-    });
-
-    // --- Search toggle ---
-    jQuery(document).on(`click${namespace}`, `${selector} .luker-graph-search-toggle`, function () {
-        isSearchOpen = !isSearchOpen;
-        const popupRoot = getPopupRoot();
-        if (!popupRoot.length) {
-            return;
-        }
-        jQuery(this).toggleClass('is-active', isSearchOpen);
-        popupRoot.find('.luker-graph-search-collapsible').toggleClass('is-open', isSearchOpen);
-        if (isSearchOpen) {
-            const input = popupRoot.find('.luker-rpg-memory-graph-search-input');
-            if (input.length) {
-                input.trigger('focus');
-            }
-        }
-    });
-
-    // --- Inspector toggle (mobile) ---
-    jQuery(document).on(`click${namespace}`, `${selector} .luker-graph-inspector-toggle`, function () {
-        const popupRoot = getPopupRoot();
-        if (!popupRoot.length) {
-            return;
-        }
-        const panel = popupRoot.find('.luker-rpg-memory-graph-sidepanel');
-        panel.toggleClass('is-collapsed');
-        const icon = jQuery(this).find('i');
-        if (panel.hasClass('is-collapsed')) {
-            icon.removeClass('fa-chevron-down').addClass('fa-chevron-up');
-        } else {
-            icon.removeClass('fa-chevron-up').addClass('fa-chevron-down');
-        }
-    });
-
-    jQuery(document).on(`compositionstart${namespace}`, `${selector} .luker-rpg-memory-graph-search-input`, function () {
-        isSearchComposing = true;
-    });
-    jQuery(document).on(`compositionend${namespace}`, `${selector} .luker-rpg-memory-graph-search-input`, async function () {
-        isSearchComposing = false;
-        const cursor = typeof this.selectionStart === 'number' ? this.selectionStart : null;
-        await applySearchControls({
-            nextQuery: jQuery(this).val(),
-            nextType: searchType,
-            restoreCursor: cursor,
-        });
-    });
-    jQuery(document).on(`input${namespace}`, `${selector} .luker-rpg-memory-graph-search-input`, async function (event) {
-        if (isSearchComposing || this.composing || event?.originalEvent?.isComposing) {
-            searchQuery = String(jQuery(this).val() || '');
-            return;
-        }
-        const cursor = typeof this.selectionStart === 'number' ? this.selectionStart : null;
-        await applySearchControls({
-            nextQuery: jQuery(this).val(),
-            nextType: searchType,
-            restoreCursor: cursor,
-        });
-    });
-    jQuery(document).on(`click${namespace}`, `${selector} .luker-rpg-memory-graph-search-filter`, async function () {
-        await applySearchControls({
-            nextQuery: searchQuery,
-            nextType: String(jQuery(this).data('search-type') || MEMORY_GRAPH_SEARCH_ALL_TYPE),
-        });
-    });
-    jQuery(document).on(`click${namespace}`, `${selector} .luker-rpg-memory-graph-search-result`, function (event) {
-        // Action buttons inside the card have their own handlers; don't double-fire selection.
-        if (jQuery(event.target).closest('.luker-rpg-memory-graph-search-result-action').length > 0) {
-            return;
-        }
-        const nodeId = String(jQuery(this).data('node-id') || '').trim();
-        if (!nodeId) {
-            return;
-        }
-        activeSearchNodeId = nodeId;
-        selectNodeForInspection(nodeId, { focusGraph: true });
-    });
-    jQuery(document).on(`click${namespace}`, `${selector} .luker-rpg-memory-graph-search-prev`, function () {
-        stepSearchResult(-1);
-    });
-    jQuery(document).on(`click${namespace}`, `${selector} .luker-rpg-memory-graph-search-next`, function () {
-        stepSearchResult(1);
-    });
-    jQuery(document).on(`click${namespace}`, `${selector} .luker-rpg-memory-graph-search-clear`, async function () {
-        await applySearchControls({
-            nextQuery: '',
-            nextType: MEMORY_GRAPH_SEARCH_ALL_TYPE,
-        });
-        const input = getPopupRoot().find('.luker-rpg-memory-graph-search-input');
-        if (input.length) {
-            input.trigger('focus');
-        }
-    });
-    jQuery(document).on(`click${namespace}`, `${selector} .luker-rpg-memory-node-view`, async function () {
-        const nodeId = String(jQuery(this).data('node-id') || '').trim();
-        selectNodeForInspection(nodeId);
-        const latest = getStore();
-        const node = latest?.nodes?.[nodeId];
-        if (!node) {
-            notifyError(i18nFormat('Node not found: ${0}', nodeId));
-            return;
-        }
-        await context.callGenericPopup(
-            renderNodeDetailHtml(node),
-            context.POPUP_TYPE.TEXT,
-            '',
-            { wide: true, large: true, allowVerticalScrolling: true },
-        );
-    });
-
-    jQuery(document).on(`click${namespace}`, `${selector} .luker-rpg-memory-node-edit`, async function () {
-        const nodeId = String(jQuery(this).data('node-id') || '').trim();
-        await switchToTab('graph');
-        selectNodeForInspection(nodeId, { focusGraph: true });
-        return;
-    });
-
-    jQuery(document).on(`click${namespace}`, `${selector} .luker-rpg-memory-inline-node-view`, async function () {
-        const nodeId = String(jQuery(this).data('node-id') || selectedNodeId || '').trim();
-        const latest = getStore();
-        const node = latest?.nodes?.[nodeId];
-        if (!node) {
-            notifyError(i18nFormat('Node not found: ${0}', nodeId));
-            return;
-        }
-        await context.callGenericPopup(
-            renderNodeDetailHtml(node),
-            context.POPUP_TYPE.TEXT,
-            '',
-            { wide: true, large: true, allowVerticalScrolling: true },
-        );
-    });
-
-    jQuery(document).on(`click${namespace}`, `${selector} .luker-rpg-memory-inline-node-apply`, async function () {
-        const nodeId = String(selectedNodeId || '').trim();
-        if (!nodeId) {
-            notifyError(i18n('No node selected. Click a node in graph first.'));
-            return;
-        }
-        const editorRoot = jQuery(`#${popupId}_inline_node_editor`);
-        try {
-            await applyNodeEditorFromRoot(editorRoot, nodeId);
-        } catch (error) {
-            notifyError(i18nFormat('Node edit failed: ${0}', error?.message || error));
-        }
-    });
-    jQuery(document).on(`click${namespace}`, `${selector} .luker-rpg-memory-inline-node-delete`, async function () {
-        const nodeId = String(jQuery(this).data('node-id') || selectedNodeId || '').trim();
-        await deleteNodeById(nodeId);
-    });
-    jQuery(document).on(`click${namespace}`, `${selector} .luker-rpg-memory-node-delete`, async function () {
-        const nodeId = String(jQuery(this).data('node-id') || selectedNodeId || '').trim();
-        await deleteNodeById(nodeId);
-    });
-
-    jQuery(document).on(`click${namespace}`, `${selector} .luker-rpg-memory-edge-add`, async function () {
-        await openEdgeEditor(-1);
-    });
-
-    jQuery(document).on(`click${namespace}`, `${selector} .luker-rpg-memory-graph-fit`, function () {
-        if (!cy) {
-            return;
-        }
-        const nodeCount = Number(cy.nodes().length || 0);
-        const padding = nodeCount <= 10 ? 20 : nodeCount <= 24 ? 32 : nodeCount <= 48 ? 48 : 64;
-        const minComfortZoom = nodeCount <= 8 ? 1.2 : nodeCount <= 16 ? 1.0 : nodeCount <= 32 ? 0.85 : 0.65;
-        cy.resize();
-        cy.fit(cy.elements(), padding);
-        if (cy.zoom() < minComfortZoom) {
-            cy.zoom(minComfortZoom);
-        }
-        cy.center();
-        updateSelectionText(i18n('Fitted graph view.'));
-    });
-
-    jQuery(document).on(`click${namespace}`, `${selector} .luker-rpg-memory-graph-ai-edit`, async function () {
-        await openGraphIterationStudioWithDeps(context);
-    });
-
-    jQuery(document).on(`click${namespace}`, `${selector} .luker-rpg-memory-edge-edit`, async function () {
-        if (!Number.isInteger(selectedEdgeIndex) || selectedEdgeIndex < 0) {
-            notifyError(i18n('No edge selected. Click an edge in graph first.'));
-            return;
-        }
-        await openEdgeEditor(selectedEdgeIndex);
-    });
-
-    jQuery(document).on(`click${namespace}`, `${selector} .luker-rpg-memory-edge-edit-row`, async function () {
-        const edgeIndex = Number(jQuery(this).data('edge-index'));
-        if (!Number.isInteger(edgeIndex) || edgeIndex < 0) {
-            return;
-        }
-        await switchToTab('graph');
-        selectEdgeForInspection(edgeIndex, { focusGraph: true });
-    });
-
-    jQuery(document).on(`click${namespace}`, `${selector} .luker-rpg-memory-inline-edge-apply`, async function () {
-        if (!Number.isInteger(selectedEdgeIndex) || selectedEdgeIndex < 0) {
-            notifyError(i18n('No edge selected. Click an edge in graph first.'));
-            return;
-        }
-        const editorRoot = jQuery(`#${popupId}_inline_edge_editor`);
-        try {
-            await applyEdgeEditorFromRoot(editorRoot, selectedEdgeIndex);
-        } catch (error) {
-            notifyError(i18nFormat('Edge edit failed: ${0}', error?.message || error));
-        }
-    });
-
-    jQuery(document).on(`click${namespace}`, `${selector} .luker-rpg-memory-inline-edge-delete`, async function () {
-        jQuery(`${selector} .luker-rpg-memory-edge-delete`).trigger('click');
-    });
-
-    jQuery(document).on(`click${namespace}`, `${selector} .luker-rpg-memory-edge-delete`, async function () {
-        const latest = getStore();
-        if (!latest) {
-            return;
-        }
-        if (!Number.isInteger(selectedEdgeIndex) || selectedEdgeIndex < 0 || !latest.edges?.[selectedEdgeIndex]) {
-            notifyError(i18n('No edge selected. Click an edge in graph first.'));
-            return;
-        }
-
-        const edge = latest.edges[selectedEdgeIndex];
-        const confirm = await context.callGenericPopup(
-            i18nFormat(
-                'Delete edge #${0}: ${1} -> ${2} [${3}]?',
-                selectedEdgeIndex,
-                escapeHtml(String(edge.from || '')),
-                escapeHtml(String(edge.to || '')),
-                escapeHtml(String(edge.type || '')),
-            ),
-            context.POPUP_TYPE.CONFIRM,
-            '',
-            { okButton: i18n('Delete'), cancelButton: i18n('Cancel') },
-        );
-        if (confirm !== context.POPUP_RESULT.AFFIRMATIVE) {
-            return;
-        }
-
-        const beforeStore = normalizeStoreForRuntime(latest);
-        latest.edges.splice(selectedEdgeIndex, 1);
-        await persistLatest(
-            latest,
-            i18nFormat('Deleted edge #${0}.', selectedEdgeIndex),
-            i18n('Deleted selected edge.'),
-            { beforeStore },
-        );
-        selectedEdgeIndex = -1;
-        await rerender();
-    });
-
-    jQuery(document).on(`click${namespace}`, `${selector} .luker-rpg-memory-graph-raw-view`, async function () {
-        const latest = getStore();
-        if (!latest) {
-            return;
-        }
-        await context.callGenericPopup(
-            `<pre style="white-space:pre-wrap; max-height:72vh; overflow:auto;">${escapeHtml(JSON.stringify(latest, null, 2))}</pre>`,
-            context.POPUP_TYPE.TEXT,
-            '',
-            { wide: true, large: true, allowVerticalScrolling: true },
-        );
-    });
-
-    jQuery(document).on(`click${namespace}`, `${selector} .luker-rpg-memory-graph-raw-edit`, async function () {
-        const latest = getStore();
-        if (!latest) {
-            return;
-        }
-
-        const editorId = `luker_rpg_memory_graph_editor_${Date.now()}`;
-        const editorHtml = `
-<div class="flex-container flexFlowColumn">
-    <small style="opacity:0.85">${escapeHtml(i18n('Advanced: edit full memory graph JSON for current chat.'))}</small>
-    <textarea id="${editorId}" class="text_pole textarea_compact" style="min-height:68vh; font-family:monospace;">${escapeHtml(JSON.stringify(latest, null, 2))}</textarea>
-</div>`;
-
-        const result = await context.callGenericPopup(
-            editorHtml,
-            context.POPUP_TYPE.CONFIRM,
-            '',
-            { okButton: i18n('Apply Graph'), cancelButton: i18n('Cancel'), wide: true, large: true, allowVerticalScrolling: true },
-        );
-        if (result !== context.POPUP_RESULT.AFFIRMATIVE) {
-            return;
-        }
-
-        try {
-            const raw = String(jQuery(`#${editorId}`).val() || '').trim();
-            const parsed = JSON.parse(raw);
-            const migrated = normalizeStoreForRuntime(parsed);
-            updateStoreSourceState(migrated, context);
-            const migratedSeq = getStoreCoveredSeqTo(migrated);
-            const applyResult = await replacePersistedGraphWithStore(
-                context,
-                chatKey,
-                migrated,
-                migratedSeq,
-                { floor: seqToFloor(context, migratedSeq) },
-            );
-            clearRollbackHistory(chatKey);
-            await persistMemoryStoreByChatKey(context, chatKey, migrated, { syncPersistentProjection: true });
-            refreshUiStats();
-            if (applyResult && applyResult.skipped) {
-                notifyError(i18nFormat('Failed to apply graph JSON: ${0}', applyResult.hint || applyResult.reason || i18n('reason unknown')));
-                return;
-            }
-            updateUiStatus(i18n('Applied raw graph JSON edit.'));
-            notifySuccess(i18n('Memory graph JSON updated.'));
-            selectedEdgeIndex = -1;
-            await rerender();
-        } catch (error) {
-            notifyError(i18nFormat('Graph edit failed: ${0}', error?.message || error));
-        }
-    });
-
-    await mountGraphWithRetry();
-    updateInspectorPanel();
-    setTimeout(() => { void mountGraphWithRetry(); }, 0);
-    setTimeout(() => { void mountGraphWithRetry(); }, 180);
-    try {
-        await popupPromise;
-    } finally {
-        jQuery(document).off(namespace);
-        if (cy) {
-            cy.destroy();
-            cy = null;
-        }
-        if (mountRetryTimer) {
-            clearTimeout(mountRetryTimer);
-            mountRetryTimer = null;
-        }
-    }
-}
 
 function notifySuccess(message) {
+    emitMemoryStatus(message);
     if (typeof toastr !== 'undefined') {
         toastr.success(String(message));
     }
 }
 
 function notifyError(message) {
+    emitMemoryStatus(message);
     if (typeof toastr !== 'undefined') {
         toastr.error(String(message));
     }
 }
 
 function notifyInfo(message) {
+    emitMemoryStatus(message);
     if (typeof toastr !== 'undefined') {
         toastr.info(String(message));
     }
+}
+
+/**
+ * Info toast for an extraction retry round. `category` is 'request' |
+ * 'incomplete' | 'invalid'; `attemptIndex` is the 0-based index of the
+ * attempt that just failed and `maxRetries` the configured retry budget.
+ * Silenced when no retry follows (the failed attempt was the last one).
+ */
+function notifyExtractionRetry(category, attemptIndex, maxRetries) {
+    if (!(attemptIndex < maxRetries)) {
+        return;
+    }
+    const key = category === 'request'
+        ? 'Memory graph request failed, retrying (${0}/${1})…'
+        : category === 'invalid'
+            ? 'Memory graph extraction result invalid, retrying (${0}/${1})…'
+            : 'Memory graph extraction result incomplete, retrying (${0}/${1})…';
+    notifyInfo(i18nFormat(key, attemptIndex + 1, maxRetries));
 }
 
 function showPersistentRuntimeNotice(message, { level = 'error' } = {}) {
@@ -12022,10 +8815,10 @@ function notifyEventCompressionIfAny(compressionStats) {
 }
 
 function showRuntimeInfoToast(message, { stopLabel = '', onStop = null, kind = 'extraction' } = {}) {
+    if (kind === 'extraction') emitMemoryStatus(message);
     if (typeof toastr === 'undefined') {
         return;
     }
-    const activeRef = kind === 'recall' ? 'activeRecallToast' : 'activeExtractionToast';
     if (kind === 'recall') {
         if (activeRecallToast) { toastr.clear(activeRecallToast); activeRecallToast = null; }
     } else {
@@ -12035,7 +8828,8 @@ function showRuntimeInfoToast(message, { stopLabel = '', onStop = null, kind = '
         timeOut: 0,
         extendedTimeOut: 0,
         tapToDismiss: false,
-        closeButton: true,
+        closeButton: false,
+        closable: false,
         progressBar: false,
     });
     if (kind === 'recall') { activeRecallToast = toastRef; } else { activeExtractionToast = toastRef; }
@@ -12065,6 +8859,7 @@ function showRuntimeInfoToast(message, { stopLabel = '', onStop = null, kind = '
 }
 
 function updateRuntimeInfoToastMessage(message, kind = 'extraction') {
+    if (kind === 'extraction') emitMemoryStatus(message);
     const toastRef = kind === 'recall' ? activeRecallToast : activeExtractionToast;
     if (!toastRef) {
         return;
@@ -12113,6 +8908,9 @@ async function stopMemoryRuntimeWork() {
     if (activeExtractionAbortController && !activeExtractionAbortController.signal.aborted) {
         activeExtractionAbortController.abort();
     }
+    if (activeVectorAbortController && !activeVectorAbortController.signal.aborted) {
+        activeVectorAbortController.abort();
+    }
 
     if (recallRunToken > 0) {
         await abortActiveRecallRequests(recallRunToken);
@@ -12120,2106 +8918,29 @@ async function stopMemoryRuntimeWork() {
 }
 
 function updateUiStatus(text) {
-    jQuery('#luker_rpg_memory_status').text(String(text || ''));
+    emitMemoryStatus(text);
 }
 
-function refreshUiStats() {
-    const root = jQuery(`#${UI_BLOCK_ID}`);
-    if (!root.length) {
-        return;
-    }
+/** Kept for its callers; Memory Lens reads the stats when it renders. */
+function refreshUiStats() {}
 
-    const context = getContext();
-    const chatKey = getChatKey(context);
-    const store = memoryStoreCache.get(chatKey) || createEmptyStore();
-    const stats = getStoreStats(store);
-
-    root.find('#luker_rpg_memory_stats').text(
-        i18nFormat(
-            'nodes=${0}, edges=${1}, messages=${2}, source=${3}, semantic=${4}',
-            stats.nodeCount,
-            stats.edgeCount,
-            stats.messageCount,
-            stats.sourceMessageCount,
-            stats.levelCount.semantic,
-        ),
-    );
-}
-
-function joinCommaList(list) {
-    if (!Array.isArray(list)) {
-        return '';
-    }
-    return list.map(item => String(item || '').trim()).filter(Boolean).join(', ');
-}
-
-function splitCommaList(value) {
-    return String(value || '')
-        .split(',')
-        .map(item => item.trim())
-        .filter(Boolean);
-}
-
-function joinKeyValueLines(map) {
-    if (!map || typeof map !== 'object' || Array.isArray(map)) {
-        return '';
-    }
-    return Object.entries(map)
-        .map(([key, value]) => `${String(key || '').trim()}=${String(value || '').trim()}`)
-        .filter(line => !line.startsWith('=') && !line.endsWith('='))
-        .join('\n');
-}
-
-function parseKeyValueLines(value) {
-    const lines = String(value || '').split(/\r?\n/);
-    const result = {};
-    for (const line of lines) {
-        const trimmed = String(line || '').trim();
-        if (!trimmed) {
-            continue;
-        }
-        const idx = trimmed.indexOf('=');
-        if (idx <= 0) {
-            continue;
-        }
-        const key = trimmed.slice(0, idx).trim();
-        const val = trimmed.slice(idx + 1).trim();
-        if (!key || !val) {
-            continue;
-        }
-        result[key] = val;
-    }
-    return result;
-}
-
-function getSchemaTypeTemplate(index = 1) {
-    return {
-        id: `custom_${index}`,
-        label: `Custom Type ${index}`,
-        tableName: `custom_table_${index}`,
-        tableColumns: ['title'],
-        level: LEVEL.SEMANTIC,
-        extractHint: '',
-        extractionInstructions: '',
-        extractEveryN: 1,
-        keywords: [],
-        columnHints: {},
-        requiredColumns: [],
-        forceUpdate: false,
-        editable: true,
-        alwaysInject: false,
-        latestOnly: false,
-        primaryKeyColumns: [],
-        compression: {
-            mode: 'none',
-            threshold: 6,
-            fanIn: 3,
-            maxDepth: 6,
-            keepRecentLeaves: 0,
-            summarizeInstruction: '',
-        },
-    };
-}
-
-function ensureStyles() {
-    const existingStyle = jQuery(`#${STYLE_ID}`);
-    if (existingStyle.length) {
-        existingStyle.remove();
-    }
-
-    jQuery('head').append(`
-<style id="${STYLE_ID}">
-#${UI_BLOCK_ID} .menu_button,
-#${UI_BLOCK_ID} .menu_button_small {
-    width: auto;
-    min-width: max-content;
-    white-space: nowrap;
-}
-#${UI_BLOCK_ID} #luker_rpg_memory_schema_summary {
-    display: block;
-    margin: 4px 0 8px;
-    padding: 6px 9px;
-    border: 1px solid var(--SmartThemeBorderColor, rgba(130,130,130,0.45));
-    border-radius: 8px;
-    background: linear-gradient(140deg, rgba(27, 43, 36, 0.2), rgba(24, 30, 44, 0.17));
-    font-variant-numeric: tabular-nums;
-}
-
-.luker-rpg-schema-popup {
-    display: flex;
-    flex-direction: column;
-    align-items: stretch;
-    gap: 10px;
-    width: 100%;
-    max-width: 100%;
-    min-width: 0;
-    box-sizing: border-box;
-    text-align: left;
-}
-
-.luker-rpg-schema-popup .menu_button,
-.luker-rpg-schema-popup .menu_button_small,
-.luker-rpg-memory-graph-popup .menu_button,
-.luker-rpg-memory-graph-popup .menu_button_small,
-.luker-rpg-memory-advanced-popup .menu_button,
-.luker-rpg-memory-advanced-popup .menu_button_small {
-    width: auto;
-    min-width: max-content;
-    white-space: nowrap;
-    display: inline-flex;
-    writing-mode: horizontal-tb;
-    text-orientation: mixed;
-}
-
-.luker-rpg-memory-graph-popup .menu_button,
-.luker-rpg-memory-graph-popup .menu_button_small {
-    min-width: 0;
-    white-space: normal;
-}
-
-.popup:has(.luker-rpg-memory-graph-popup) {
-    width: min(96vw, 1480px) !important;
-    max-width: min(96vw, 1480px) !important;
-}
-
-.popup:has(.luker-rpg-memory-graph-popup) .popup-body {
-    min-height: 0;
-}
-
-.popup:has(.luker-rpg-memory-graph-popup) .popup-content {
-    overflow: hidden !important;
-    display: flex;
-    flex-direction: column;
-    min-height: 0;
-}
-
-.popup:has(.luker-rpg-memory-graph-popup) .popup-controls {
-    margin-top: 6px;
-}
-
-.luker-rpg-schema-popup .luker-schema-topbar {
-    display: flex;
-    justify-content: space-between;
-    align-items: flex-start;
-    gap: 10px;
-    width: 100%;
-    max-width: 100%;
-    min-width: 0;
-    box-sizing: border-box;
-    border: 1px solid var(--SmartThemeBorderColor, rgba(130,130,130,0.45));
-    border-radius: 10px;
-    padding: 10px;
-    background: linear-gradient(155deg, rgba(17, 47, 43, 0.25), rgba(31, 30, 44, 0.2));
-}
-
-.luker-rpg-schema-popup .luker-schema-topbar-title {
-    font-weight: 700;
-    letter-spacing: 0.01em;
-}
-
-.luker-rpg-schema-popup .luker-schema-topbar-note {
-    opacity: 0.85;
-    margin-top: 3px;
-    font-size: 0.93em;
-}
-
-.luker-rpg-schema-popup .luker-schema-chip-row {
-    display: flex;
-    gap: 6px;
-    flex-wrap: wrap;
-}
-
-.luker-rpg-schema-popup .luker-schema-chip {
-    display: inline-flex;
-    align-items: center;
-    border: 1px solid var(--SmartThemeBorderColor, rgba(130,130,130,0.45));
-    border-radius: 999px;
-    padding: 3px 9px;
-    font-size: 0.82em;
-    background: rgba(255, 255, 255, 0.05);
-    white-space: nowrap;
-}
-
-.luker-rpg-schema-popup .luker-schema-chip.hier {
-    border-color: rgba(69, 164, 133, 0.75);
-}
-
-.luker-rpg-schema-popup .luker-schema-chip.latest {
-    border-color: rgba(68, 136, 215, 0.75);
-}
-
-.luker-rpg-schema-popup .luker-schema-chip.inject {
-    border-color: rgba(194, 146, 76, 0.8);
-}
-
-.luker-rpg-schema-popup .luker-schema-editor-list {
-    display: flex;
-    flex-direction: column;
-    align-items: stretch;
-    width: 100%;
-    max-width: 100%;
-    min-width: 0;
-    box-sizing: border-box;
-    max-height: 65vh;
-    overflow-y: auto;
-    overflow-x: hidden;
-    padding-right: 4px;
-    gap: 10px;
-}
-
-.luker-rpg-schema-popup .luker-schema-card {
-    display: flex;
-    flex-direction: column;
-    align-items: stretch;
-    width: 100%;
-    max-width: 100%;
-    min-width: 0;
-    box-sizing: border-box;
-    border: 1px solid var(--SmartThemeBorderColor, rgba(130,130,130,0.42));
-    border-radius: 11px;
-    padding: 10px;
-    background: linear-gradient(145deg, rgba(255,255,255,0.04), rgba(255,255,255,0.015));
-    box-shadow: 0 4px 12px rgba(0,0,0,0.16);
-    border-left-width: 4px;
-}
-
-.luker-rpg-schema-popup .luker-schema-card.mode-none {
-    border-left-color: rgba(140, 140, 140, 0.9);
-}
-
-.luker-rpg-schema-popup .luker-schema-card.mode-hierarchical {
-    border-left-color: rgba(58, 173, 118, 0.95);
-}
-
-.luker-rpg-schema-popup .luker-schema-card.is-always {
-    box-shadow: 0 4px 14px rgba(191, 143, 62, 0.25);
-}
-
-.luker-rpg-schema-popup .luker-schema-card-header {
-    display: flex;
-    justify-content: space-between;
-    align-items: flex-start;
-    gap: 10px;
-    margin-bottom: 8px;
-}
-
-.luker-rpg-schema-popup .luker-schema-card-title {
-    font-size: 1.02em;
-    font-weight: 700;
-    letter-spacing: 0.01em;
-}
-
-.luker-rpg-schema-popup .luker-schema-card-sub {
-    opacity: 0.76;
-    font-size: 0.86em;
-}
-
-.luker-rpg-schema-popup .luker-schema-badges {
-    display: flex;
-    gap: 6px;
-    flex-wrap: wrap;
-}
-
-.luker-rpg-schema-popup .luker-schema-badge {
-    border-radius: 999px;
-    padding: 2px 8px;
-    font-size: 0.8em;
-    border: 1px solid var(--SmartThemeBorderColor, rgba(130,130,130,0.42));
-    background: rgba(255,255,255,0.05);
-}
-
-.luker-rpg-schema-popup .luker-schema-grid-2 {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 8px;
-}
-
-.luker-rpg-schema-popup .luker-schema-card label:not(.checkbox_label) {
-    display: flex;
-    flex-direction: column;
-    align-items: stretch;
-    min-width: 0;
-    gap: 3px;
-}
-
-.luker-rpg-schema-popup .text_pole,
-.luker-rpg-schema-popup textarea,
-.luker-rpg-schema-popup input:not([type="checkbox"]),
-.luker-rpg-schema-popup select {
-    width: 100%;
-    max-width: 100%;
-    min-width: 0;
-    box-sizing: border-box;
-}
-
-.luker-rpg-schema-popup .luker-schema-card label.checkbox_label {
-    display: inline-flex;
-    flex-direction: row;
-    align-items: center;
-    gap: 8px;
-    min-width: 0;
-    justify-content: flex-start;
-}
-
-.luker-rpg-schema-popup .luker-schema-card label.checkbox_label input[type="checkbox"] {
-    width: auto;
-    max-width: none;
-    min-width: 0;
-    margin: 0;
-    align-self: center;
-}
-
-.luker-rpg-schema-popup .luker-schema-actions {
-    display: flex;
-    gap: 6px;
-    justify-content: flex-end;
-    margin-top: 6px;
-}
-
-.luker-rpg-schema-popup .luker-schema-footer {
-    display: flex;
-    gap: 8px;
-    justify-content: space-between;
-    align-items: center;
-    width: 100%;
-    max-width: 100%;
-    min-width: 0;
-    box-sizing: border-box;
-    border-top: 1px solid var(--SmartThemeBorderColor, rgba(130,130,130,0.35));
-    padding-top: 8px;
-}
-
-.luker-rpg-schema-popup .luker-schema-footer-note {
-    opacity: 0.76;
-    font-size: 0.86em;
-}
-
-.luker-rpg-schema-popup .luker-schema-footer-meta {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-}
-
-.luker-rpg-schema-popup .luker-schema-footer-actions {
-    display: flex;
-    gap: 6px;
-    flex-wrap: wrap;
-    justify-content: flex-end;
-}
-
-.luker-rpg-memory-graph-popup {
-    width: min(1380px, calc(100vw - 32px));
-    max-width: min(1380px, calc(100vw - 32px));
-    min-width: 0;
-    box-sizing: border-box;
-    overflow-x: hidden;
-}
-
-.luker-rpg-memory-graph-popup-inner {
-    display: flex;
-    flex-direction: column;
-    gap: 0;
-    align-items: stretch;
-    text-align: left;
-    width: 100%;
-    max-width: 100%;
-    min-width: 0;
-    box-sizing: border-box;
-    overflow-x: hidden;
-    min-height: 0;
-    max-height: calc(100vh - 170px);
-    max-height: calc(100dvh - 170px);
-}
-
-/* --- Header --- */
-.luker-graph-header {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-    padding: 6px 2px 10px;
-}
-
-.luker-graph-header-left {
-    display: flex;
-    align-items: center;
-    gap: 12px;
-    flex-wrap: wrap;
-    min-width: 0;
-}
-
-.luker-graph-title {
-    margin: 0;
-    font-size: 1.1em;
-    font-weight: 700;
-    white-space: nowrap;
-}
-
-.luker-graph-stats {
-    display: flex;
-    gap: 6px;
-    flex-wrap: wrap;
-}
-
-.luker-graph-stat {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    padding: 3px 10px;
-    border-radius: 999px;
-    border: 1px solid var(--SmartThemeBorderColor, rgba(130,130,130,0.3));
-    background: rgba(255, 255, 255, 0.04);
-    font-size: 0.82em;
-    white-space: nowrap;
-    font-variant-numeric: tabular-nums;
-}
-
-.luker-graph-stat b {
-    font-weight: 700;
-    color: rgba(180, 220, 200, 0.95);
-}
-
-.luker-graph-search-toggle {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    width: 36px;
-    height: 36px;
-    border-radius: 10px;
-    border: 1px solid var(--SmartThemeBorderColor, rgba(130,130,130,0.3));
-    background: rgba(255, 255, 255, 0.04);
-    color: inherit;
-    cursor: pointer;
-    flex-shrink: 0;
-    transition: border-color 0.15s ease, background 0.15s ease;
-}
-
-.luker-graph-search-toggle:hover {
-    border-color: rgba(140, 205, 168, 0.5);
-}
-
-.luker-graph-search-toggle.is-active {
-    border-color: rgba(140, 205, 168, 0.8);
-    background: rgba(40, 86, 68, 0.5);
-}
-
-/* --- Search collapsible --- */
-.luker-graph-search-collapsible {
-    max-height: 0;
-    overflow: hidden;
-    transition: max-height 0.25s ease, padding 0.25s ease;
-    padding: 0;
-}
-
-.luker-graph-search-collapsible.is-open {
-    flex: 1;
-    min-height: 0;
-    max-height: none;
-    overflow: hidden;
-    padding: 0 0 8px;
-    display: flex;
-    flex-direction: column;
-}
-
-/* When search is open, take over the popup body — hide tabs + panels so
- * results aren't visually mixed with the squeezed graph/inspector strip. */
-.luker-graph-search-collapsible.is-open ~ .luker-graph-tab-bar,
-.luker-graph-search-collapsible.is-open ~ .luker-graph-tab-panel {
-    display: none;
-}
-
-/* --- Tab bar --- */
-.luker-graph-tab-bar {
-    display: flex;
-    gap: 0;
-    border-bottom: 1px solid var(--SmartThemeBorderColor, rgba(130,130,130,0.3));
-    margin-bottom: 0;
-}
-
-.luker-graph-tab {
-    flex: 1;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    gap: 6px;
-    padding: 10px 8px;
-    border: none;
-    border-bottom: 2px solid transparent;
-    background: transparent;
-    color: inherit;
-    cursor: pointer;
-    font-size: 0.9em;
-    opacity: 0.7;
-    transition: opacity 0.15s ease, border-color 0.15s ease, background 0.15s ease;
-    white-space: nowrap;
-}
-
-.luker-graph-tab:hover {
-    opacity: 0.9;
-    background: rgba(255, 255, 255, 0.03);
-}
-
-.luker-graph-tab.is-active {
-    opacity: 1;
-    border-bottom-color: rgba(140, 205, 168, 0.85);
-    background: rgba(40, 86, 68, 0.15);
-}
-
-.luker-graph-tab i {
-    font-size: 1em;
-}
-
-/* --- Tab panels --- */
-.luker-graph-tab-panel {
-    display: none;
-    flex-direction: column;
-    gap: 8px;
-    padding-top: 10px;
-    min-height: 0;
-    flex: 1;
-    overflow-y: auto;
-}
-
-.luker-graph-tab-panel.is-active {
-    display: flex;
-}
-
-/* --- Canvas toolbar (icon buttons) --- */
-.luker-graph-canvas-toolbar {
-    display: flex;
-    gap: 4px;
-    flex-wrap: wrap;
-    padding: 4px 0 2px;
-}
-
-.luker-graph-canvas-toolbar .menu_button,
-.luker-graph-canvas-toolbar .menu_button_small {
-    width: 34px;
-    height: 34px;
-    min-width: 0;
-    padding: 0;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    border-radius: 8px;
-}
-
-/* --- Inspector header with toggle --- */
-.luker-graph-inspector-header {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-}
-
-.luker-graph-inspector-toggle {
-    display: none;
-    align-items: center;
-    justify-content: center;
-    width: 28px;
-    height: 28px;
-    border-radius: 6px;
-    border: 1px solid var(--SmartThemeBorderColor, rgba(130,130,130,0.3));
-    background: transparent;
-    color: inherit;
-    cursor: pointer;
-}
-
-/* --- Edges toolbar --- */
-.luker-graph-edges-toolbar {
-    display: flex;
-    gap: 6px;
-    margin-bottom: 4px;
-}
-
-/* --- Row actions (icon buttons in tables) --- */
-.luker-graph-row-actions {
-    display: flex;
-    gap: 4px;
-}
-
-.luker-graph-row-actions .menu_button,
-.luker-graph-row-actions .menu_button_small {
-    width: 30px;
-    height: 30px;
-    min-width: 0;
-    padding: 0;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    border-radius: 6px;
-}
-
-/* --- Table styles --- */
-.luker-graph-table {
-    font-size: 12px;
-    width: 100%;
-    table-layout: fixed;
-}
-
-.luker-graph-td-summary {
-    max-width: 200px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-}
-
-/* --- Card list (mobile) --- */
-.luker-graph-card-list {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-    flex: 1 1 0%;
-    min-height: 0;
-    overflow-y: auto;
-    padding: 2px;
-    width: 100%;
-    max-width: 100%;
-    min-width: 0;
-    box-sizing: border-box;
-}
-
-.luker-graph-card {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-    width: 100%;
-    max-width: 100%;
-    min-width: 0;
-    box-sizing: border-box;
-    padding: 10px;
-    border-radius: 10px;
-    border: 1px solid var(--SmartThemeBorderColor, rgba(130,130,130,0.28));
-    background: linear-gradient(180deg, rgba(255, 255, 255, 0.035), rgba(255, 255, 255, 0.01));
-}
-
-.luker-graph-card-head {
-    display: flex;
-    justify-content: space-between;
-    align-items: flex-start;
-    gap: 8px;
-    min-width: 0;
-}
-
-.luker-graph-card-title {
-    font-weight: 600;
-    font-size: 0.95em;
-    line-height: 1.3;
-    min-width: 0;
-    word-break: break-word;
-    flex: 1;
-}
-
-.luker-graph-card-type {
-    flex-shrink: 1;
-    min-width: 0;
-    font-size: 0.74em;
-    padding: 2px 8px;
-    border-radius: 999px;
-    background: rgba(83, 133, 176, 0.18);
-    color: rgba(223, 239, 255, 0.96);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    max-width: 50%;
-}
-
-.luker-graph-card-meta {
-    font-size: 0.78em;
-    opacity: 0.65;
-}
-
-.luker-graph-card-body {
-    font-size: 0.88em;
-    line-height: 1.4;
-    opacity: 0.88;
-}
-
-.luker-graph-card-actions {
-    display: flex;
-    gap: 4px;
-    margin-top: 2px;
-}
-
-.luker-graph-card-actions .menu_button,
-.luker-graph-card-actions .menu_button_small {
-    width: 30px;
-    height: 30px;
-    min-width: 0;
-    padding: 0;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    border-radius: 6px;
-}
-
-/* --- Desktop/mobile visibility --- */
-.luker-graph-desktop-only { display: block; }
-.luker-graph-mobile-only { display: none; }
-
-.luker-rpg-memory-graph-search-shell {
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-    width: 100%;
-    max-width: 100%;
-    min-width: 0;
-    flex: 1;
-    min-height: 0;
-    box-sizing: border-box;
-    border: 1px solid var(--SmartThemeBorderColor, rgba(130,130,130,0.35));
-    border-radius: 14px;
-    padding: 10px;
-    background: var(--SmartThemeBlurTintColor, rgba(20, 24, 33, 0.95));
-    color: var(--SmartThemeBodyColor, inherit);
-}
-
-.luker-rpg-memory-graph-search-head {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) auto;
-    gap: 8px;
-    align-items: center;
-}
-
-.luker-rpg-memory-graph-search-input-wrap {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    min-width: 0;
-    padding: 8px 12px;
-    border-radius: 12px;
-    border: 1px solid var(--SmartThemeBorderColor, rgba(123, 163, 196, 0.28));
-    background: color-mix(in srgb, var(--SmartThemeBodyColor, #888) 6%, transparent);
-    box-shadow: inset 0 1px 0 color-mix(in srgb, var(--SmartThemeBodyColor, #fff) 4%, transparent);
-}
-
-.luker-rpg-memory-graph-search-input-wrap > i {
-    color: rgba(197, 229, 214, 0.92);
-}
-
-.luker-rpg-memory-graph-search-input-wrap .luker-rpg-memory-graph-search-input {
-    flex: 1;
-    min-width: 0;
-    width: 100%;
-    border: 0 !important;
-    background: transparent !important;
-    box-shadow: none !important;
-    padding: 0 !important;
-}
-
-.luker-rpg-memory-graph-search-input-wrap .luker-rpg-memory-graph-search-input:focus {
-    outline: none;
-}
-
-.luker-rpg-memory-graph-search-actions {
-    display: flex;
-    gap: 6px;
-    flex-wrap: wrap;
-    justify-content: flex-end;
-}
-
-.luker-rpg-memory-graph-search-meta {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 8px 12px;
-    align-items: center;
-    justify-content: space-between;
-}
-
-.luker-rpg-memory-graph-search-filters {
-    display: flex;
-    gap: 6px;
-    flex-wrap: wrap;
-}
-
-.luker-rpg-memory-graph-search-filter {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    padding: 6px 10px;
-    border-radius: 999px;
-    border: 1px solid var(--SmartThemeBorderColor, rgba(123, 163, 196, 0.24));
-    background: color-mix(in srgb, var(--SmartThemeBodyColor, #888) 5%, transparent);
-    color: inherit;
-    cursor: pointer;
-    transition: border-color 0.18s ease, background 0.18s ease, transform 0.18s ease;
-}
-
-.luker-rpg-memory-graph-search-filter:hover {
-    border-color: color-mix(in srgb, var(--SmartThemeQuoteColor, rgb(140,205,168)) 60%, transparent);
-    transform: translateY(-1px);
-}
-
-.luker-rpg-memory-graph-search-filter.is-active {
-    border-color: color-mix(in srgb, var(--SmartThemeQuoteColor, rgb(140,205,168)) 90%, transparent);
-    background: color-mix(in srgb, var(--SmartThemeQuoteColor, rgb(140,205,168)) 22%, transparent);
-    color: var(--SmartThemeBodyColor, inherit);
-}
-
-.luker-rpg-memory-graph-search-filter-count {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    min-width: 22px;
-    padding: 1px 6px;
-    border-radius: 999px;
-    background: color-mix(in srgb, var(--SmartThemeBodyColor, #888) 12%, transparent);
-    font-size: 0.82em;
-    opacity: 0.92;
-}
-
-.luker-rpg-memory-graph-search-summary {
-    opacity: 0.82;
-    font-size: 0.9em;
-}
-
-.luker-rpg-memory-graph-search-results {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
-    gap: 8px;
-    flex: 1;
-    min-height: 0;
-    overflow-y: auto;
-    align-content: start;
-    padding-right: 4px;
-}
-
-.luker-rpg-memory-graph-search-result {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-    width: 100%;
-    min-width: 0;
-    padding: 10px;
-    border-radius: 12px;
-    border: 1px solid var(--SmartThemeBorderColor, rgba(123, 163, 196, 0.22));
-    background: color-mix(in srgb, var(--SmartThemeBodyColor, #888) 6%, transparent);
-    color: inherit;
-    text-align: left;
-    cursor: pointer;
-    transition: border-color 0.18s ease, transform 0.18s ease, box-shadow 0.18s ease, background 0.18s ease;
-}
-
-.luker-rpg-memory-graph-search-result-body {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-    min-width: 0;
-}
-
-.luker-rpg-memory-graph-search-result-actions {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px;
-    justify-content: flex-end;
-    padding-top: 6px;
-    border-top: 1px dashed var(--SmartThemeBorderColor, rgba(123, 163, 196, 0.22));
-}
-
-.luker-rpg-memory-graph-search-result-actions .menu_button,
-.luker-rpg-memory-graph-search-result-actions .menu_button_small {
-    width: 30px;
-    height: 30px;
-    min-width: 0;
-    padding: 0;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    border-radius: 6px;
-}
-
-.luker-rpg-memory-graph-search-result-action {
-    cursor: pointer;
-}
-
-.luker-rpg-memory-graph-search-result:hover {
-    transform: translateY(-1px);
-    border-color: color-mix(in srgb, var(--SmartThemeQuoteColor, rgb(140,205,168)) 60%, transparent);
-    box-shadow: 0 8px 20px var(--SmartThemeShadowColor, rgba(0, 0, 0, 0.15));
-}
-
-.luker-rpg-memory-graph-search-result.is-active {
-    border-color: color-mix(in srgb, var(--SmartThemeQuoteColor, rgb(255,217,108)) 90%, transparent);
-    background: color-mix(in srgb, var(--SmartThemeQuoteColor, rgb(255,217,108)) 18%, transparent);
-    box-shadow: 0 10px 24px var(--SmartThemeShadowColor, rgba(0, 0, 0, 0.22));
-}
-
-.luker-rpg-memory-graph-search-result-topline {
-    display: flex;
-    justify-content: space-between;
-    align-items: flex-start;
-    gap: 8px;
-}
-
-.luker-rpg-memory-graph-search-result-title {
-    font-weight: 600;
-    line-height: 1.25;
-}
-
-.luker-rpg-memory-graph-search-result-type {
-    flex-shrink: 0;
-    font-size: 0.76em;
-    padding: 3px 8px;
-    border-radius: 999px;
-    background: color-mix(in srgb, var(--SmartThemeBodyColor, #888) 12%, transparent);
-    color: var(--SmartThemeBodyColor, inherit);
-    opacity: 0.9;
-}
-
-.luker-rpg-memory-graph-search-result-meta {
-    font-size: 0.8em;
-    opacity: 0.74;
-}
-
-.luker-rpg-memory-graph-search-result-summary {
-    font-size: 0.9em;
-    line-height: 1.4;
-    opacity: 0.92;
-}
-
-.luker-rpg-memory-graph-search-empty {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-    padding: 12px;
-    border-radius: 12px;
-    border: 1px dashed var(--SmartThemeBorderColor, rgba(123, 163, 196, 0.24));
-    background: color-mix(in srgb, var(--SmartThemeBodyColor, #888) 4%, transparent);
-    opacity: 0.86;
-}
-
-.luker-rpg-memory-graph-workspace {
-    display: grid;
-    grid-template-columns: minmax(0, 2fr) minmax(280px, 1fr);
-    gap: 10px;
-    align-items: stretch;
-    width: 100%;
-    max-width: 100%;
-    min-width: 0;
-}
-
-.luker-rpg-memory-graph-canvas-wrap {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-    border: 1px solid var(--SmartThemeBorderColor, rgba(130,130,130,0.35));
-    border-radius: 10px;
-    background: radial-gradient(circle at 20% 20%, rgba(70, 104, 138, 0.2), rgba(21, 24, 31, 0.25));
-    padding: 6px;
-}
-
-.luker-rpg-memory-graph-cy {
-    width: 100%;
-    height: min(58vh, 580px);
-    height: min(58dvh, 580px);
-    border-radius: 8px;
-    background: rgba(10, 12, 16, 0.5);
-    cursor: grab;
-}
-
-.luker-rpg-memory-graph-selection {
-    display: block;
-    opacity: 0.9;
-    font-size: 0.9em;
-}
-
-.luker-rpg-memory-graph-sidepanel {
-    border: 1px solid var(--SmartThemeBorderColor, rgba(130,130,130,0.35));
-    border-radius: 10px;
-    background: linear-gradient(150deg, rgba(30, 35, 47, 0.35), rgba(12, 14, 20, 0.4));
-    padding: 8px;
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-    max-height: min(58vh, 580px);
-    max-height: min(58dvh, 580px);
-    overflow: auto;
-}
-
-.luker-rpg-memory-graph-sidehint {
-    opacity: 0.8;
-    font-size: 0.88em;
-}
-
-.luker-rpg-memory-graph-editor-slot {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-}
-
-.luker-rpg-memory-graph-editor-empty {
-    opacity: 0.78;
-    font-size: 0.9em;
-    padding: 8px;
-    border: 1px dashed var(--SmartThemeBorderColor, rgba(130,130,130,0.35));
-    border-radius: 8px;
-    background: rgba(0, 0, 0, 0.08);
-}
-
-.luker-rpg-memory-graph-inline-actions {
-    display: flex;
-    gap: 6px;
-    flex-wrap: wrap;
-}
-
-.luker-rpg-memory-graph-sidepanel .luker-rpg-memory-node-form {
-    min-width: 0;
-    width: 100%;
-    max-width: 100%;
-}
-
-.luker-rpg-memory-graph-sidepanel .luker-rpg-memory-node-form-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-}
-
-.luker-rpg-memory-graph-sidepanel .luker-rpg-memory-edge-form-grid {
-    grid-template-columns: repeat(1, minmax(0, 1fr));
-}
-
-.luker-rpg-memory-graph-table-wrap {
-    flex: 1 1 0%;
-    min-height: 0;
-    overflow: auto;
-    border: 1px solid var(--SmartThemeBorderColor, rgba(130,130,130,0.32));
-    border-radius: 8px;
-    padding: 4px;
-    background: rgba(0, 0, 0, 0.08);
-    width: 100%;
-    max-width: 100%;
-    min-width: 0;
-    box-sizing: border-box;
-}
-
-.luker-rpg-memory-graph-table-wrap table {
-    width: 100%;
-    table-layout: fixed;
-}
-
-.luker-rpg-memory-graph-table-wrap th,
-.luker-rpg-memory-graph-table-wrap td {
-    word-break: break-word;
-    overflow-wrap: anywhere;
-}
-
-/* --- Last-injection viewer --- */
-.luker-injection-shell {
-    display: flex;
-    flex-direction: column;
-    gap: 12px;
-    width: 100%;
-    min-width: 0;
-    max-height: 72vh;
-    max-height: 72dvh;
-    overflow: auto;
-    padding: 4px 2px;
-    box-sizing: border-box;
-}
-
-.luker-graph-tab-panel .luker-injection-shell {
-    flex: 1 1 0%;
-    min-height: 0;
-    max-height: none;
-}
-
-.luker-injection-header {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    flex-wrap: wrap;
-    padding: 8px 12px;
-    border: 1px solid var(--SmartThemeBorderColor, rgba(130, 130, 130, 0.32));
-    border-radius: 10px;
-    background: linear-gradient(155deg, rgba(17, 47, 43, 0.18), rgba(31, 30, 44, 0.12));
-}
-
-.luker-injection-title {
-    font-weight: 600;
-    font-size: 1.02em;
-}
-
-.luker-injection-time {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    font-size: 0.82em;
-    opacity: 0.78;
-    padding: 3px 8px;
-    border-radius: 999px;
-    background: rgba(255, 255, 255, 0.04);
-    border: 1px solid rgba(255, 255, 255, 0.06);
-}
-
-.luker-injection-header-actions {
-    margin-left: auto;
-    display: flex;
-    gap: 6px;
-}
-
-.luker-injection-header-actions .menu_button,
-.luker-injection-header-actions .menu_button_small {
-    width: 30px;
-    height: 30px;
-    min-width: 0;
-    padding: 0;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    border-radius: 8px;
-}
-
-.luker-injection-empty {
-    padding: 24px 16px;
-    text-align: center;
-    border: 1px dashed rgba(123, 163, 196, 0.28);
-    border-radius: 12px;
-    background: rgba(255, 255, 255, 0.02);
-    opacity: 0.86;
-    font-size: 0.92em;
-}
-
-.luker-injection-content {
-    display: flex;
-    flex-direction: column;
-    gap: 14px;
-}
-
-.luker-injection-block {
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-    border: 1px solid var(--SmartThemeBorderColor, rgba(130, 130, 130, 0.32));
-    border-radius: 12px;
-    padding: 12px;
-    background: linear-gradient(155deg, rgba(17, 47, 43, 0.18), rgba(31, 30, 44, 0.12));
-}
-
-.luker-injection-block-source {
-    display: none;
-}
-
-.luker-injection-block-core {
-    border-color: rgba(80, 175, 120, 0.4);
-    box-shadow: inset 3px 0 0 rgba(80, 175, 120, 0.55);
-}
-
-.luker-injection-block-focus {
-    border-color: rgba(80, 150, 220, 0.4);
-    box-shadow: inset 3px 0 0 rgba(80, 150, 220, 0.55);
-}
-
-.luker-injection-block-head {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-}
-
-.luker-injection-block-badge {
-    font-size: 11px;
-    font-weight: 700;
-    letter-spacing: 0.6px;
-    padding: 3px 10px;
-    border-radius: 4px;
-    color: #f5fffa;
-}
-
-.luker-injection-block-core .luker-injection-block-badge {
-    background: rgba(76, 175, 80, 0.32);
-    color: #b3eac0;
-}
-
-.luker-injection-block-focus .luker-injection-block-badge {
-    background: rgba(33, 150, 243, 0.28);
-    color: #aedaff;
-}
-
-.luker-injection-block-head .menu_button,
-.luker-injection-block-head .menu_button_small {
-    margin-left: auto;
-    width: 28px;
-    height: 28px;
-    min-width: 0;
-    padding: 0;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    border-radius: 6px;
-}
-
-.luker-injection-block-body {
-    display: flex;
-    flex-direction: column;
-    gap: 12px;
-    min-width: 0;
-}
-
-.luker-injection-section {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-    padding: 8px 10px;
-    border-radius: 10px;
-    background: rgba(0, 0, 0, 0.06);
-    border: 1px solid var(--SmartThemeBorderColor, rgba(130, 130, 130, 0.22));
-}
-
-.luker-injection-source-popup {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-    text-align: left;
-    width: 100%;
-    min-width: 0;
-}
-
-.luker-injection-source-pre {
-    white-space: pre-wrap;
-    word-break: break-word;
-    overflow-wrap: anywhere;
-    font-size: 12.5px;
-    line-height: 1.5;
-    margin: 0;
-    padding: 10px 12px;
-    border-radius: 8px;
-    background: rgba(0, 0, 0, 0.08);
-    border: 1px solid var(--SmartThemeBorderColor, rgba(130, 130, 130, 0.28));
-    max-height: 68vh;
-    overflow: auto;
-    box-sizing: border-box;
-}
-
-.luker-node-detail {
-    display: flex;
-    flex-direction: column;
-    gap: 12px;
-    text-align: left;
-    width: 100%;
-    min-width: 0;
-    max-height: 68vh;
-    overflow: auto;
-    padding-right: 4px;
-    box-sizing: border-box;
-}
-
-.luker-node-detail-header {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-    padding-bottom: 10px;
-    border-bottom: 1px solid var(--SmartThemeBorderColor, rgba(130, 130, 130, 0.28));
-}
-
-.luker-node-detail-title-row {
-    display: flex;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: 8px;
-}
-
-.luker-node-detail-title {
-    font-size: 17px;
-    font-weight: 700;
-    line-height: 1.3;
-    word-break: break-word;
-}
-
-.luker-node-detail-id {
-    font-size: 11.5px;
-    opacity: 0.6;
-    font-family: var(--monoFontFamily, monospace);
-    letter-spacing: 0.02em;
-}
-
-.luker-node-detail-badge {
-    display: inline-flex;
-    align-items: center;
-    font-size: 11px;
-    font-weight: 600;
-    padding: 2px 9px;
-    border-radius: 999px;
-    line-height: 1.6;
-    white-space: nowrap;
-    border: 1px solid transparent;
-}
-
-.luker-node-detail-badge.is-type {
-    background: rgba(120, 160, 220, 0.18);
-    color: var(--SmartThemeBodyColor, inherit);
-    border-color: rgba(120, 160, 220, 0.32);
-}
-
-.luker-node-detail-badge.is-level {
-    background: rgba(168, 137, 220, 0.18);
-    color: var(--SmartThemeBodyColor, inherit);
-    border-color: rgba(168, 137, 220, 0.32);
-}
-
-.luker-node-detail-summary {
-    font-size: 13px;
-    line-height: 1.55;
-    padding: 8px 12px;
-    border-radius: 8px;
-    background: rgba(120, 160, 220, 0.08);
-    border-left: 3px solid rgba(120, 160, 220, 0.5);
-    word-break: break-word;
-    white-space: pre-wrap;
-}
-
-.luker-node-detail-meta {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px;
-}
-
-.luker-node-detail-meta-item {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    font-size: 11.5px;
-    padding: 3px 9px;
-    border-radius: 999px;
-    background: rgba(0, 0, 0, 0.05);
-    border: 1px solid var(--SmartThemeBorderColor, rgba(130, 130, 130, 0.22));
-}
-
-.luker-node-detail-meta-item.is-warn {
-    background: rgba(220, 150, 80, 0.14);
-    border-color: rgba(220, 150, 80, 0.35);
-}
-
-.luker-node-detail-meta-key {
-    opacity: 0.65;
-}
-
-.luker-node-detail-meta-val {
-    font-weight: 600;
-    word-break: break-word;
-}
-
-.luker-node-detail-section {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-}
-
-.luker-node-detail-section-title {
-    font-size: 12px;
-    font-weight: 600;
-    text-transform: uppercase;
-    letter-spacing: 0.06em;
-    opacity: 0.7;
-}
-
-.luker-node-detail-rows {
-    display: flex;
-    flex-direction: column;
-    gap: 1px;
-    border-radius: 8px;
-    overflow: hidden;
-    border: 1px solid var(--SmartThemeBorderColor, rgba(130, 130, 130, 0.22));
-    background: var(--SmartThemeBorderColor, rgba(130, 130, 130, 0.18));
-}
-
-.luker-node-detail-row {
-    display: grid;
-    grid-template-columns: minmax(110px, 22%) 1fr;
-    gap: 12px;
-    padding: 8px 12px;
-    background: var(--SmartThemeBlurTintColor, rgba(0, 0, 0, 0.02));
-    align-items: start;
-}
-
-.luker-node-detail-row.is-block {
-    grid-template-columns: 1fr;
-    gap: 4px;
-}
-
-.luker-node-detail-key {
-    font-size: 12px;
-    font-weight: 600;
-    opacity: 0.75;
-    word-break: break-word;
-    font-family: var(--monoFontFamily, monospace);
-    padding-top: 2px;
-}
-
-.luker-node-detail-value {
-    font-size: 13px;
-    line-height: 1.5;
-    word-break: break-word;
-    min-width: 0;
-}
-
-.luker-node-detail-scalar {
-    word-break: break-word;
-}
-
-.luker-node-detail-text {
-    white-space: pre-wrap;
-    word-break: break-word;
-    padding: 6px 10px;
-    border-radius: 6px;
-    background: rgba(0, 0, 0, 0.05);
-    border: 1px solid var(--SmartThemeBorderColor, rgba(130, 130, 130, 0.18));
-    line-height: 1.55;
-}
-
-.luker-node-detail-empty {
-    opacity: 0.45;
-    font-style: italic;
-}
-
-.luker-node-detail-empty-block {
-    font-size: 12.5px;
-    opacity: 0.55;
-    font-style: italic;
-    padding: 8px 12px;
-    border-radius: 8px;
-    background: rgba(0, 0, 0, 0.04);
-    border: 1px dashed var(--SmartThemeBorderColor, rgba(130, 130, 130, 0.28));
-    text-align: center;
-}
-
-.luker-node-detail-bool {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    padding: 1px 8px;
-    border-radius: 999px;
-    font-size: 11.5px;
-    font-weight: 600;
-}
-
-.luker-node-detail-bool.is-true {
-    background: rgba(120, 200, 130, 0.18);
-    color: rgb(70, 160, 90);
-}
-
-.luker-node-detail-bool.is-false {
-    background: rgba(200, 120, 120, 0.16);
-    opacity: 0.75;
-}
-
-.luker-node-detail-tag {
-    display: inline-flex;
-    align-items: center;
-    margin: 2px 4px 2px 0;
-    padding: 2px 8px;
-    font-size: 11.5px;
-    border-radius: 999px;
-    background: rgba(120, 160, 220, 0.14);
-    border: 1px solid rgba(120, 160, 220, 0.28);
-    word-break: break-word;
-}
-
-.luker-node-detail-tags {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 2px;
-}
-
-.luker-node-detail-pre {
-    margin: 0;
-    padding: 8px 10px;
-    border-radius: 6px;
-    background: rgba(0, 0, 0, 0.06);
-    border: 1px solid var(--SmartThemeBorderColor, rgba(130, 130, 130, 0.22));
-    font-size: 12px;
-    line-height: 1.5;
-    white-space: pre-wrap;
-    word-break: break-word;
-    max-height: 280px;
-    overflow: auto;
-}
-
-.luker-node-detail-raw {
-    border-top: 1px dashed var(--SmartThemeBorderColor, rgba(130, 130, 130, 0.3));
-    padding-top: 8px;
-    margin-top: 4px;
-}
-
-.luker-node-detail-raw > summary {
-    cursor: pointer;
-    font-size: 12px;
-    opacity: 0.7;
-    user-select: none;
-    padding: 4px 0;
-    list-style: revert;
-}
-
-.luker-node-detail-raw > summary:hover {
-    opacity: 1;
-}
-
-.luker-node-detail-raw > pre {
-    margin: 6px 0 0 0;
-    padding: 10px 12px;
-    border-radius: 8px;
-    background: rgba(0, 0, 0, 0.08);
-    border: 1px solid var(--SmartThemeBorderColor, rgba(130, 130, 130, 0.22));
-    font-size: 12px;
-    line-height: 1.5;
-    white-space: pre-wrap;
-    word-break: break-word;
-    max-height: 50vh;
-    overflow: auto;
-}
-
-.luker-injection-section-head {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-}
-
-.luker-injection-section-title {
-    font-size: 12px;
-    font-weight: 600;
-    padding: 3px 8px;
-    border-radius: 999px;
-    background: rgba(120, 160, 220, 0.16);
-    color: rgba(220, 234, 250, 0.96);
-}
-
-.luker-injection-section-body {
-    width: 100%;
-    overflow-x: auto;
-}
-
-.luker-injection-table {
-    width: 100%;
-    border-collapse: collapse;
-    font-size: 13px;
-    table-layout: auto;
-}
-
-.luker-injection-table th {
-    padding: 6px 10px;
-    text-align: left;
-    font-weight: 600;
-    white-space: nowrap;
-    border-bottom: 2px solid var(--SmartThemeBorderColor, rgba(120, 120, 120, 0.5));
-    background: rgba(255, 255, 255, 0.03);
-    position: sticky;
-    top: 0;
-}
-
-.luker-injection-table td {
-    padding: 6px 10px;
-    border-bottom: 1px solid rgba(120, 120, 120, 0.22);
-    line-height: 1.45;
-    vertical-align: top;
-}
-
-.luker-injection-table tr:hover td {
-    background: rgba(255, 255, 255, 0.02);
-}
-
-.luker-injection-cell-tight {
-    white-space: nowrap;
-}
-
-.luker-injection-cell-wrap {
-    word-break: break-word;
-    overflow-wrap: anywhere;
-    min-width: 220px;
-}
-
-.luker-injection-rawpre {
-    white-space: pre-wrap;
-    font-size: 12.5px;
-    margin: 0;
-    padding: 8px;
-    background: rgba(0, 0, 0, 0.08);
-    border-radius: 6px;
-    line-height: 1.45;
-    word-break: break-word;
-    overflow-wrap: anywhere;
-}
-
-@media (max-width: 720px) {
-    .luker-injection-section {
-        padding: 6px 6px;
-    }
-    .luker-injection-table th,
-    .luker-injection-table td {
-        padding: 4px 6px;
-    }
-    .luker-injection-cell-tight {
-        white-space: normal;
-    }
-}
-
-.luker-rpg-memory-node-form {
-    gap: 8px;
-    min-width: 0;
-    width: 100%;
-    max-width: 100%;
-}
-
-.luker-rpg-memory-advanced-popup {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-    align-items: stretch;
-    text-align: left;
-    max-height: 70vh;
-    max-height: 70dvh;
-    overflow-y: auto;
-    overflow-x: hidden;
-}
-
-.luker-rpg-memory-advanced-popup label {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-}
-
-.luker-rpg-memory-advanced-footer {
-    display: flex;
-    gap: 8px;
-    justify-content: space-between;
-    align-items: center;
-    width: 100%;
-    max-width: 100%;
-    min-width: 0;
-    box-sizing: border-box;
-    border-top: 1px solid var(--SmartThemeBorderColor, rgba(130,130,130,0.35));
-    padding-top: 8px;
-}
-
-.luker-rpg-memory-advanced-footer-meta {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-}
-
-.luker-rpg-memory-advanced-footer-note {
-    opacity: 0.76;
-    font-size: 0.86em;
-}
-
-.luker-rpg-memory-advanced-actions {
-    display: flex;
-    justify-content: flex-end;
-    gap: 6px;
-    flex-wrap: wrap;
-}
-
-.luker-rpg-memory-node-form-grid {
-    display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
-    gap: 8px;
-}
-
-.luker-rpg-memory-node-form-flags {
-    display: flex;
-    gap: 10px;
-    flex-wrap: wrap;
-    padding: 2px 0;
-}
-
-.luker-rpg-memory-node-form label {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-}
-
-.luker-rpg-memory-edge-form-grid {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 8px;
-}
-
-.luker-rpg-memory-edge-form-grid label {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-}
-
-@media (max-width: 1000px) {
-    .popup:has(.luker-rpg-memory-graph-popup) {
-        padding-left: 8px;
-        padding-right: 8px;
-    }
-    .popup:has(.luker-rpg-memory-graph-popup) .popup-content {
-        padding: 0 2px;
-    }
-    .luker-rpg-schema-popup {
-        width: 100%;
-        max-width: 100%;
-    }
-    .luker-rpg-memory-graph-popup {
-        width: 100%;
-        max-width: 100%;
-    }
-    .luker-rpg-memory-graph-search-head {
-        grid-template-columns: minmax(0, 1fr);
-    }
-    .luker-rpg-schema-popup .luker-schema-topbar {
-        flex-direction: column;
-    }
-    .luker-rpg-schema-popup .luker-schema-grid-2 {
-        grid-template-columns: 1fr;
-    }
-    .luker-rpg-schema-popup .luker-schema-footer {
-        flex-direction: column;
-        align-items: stretch;
-    }
-    .luker-rpg-schema-popup .luker-schema-footer-actions {
-        justify-content: flex-start;
-    }
-    .luker-rpg-memory-advanced-actions {
-        justify-content: flex-start;
-    }
-    .luker-rpg-memory-advanced-footer {
-        flex-direction: column;
-        align-items: stretch;
-    }
-    /* Graph workspace: single column on mobile */
-    .luker-rpg-memory-graph-workspace {
-        grid-template-columns: minmax(0, 1fr);
-    }
-    .luker-rpg-memory-graph-cy {
-        height: min(55vh, 420px);
-    }
-    /* Inspector: bottom panel on mobile */
-    .luker-rpg-memory-graph-sidepanel {
-        max-height: 40vh;
-        border-top: 1px solid var(--SmartThemeBorderColor, rgba(130,130,130,0.35));
-    }
-    .luker-rpg-memory-graph-sidepanel.is-collapsed {
-        max-height: 38px;
-        overflow: hidden;
-    }
-    .luker-graph-inspector-toggle {
-        display: inline-flex;
-    }
-    /* Show mobile card lists, hide desktop tables */
-    .luker-graph-desktop-only { display: none !important; }
-    .luker-graph-mobile-only { display: flex !important; }
-    .luker-graph-tab-panel {
-        width: 100%;
-        max-width: 100%;
-        box-sizing: border-box;
-    }
-    .luker-graph-card-list {
-        padding: 0;
-    }
-    .luker-graph-card {
-        padding: 10px 8px;
-    }
-    .luker-graph-card-head {
-        display: grid;
-        grid-template-columns: minmax(0, 1fr);
-        gap: 6px;
-    }
-    .luker-graph-card-type {
-        justify-self: start;
-        max-width: 100%;
-        white-space: normal;
-        overflow: visible;
-        text-overflow: clip;
-        overflow-wrap: anywhere;
-    }
-    /* Header: stack title and stats */
-    .luker-graph-header-left {
-        flex-direction: column;
-        align-items: flex-start;
-        gap: 6px;
-    }
-    /* Search actions: compact */
-    .luker-rpg-memory-graph-search-actions {
-        gap: 4px;
-    }
-    .luker-rpg-memory-graph-search-results {
-        grid-template-columns: 1fr;
-    }
-    /* Node form grid: 2 columns on mobile */
-    .luker-rpg-memory-node-form-grid {
-        grid-template-columns: repeat(2, minmax(0, 1fr));
-    }
-}
-
-@media (max-width: 480px) {
-    /* Tab labels: icon only on very small screens */
-    .luker-graph-tab span {
-        display: none;
-    }
-    .luker-graph-tab {
-        gap: 0;
-        padding: 10px 6px;
-    }
-    .luker-graph-stat {
-        font-size: 0.75em;
-        padding: 2px 7px;
-    }
-}
-</style>`);
-}
-
-function renderPrimaryKeyOptions(columns = [], selected = []) {
-    const cols = Array.isArray(columns) ? columns.map(column => String(column || '').trim()).filter(Boolean) : [];
-    const selectedSet = new Set(Array.isArray(selected) ? selected.map(column => String(column || '').trim()).filter(Boolean) : []);
-    if (cols.length === 0) {
-        return `<small style="opacity:0.8">${escapeHtml(i18n('(empty)'))}</small>`;
-    }
-    return cols.map((column) => `
-        <label class="checkbox_label">
-            <input type="checkbox" data-field="primaryKeyColumns" value="${escapeHtml(column)}" ${selectedSet.has(column) ? 'checked' : ''} />
-            ${escapeHtml(column)}
-        </label>
-    `).join('');
-}
-
-function refreshPrimaryKeyOptionsForCard(card) {
-    const root = jQuery(card);
-    if (!root.length) {
-        return;
-    }
-    const columns = splitCommaList(root.find('[data-field="tableColumns"]').val());
-    const checked = root.find('[data-field="primaryKeyColumns"]:checked')
-        .map((_, el) => String(jQuery(el).val() || '').trim())
-        .get()
-        .filter(Boolean);
-    const validChecked = checked.filter(column => columns.includes(column));
-    root.find('.luker-schema-primary-key-options').html(renderPrimaryKeyOptions(columns, validChecked));
-}
-
-function renderNodeTypeSchemaCard(spec, index) {
-        const mode = String(spec?.compression?.mode || 'none');
-    const threshold = Number(spec?.compression?.threshold || 6);
-    const fanIn = Number(spec?.compression?.fanIn || 3);
-    const maxDepth = Number(spec?.compression?.maxDepth || 6);
-    const keepRecentLeaves = Number(spec?.compression?.keepRecentLeaves || 0);
-    const compressionRule = String(spec?.compression?.rule || '');
-    const summarizeInstruction = String(spec?.compression?.summarizeInstruction || '');
-    const latestOnly = Boolean(spec?.latestOnly);
-    const primaryKeyColumns = Array.isArray(spec?.primaryKeyColumns)
-        ? spec.primaryKeyColumns.map(column => String(column || '').trim()).filter(Boolean)
-        : [];
-    const cardTitle = String(spec?.label || `Type ${index + 1}`).trim();
-    const tableName = String(spec?.tableName || spec?.id || '').trim();
-    const cardClass = `mode-${mode}${spec.alwaysInject ? ' is-always' : ''}${spec.forceUpdate ? ' is-force' : ''}`;
-    return `
-<div class="luker-schema-card ${cardClass}" data-index="${index}">
-    <div class="luker-schema-card-header">
-        <div>
-            <div class="luker-schema-card-title">${escapeHtml(cardTitle)}</div>
-            <div class="luker-schema-card-sub">${escapeHtml(i18nFormat('table: ${0}', tableName || i18n('(unset)')))}</div>
-        </div>
-        <div class="luker-schema-badges">
-            <span class="luker-schema-badge">${escapeHtml(i18nFormat('mode: ${0}', mode))}</span>
-            ${spec.editable ? `<span class="luker-schema-badge">${escapeHtml(i18n('Editable'))}</span>` : `<span class="luker-schema-badge">${escapeHtml(i18n('Create-only'))}</span>`}
-            ${spec.alwaysInject ? `<span class="luker-schema-badge">${escapeHtml(i18n('always inject'))}</span>` : ''}
-            ${spec.latestOnly ? `<span class="luker-schema-badge">${escapeHtml(i18n('Latest Only Upsert'))}</span>` : ''}
-            ${spec.forceUpdate ? `<span class="luker-schema-badge">${escapeHtml(i18n('Force Update (must appear each extraction batch)'))}</span>` : ''}
-        </div>
-    </div>
-    <div class="luker-schema-grid-2">
-        <label>${escapeHtml(i18n('Type ID'))}
-            <input data-field="id" class="text_pole" type="text" value="${escapeHtml(spec.id)}" />
-        </label>
-        <label>${escapeHtml(i18n('Label'))}
-            <input data-field="label" class="text_pole" type="text" value="${escapeHtml(spec.label)}" />
-        </label>
-    </div>
-    <div class="luker-schema-grid-2">
-        <label>${escapeHtml(i18n('Table Name'))}
-            <input data-field="tableName" class="text_pole" type="text" value="${escapeHtml(spec.tableName || spec.id)}" />
-        </label>
-        <label class="checkbox_label luker-schema-checkbox"><input data-field="alwaysInject" type="checkbox" ${spec.alwaysInject ? 'checked' : ''} />${escapeHtml(i18n('Always Inject'))}
-        </label>
-    </div>
-    <label class="checkbox_label luker-schema-checkbox"><input data-field="forceUpdate" type="checkbox" ${spec.forceUpdate ? 'checked' : ''} />${escapeHtml(i18n('Force Update (must appear each extraction batch)'))}
-    </label>
-    <label class="checkbox_label luker-schema-checkbox"><input data-field="editable" type="checkbox" ${spec.editable ? 'checked' : ''} />${escapeHtml(i18n('Editable (enable edit/delete tools and graph edit context)'))}
-    </label>
-    <div class="luker-schema-grid-2">
-        <label class="checkbox_label luker-schema-checkbox"><input data-field="latestOnly" type="checkbox" ${latestOnly ? 'checked' : ''} />${escapeHtml(i18n('Latest Only Upsert'))}
-        </label>
-        <div class="luker-schema-latestonly-keys" style="${latestOnly ? '' : 'display:none;'}">
-            <label>${escapeHtml(i18n('Primary Key Columns'))}</label>
-            <div class="luker-schema-primary-key-options">${renderPrimaryKeyOptions(spec.tableColumns, primaryKeyColumns)}</div>
-        </div>
-    </div>
-    <label>${escapeHtml(i18n('Table Columns (comma separated)'))}
-        <input data-field="tableColumns" class="text_pole" type="text" value="${escapeHtml(joinCommaList(spec.tableColumns))}" />
-    </label>
-    <label>${escapeHtml(i18n('Required Columns (comma separated)'))}
-        <input data-field="requiredColumns" class="text_pole" type="text" value="${escapeHtml(joinCommaList(spec.requiredColumns))}" />
-    </label>
-    <label>${escapeHtml(i18n('Embedding Columns (comma separated, empty = all table columns)'))}
-        <input data-field="embeddingColumns" class="text_pole" type="text" value="${escapeHtml(joinCommaList(spec.embeddingColumns || []))}" placeholder="${escapeHtml(joinCommaList(spec.tableColumns))}" />
-    </label>
-    <label>${escapeHtml(i18n('Column Hints (one per line: column=meaning)'))}
-        <textarea data-field="columnHints" class="text_pole textarea_compact" rows="3">${escapeHtml(joinKeyValueLines(spec.columnHints))}</textarea>
-    </label>
-    <label>${escapeHtml(i18n('Keywords (comma separated)'))}
-        <input data-field="keywords" class="text_pole" type="text" value="${escapeHtml(joinCommaList(spec.keywords))}" />
-    </label>
-    <label>${escapeHtml(i18n('Extract Hint'))}
-        <textarea data-field="extractHint" class="text_pole textarea_compact" rows="2">${escapeHtml(spec.extractHint || '')}</textarea>
-    </label>
-    <label>${escapeHtml(i18n('Extraction Instructions'))}
-        <small style="opacity:0.7">${escapeHtml(i18n('Per-type rules appended to the extraction system prompt when this type is active this round.'))}</small>
-        <textarea data-field="extractionInstructions" class="text_pole textarea_compact" rows="5">${escapeHtml(spec.extractionInstructions || '')}</textarea>
-    </label>
-    <label>${escapeHtml(i18n('Extract Every N Floors'))}
-        <small style="opacity:0.7">${escapeHtml(i18n('1 = every extraction pass (default). Larger N reduces frequency for slow-changing tables.'))}</small>
-        <input data-field="extractEveryN" class="text_pole" type="number" min="1" step="1" value="${Number(spec.extractEveryN || 1)}" />
-    </label>
-    <label>${escapeHtml(i18n('RAG per-type quota override'))}
-        <small style="opacity:0.7">${escapeHtml(i18n('Empty = use the global default from RAG settings. Non-negative integer overrides only this type. 0 = never surface this type via RAG.'))}</small>
-        <input data-field="ragPerTypeK" class="text_pole" type="number" min="0" step="1" value="${Math.max(0, Math.floor(Number.isFinite(Number(spec.ragPerTypeK)) ? Number(spec.ragPerTypeK) : 0))}" />
-    </label>
-    <label class="checkbox_label luker-schema-checkbox"><input data-field="compression.enabled" type="checkbox" ${mode === 'hierarchical' ? 'checked' : ''} />${escapeHtml(i18n('Enable Hierarchical Compression'))}
-    </label>
-    <div class="luker-schema-grid-2 luker-schema-compression-hier" style="${mode === 'hierarchical' ? '' : 'display:none;'}">
-        <label>${escapeHtml(i18n('Threshold'))}
-            <input data-field="compression.threshold" class="text_pole" type="number" min="2" step="1" value="${threshold}" />
-        </label>
-        <label>${escapeHtml(i18n('Fan-In'))}
-            <input data-field="compression.fanIn" class="text_pole" type="number" min="2" step="1" value="${fanIn}" />
-        </label>
-    </div>
-    <div class="luker-schema-grid-2 luker-schema-compression-hier" style="${mode === 'hierarchical' ? '' : 'display:none;'}">
-        <label>${escapeHtml(i18n('Max Depth'))}
-            <input data-field="compression.maxDepth" class="text_pole" type="number" min="1" step="1" value="${maxDepth}" />
-        </label>
-        <label>${escapeHtml(i18n('Keep Recent Leaves'))}
-            <input data-field="compression.keepRecentLeaves" class="text_pole" type="number" min="0" step="1" value="${keepRecentLeaves}" />
-        </label>
-    </div>
-    <label class="luker-schema-compression-hier" style="${mode === 'hierarchical' ? '' : 'display:none;'}">${escapeHtml(i18n('Compression Rule (optional)'))}
-        <textarea data-field="compression.rule" class="text_pole textarea_compact" rows="2" placeholder="${escapeHtml(i18n('Filter nodes eligible for compression. One condition per line or use &&. Examples: status in resolved,dropped ; semantic_rollup=false'))}">${escapeHtml(compressionRule)}</textarea>
-    </label>
-    <label class="luker-schema-compression-hier" style="${mode === 'hierarchical' ? '' : 'display:none;'}">${escapeHtml(i18n('Summarize Instruction'))}
-        <textarea data-field="compression.summarizeInstruction" class="text_pole textarea_compact" rows="2">${escapeHtml(summarizeInstruction)}</textarea>
-    </label>
-    <div class="luker-schema-actions">
-        <div class="menu_button luker-schema-action" data-action="duplicate">${escapeHtml(i18n('Duplicate Type'))}</div>
-        <div class="menu_button luker-schema-action" data-action="remove">${escapeHtml(i18n('Remove Type'))}</div>
-    </div>
-</div>`;
-}
-
-function updateSchemaCardModeUi(card) {
-    const root = jQuery(card);
-    const enabled = Boolean(root.find('[data-field="compression.enabled"]').prop('checked'));
-    const latestOnlyEnabled = Boolean(root.find('[data-field="latestOnly"]').prop('checked'));
-    root.find('.luker-schema-compression-hier').toggle(enabled);
-    root.find('.luker-schema-latestonly-keys').toggle(latestOnlyEnabled);
-}
-
-function readSchemaCard(card) {
-    const root = jQuery(card);
-    return {
-        id: String(root.find('[data-field="id"]').val() || '').trim(),
-        label: String(root.find('[data-field="label"]').val() || '').trim(),
-        tableName: String(root.find('[data-field="tableName"]').val() || '').trim(),
-        tableColumns: splitCommaList(root.find('[data-field="tableColumns"]').val()),
-        requiredColumns: splitCommaList(root.find('[data-field="requiredColumns"]').val()),
-        embeddingColumns: splitCommaList(root.find('[data-field="embeddingColumns"]').val()),
-        columnHints: parseKeyValueLines(root.find('[data-field="columnHints"]').val()),
-        level: LEVEL.SEMANTIC,
-        extractHint: String(root.find('[data-field="extractHint"]').val() || '').trim(),
-        extractionInstructions: String(root.find('[data-field="extractionInstructions"]').val() || '').trim(),
-        extractEveryN: Math.max(1, Math.floor(Number(root.find('[data-field="extractEveryN"]').val()) || 1)),
-        // 0 means "follow the global ragDefaultPerTypeK"; positive integer
-        // overrides only this type.
-        ragPerTypeK: Math.max(0, Math.floor(Number(root.find('[data-field="ragPerTypeK"]').val()) || 0)),
-        keywords: splitCommaList(root.find('[data-field="keywords"]').val()),
-        forceUpdate: Boolean(root.find('[data-field="forceUpdate"]').prop('checked')),
-        editable: Boolean(root.find('[data-field="editable"]').prop('checked')),
-        alwaysInject: Boolean(root.find('[data-field="alwaysInject"]').prop('checked')),
-        latestOnly: Boolean(root.find('[data-field="latestOnly"]').prop('checked')),
-        primaryKeyColumns: root.find('[data-field="primaryKeyColumns"]:checked')
-            .map((_, el) => String(jQuery(el).val() || '').trim())
-            .get()
-            .filter(Boolean),
-        compression: {
-            mode: Boolean(root.find('[data-field="compression.enabled"]').prop('checked')) ? 'hierarchical' : 'none',
-            threshold: Math.max(2, Number(root.find('[data-field="compression.threshold"]').val()) || 6),
-            fanIn: Math.max(2, Number(root.find('[data-field="compression.fanIn"]').val()) || 3),
-            maxDepth: Math.max(1, Number(root.find('[data-field="compression.maxDepth"]').val()) || 6),
-            keepRecentLeaves: Math.max(0, Number(root.find('[data-field="compression.keepRecentLeaves"]').val()) || 0),
-            rule: String(root.find('[data-field="compression.rule"]').val() || '').trim(),
-            summarizeInstruction: String(root.find('[data-field="compression.summarizeInstruction"]').val() || '').trim(),
-        },
-    };
-}
-
-function readNodeTypeSchemaEditor(root, listSelector = '#luker_rpg_memory_schema_editor_list') {
-    const cards = root.find(`${listSelector} .luker-schema-card`);
-    const raw = [];
-    cards.each((_, card) => raw.push(readSchemaCard(card)));
-    return normalizeNodeTypeSchema(raw);
-}
-
-function renderNodeTypeSchemaEditor(root, schema, listSelector = '#luker_rpg_memory_schema_editor_list') {
-    const list = root.find(listSelector);
-    if (!list.length) {
-        return;
-    }
-    const normalized = normalizeNodeTypeSchema(schema);
-    list.html(normalized.map((spec, index) => renderNodeTypeSchemaCard(spec, index)).join(''));
-    list.find('.luker-schema-card').each((_, card) => updateSchemaCardModeUi(card));
-    list.off('change.lukerSchemaMode input.lukerSchemaMode');
-    list.on('change.lukerSchemaMode', '[data-field="compression.enabled"],[data-field="latestOnly"]', function () {
-        updateSchemaCardModeUi(jQuery(this).closest('.luker-schema-card'));
-        refreshPrimaryKeyOptionsForCard(jQuery(this).closest('.luker-schema-card'));
-    });
-    list.on('input.lukerSchemaMode change.lukerSchemaMode', '[data-field="tableColumns"]', function () {
-        refreshPrimaryKeyOptionsForCard(jQuery(this).closest('.luker-schema-card'));
-    });
-}
-
-function updateSchemaSummary(root, schema) {
-    const normalized = normalizeNodeTypeSchema(schema);
-    const total = normalized.length;
-    const alwaysInject = normalized.filter(item => item.alwaysInject).length;
-    const forceUpdate = normalized.filter(item => item.forceUpdate).length;
-    const editable = normalized.filter(item => item.editable).length;
-    const hierarchical = normalized.filter(item => String(item?.compression?.mode || '') === 'hierarchical').length;
-    root.find('#luker_rpg_memory_schema_summary').text(i18nFormat(
-        'Types: ${0} | Editable: ${1} | Always Inject: ${2} | Force Update: ${3} | Hierarchical: ${4}',
-        total,
-        editable,
-        alwaysInject,
-        forceUpdate,
-        hierarchical,
-    ));
-}
-
-function updateSchemaScopeIndicator(root, scopeInfo) {
-    const scopeText = scopeInfo?.hasOverride
-        ? i18nFormat('Schema scope: character override (${0})', scopeInfo.characterName || scopeInfo.avatar || i18n('(unset)'))
-        : i18n('Schema scope: global');
-    root.find('#luker_rpg_memory_schema_scope').text(scopeText);
-}
-
-function updateAdvancedScopeIndicator(root, scopeInfo) {
-    const scopeText = scopeInfo?.hasOverride
-        ? i18nFormat('Advanced scope: character override (${0})', scopeInfo.characterName || scopeInfo.avatar || i18n('(unset)'))
-        : i18n('Advanced scope: global');
-    root.find('#luker_rpg_memory_advanced_scope').text(scopeText);
-}
-
-async function persistSchemaToGlobal(settings, schema) {
-    settings.nodeTypeSchema = normalizeNodeTypeSchema(schema);
-    await saveSettings();
-}
-
-async function persistSchemaToCharacter(context, avatar, schema) {
-    const targetAvatar = String(avatar || '').trim();
-    if (!targetAvatar) {
-        return false;
-    }
-    return await persistCharacterSchemaOverride(context, targetAvatar, schema);
-}
 
 async function persistAdvancedToGlobal(settings, advancedSettings) {
+    const previous = normalizeAdvancedSettings(settings, defaultSettings);
     applyAdvancedSettings(settings, advancedSettings);
-    await saveSettings();
+    invalidateLatestRecallSnapshot();
+    try {
+        const outcome = await saveSettings();
+        if (outcome && typeof outcome === 'object' && outcome.ok === false) {
+            applyAdvancedSettings(settings, previous);
+            invalidateLatestRecallSnapshot();
+        }
+        return outcome;
+    } catch (error) {
+        applyAdvancedSettings(settings, previous);
+        invalidateLatestRecallSnapshot();
+        throw error;
+    }
 }
 
 async function persistAdvancedToCharacter(context, avatar, advancedSettings) {
@@ -14227,326 +8948,12 @@ async function persistAdvancedToCharacter(context, avatar, advancedSettings) {
     if (!targetAvatar) {
         return false;
     }
+    invalidateLatestRecallSnapshot();
     return await persistCharacterAdvancedOverride(context, targetAvatar, advancedSettings);
 }
 
-async function openSchemaEditorPopup(context, settings, root) {
-    ensureStyles();
-    const popupId = `luker_rpg_memory_schema_popup_${Date.now()}`;
-    const scopeInfo = getSchemaScopeInfo(context, settings);
-    const popupHtml = buildSchemaEditorPopupHtml({
-        escapeHtml,
-        i18n,
-        i18nFormat,
-        normalizeNodeTypeSchema,
-        renderNodeTypeSchemaCard,
-    }, popupId, scopeInfo);
-    const namespace = `.lukerSchemaPopup_${popupId}`;
-    const selector = `#${popupId}`;
-    const listSelector = '.luker-schema-editor-list';
 
-    const getPopupRoot = () => jQuery(selector);
-    const readCurrentSchema = () => {
-        const popupRoot = getPopupRoot();
-        if (!popupRoot.length) {
-            return null;
-        }
-        return readNodeTypeSchemaEditor(popupRoot, listSelector);
-    };
-    const rerender = (schema) => {
-        const popupRoot = getPopupRoot();
-        if (!popupRoot.length) {
-            return;
-        }
-        renderNodeTypeSchemaEditor(popupRoot, schema, listSelector);
-    };
-    const setPopupScopeUi = (nextScopeInfo) => {
-        const popupRoot = getPopupRoot();
-        if (!popupRoot.length) {
-            return;
-        }
-        const hasAvatar = Boolean(nextScopeInfo?.hasAvatar);
-        const hasOverride = Boolean(nextScopeInfo?.hasAvatar && nextScopeInfo?.hasOverride);
-        const scopeText = nextScopeInfo?.hasOverride
-            ? i18nFormat('Schema scope: character override (${0})', nextScopeInfo.characterName || nextScopeInfo.avatar || i18n('(unset)'))
-            : i18n('Schema scope: global');
-        popupRoot.find(`#${popupId}_schema_scope`).text(scopeText);
-        popupRoot.find(`#${popupId}_schema_save_character`)
-            .toggle(hasAvatar)
-            .prop('disabled', !hasAvatar);
-        popupRoot.find(`#${popupId}_schema_clear_character_override`)
-            .toggle(hasAvatar)
-            .prop('disabled', !hasOverride);
-    };
-    const syncRootScopeUi = () => {
-        if (!root?.length) {
-            return;
-        }
-        const nextScopeInfo = getSchemaScopeInfo(context, settings);
-        updateSchemaSummary(root, nextScopeInfo.schema);
-        updateSchemaScopeIndicator(root, nextScopeInfo);
-    };
-    const popupPromise = context.callGenericPopup(
-        popupHtml,
-        context.POPUP_TYPE.TEXT,
-        '',
-        {
-            wide: true,
-            large: true,
-            allowVerticalScrolling: true,
-            onOpen: () => {
-                setPopupScopeUi(getSchemaScopeInfo(context, settings));
-            },
-        },
-    );
-    const popupScopeSyncEvents = [
-        context?.eventTypes?.CHAT_CHANGED,
-        context?.eventTypes?.CHARACTER_REPLACED,
-        context?.eventTypes?.CHARACTER_EDITED,
-    ].filter(Boolean);
-    const handlePopupScopeSync = () => setPopupScopeUi(getSchemaScopeInfo(context, settings));
-    for (const eventName of popupScopeSyncEvents) {
-        context?.eventSource?.on?.(eventName, handlePopupScopeSync);
-    }
-
-    jQuery(document).off(namespace);
-    jQuery(document).on(`change${namespace}`, `${selector} [data-field="compression.enabled"], ${selector} [data-field="latestOnly"]`, function () {
-        const card = jQuery(this).closest('.luker-schema-card');
-        updateSchemaCardModeUi(card);
-        refreshPrimaryKeyOptionsForCard(card);
-    });
-    jQuery(document).on(`input${namespace} change${namespace}`, `${selector} [data-field="tableColumns"]`, function () {
-        const card = jQuery(this).closest('.luker-schema-card');
-        refreshPrimaryKeyOptionsForCard(card);
-    });
-    jQuery(document).on(`click${namespace}`, `${selector} .luker-schema-editor-add`, function () {
-        const popupRoot = getPopupRoot();
-        if (!popupRoot.length) {
-            return;
-        }
-        const current = readNodeTypeSchemaEditor(popupRoot, listSelector);
-        current.push(getSchemaTypeTemplate(current.length + 1));
-        rerender(current);
-    });
-    jQuery(document).on(`click${namespace}`, `${selector} .luker-schema-editor-reset`, function () {
-        if (!window.confirm(i18n('Reset schema editor content to default? This will overwrite current unsaved schema edits.'))) {
-            return;
-        }
-        rerender(normalizeNodeTypeSchema(structuredClone(defaultNodeTypeSchema)));
-        notifySuccess(i18n('Schema reset to default in editor.'));
-    });
-    jQuery(document).on(`click${namespace}`, `${selector} .luker-schema-action`, function () {
-        const popupRoot = getPopupRoot();
-        if (!popupRoot.length) {
-            return;
-        }
-        const card = jQuery(this).closest('.luker-schema-card');
-        const index = Number(card.data('index'));
-        const action = String(jQuery(this).data('action') || '');
-        const current = readNodeTypeSchemaEditor(popupRoot, listSelector);
-        if (!Number.isInteger(index) || index < 0 || index >= current.length) {
-            return;
-        }
-
-        if (action === 'duplicate') {
-            const clone = structuredClone(current[index]);
-            clone.id = `${clone.id || 'custom'}_copy_${Date.now()}`;
-            clone.label = `${clone.label || 'Custom'} Copy`;
-            current.splice(index + 1, 0, clone);
-            rerender(current);
-            return;
-        }
-
-        if (action === 'remove') {
-            current.splice(index, 1);
-            if (current.length === 0) {
-                current.push(getSchemaTypeTemplate(1));
-            }
-            rerender(current);
-        }
-    });
-    jQuery(document).on(`click${namespace}`, `${selector} #${popupId}_schema_save_global`, async function () {
-        const nextSchema = readCurrentSchema();
-        if (!Array.isArray(nextSchema) || nextSchema.length === 0) {
-            notifyError(i18n('Failed to read schema from editor.'));
-            return;
-        }
-        await persistSchemaToGlobal(settings, nextSchema);
-        const nextScopeInfo = getSchemaScopeInfo(context, settings);
-        setPopupScopeUi(nextScopeInfo);
-        syncRootScopeUi();
-        notifySuccess(i18n('Schema saved to global settings.'));
-        updateUiStatus(i18n('Schema saved to global settings.'));
-    });
-    jQuery(document).on(`click${namespace}`, `${selector} #${popupId}_schema_save_character`, async function () {
-        const nextScopeInfo = getSchemaScopeInfo(context, settings);
-        if (!nextScopeInfo.hasAvatar) {
-            notifyError(i18n('No active character selected.'));
-            return;
-        }
-        const nextSchema = readCurrentSchema();
-        if (!Array.isArray(nextSchema) || nextSchema.length === 0) {
-            notifyError(i18n('Failed to read schema from editor.'));
-            return;
-        }
-        const ok = await persistSchemaToCharacter(context, nextScopeInfo.avatar, nextSchema);
-        if (!ok) {
-            notifyError(i18n('Failed to persist character schema override.'));
-            return;
-        }
-        const refreshedScopeInfo = getSchemaScopeInfo(context, settings);
-        setPopupScopeUi(refreshedScopeInfo);
-        syncRootScopeUi();
-        notifySuccess(i18nFormat('Schema saved to character override: ${0}.', refreshedScopeInfo.characterName || nextScopeInfo.characterName || nextScopeInfo.avatar));
-        updateUiStatus(i18nFormat('Schema saved to character override: ${0}.', refreshedScopeInfo.characterName || nextScopeInfo.characterName || nextScopeInfo.avatar));
-    });
-    jQuery(document).on(`click${namespace}`, `${selector} #${popupId}_schema_clear_character_override`, async function () {
-        const nextScopeInfo = getSchemaScopeInfo(context, settings);
-        if (!nextScopeInfo.hasAvatar) {
-            notifyError(i18n('No active character selected.'));
-            return;
-        }
-        const ok = await removeCharacterSchemaOverride(context, nextScopeInfo.avatar);
-        if (!ok) {
-            notifyError(i18n('Failed to clear character schema override.'));
-            return;
-        }
-        const refreshedScopeInfo = getSchemaScopeInfo(context, settings);
-        rerender(refreshedScopeInfo.schema);
-        setPopupScopeUi(refreshedScopeInfo);
-        syncRootScopeUi();
-        notifySuccess(i18nFormat('Cleared character schema override: ${0}.', nextScopeInfo.characterName || nextScopeInfo.avatar));
-        updateUiStatus(i18nFormat('Cleared character schema override: ${0}.', nextScopeInfo.characterName || nextScopeInfo.avatar));
-    });
-    jQuery(document).on(`click${namespace}`, `${selector} #${popupId}_schema_export`, function () {
-        const nextSchema = readCurrentSchema();
-        if (!Array.isArray(nextSchema) || nextSchema.length === 0) {
-            notifyError(i18n('Failed to read schema from editor.'));
-            return;
-        }
-        const currentScopeInfo = getSchemaScopeInfo(context, settings);
-        const payload = buildSchemaExportPayload(nextSchema, currentScopeInfo, normalizeNodeTypeSchema);
-        const fileName = getSchemaExportFileName(currentScopeInfo);
-        download(JSON.stringify(payload, null, 2), fileName, 'application/json');
-        notifySuccess(i18nFormat('Downloaded schema file: ${0}', fileName));
-        updateUiStatus(i18nFormat('Downloaded schema file: ${0}', fileName));
-    });
-    jQuery(document).on(`click${namespace}`, `${selector} #${popupId}_schema_import`, function () {
-        // Detached file input — click() works on inputs that are not attached
-        // to the document, so we avoid mutating the DOM and the lifecycle is
-        // tied to the closure: once the change handler runs (or the input is
-        // GC'd if the user cancels), nothing leaks.
-        const fileInput = document.createElement('input');
-        fileInput.type = 'file';
-        fileInput.accept = '.json,application/json';
-        fileInput.addEventListener('change', async () => {
-            const file = fileInput.files?.[0];
-            if (!file) {
-                return;
-            }
-            try {
-                const parsed = JSON.parse(await getFileText(file));
-                const importedSchema = parseSchemaImportPayload(parsed, normalizeNodeTypeSchema);
-                rerender(importedSchema);
-                notifySuccess(i18n('Schema imported into editor. Click a Save button to persist.'));
-                updateUiStatus(i18n('Schema imported into editor. Click a Save button to persist.'));
-            } catch (error) {
-                notifyError(i18nFormat('Failed to import schema: ${0}', i18n(error?.message || String(error))));
-            }
-        }, { once: true });
-        fileInput.click();
-    });
-
-    try {
-        await popupPromise;
-    } finally {
-        jQuery(document).off(namespace);
-        for (const eventName of popupScopeSyncEvents) {
-            context?.eventSource?.removeListener?.(eventName, handlePopupScopeSync);
-        }
-        bindUi();
-    }
-}
-
-
-// ---- Advanced tab (in-drawer) helpers -----------------------------------
-// The Advanced tab embeds all 14 advanced settings + Schema controls
-// directly in the drawer. Semantics: form changes take effect immediately
-// (write to `settings` in memory + normalized) but are NOT persisted to
-// settings.json or character override until user clicks Save to Global /
-// Save to Character. Reset only restores defaults into the form; user
-// must click Save Global to persist.
-
-function hydrateAdvancedTabFields(root, source) {
-    if (!root?.length || !source) return;
-    root.find('#luker_rpg_memory_advanced_include_world_info').prop('checked', source.includeWorldInfoWithPreset !== false);
-    root.find('#luker_rpg_memory_advanced_recent_raw_turns').val(String(Math.max(0, Number(source.recentRawTurns ?? defaultSettings.recentRawTurns))));
-    root.find('#luker_rpg_memory_advanced_persistent_injection_max_seq_distance').val(String(Math.max(0, Number(source.persistentInjectionMaxSeqDistance ?? defaultSettings.persistentInjectionMaxSeqDistance))));
-    root.find('#luker_rpg_memory_advanced_recall_iterations').val(String(Math.max(2, Math.min(6, Number(source.recallMaxIterations ?? defaultSettings.recallMaxIterations)))));
-    root.find('#luker_rpg_memory_advanced_tool_retries').val(String(Math.max(0, Math.min(10, Number(source.toolCallRetryMax ?? defaultSettings.toolCallRetryMax)))));
-    root.find('#luker_rpg_memory_advanced_rpm_limit').val(String(Math.max(0, Math.min(600, Number(source.rpmLimit ?? defaultSettings.rpmLimit)))));
-    root.find('#luker_rpg_memory_advanced_extract_context_turns').val(String(Math.max(1, Math.min(32, Number(source.extractContextTurns ?? defaultSettings.extractContextTurns)))));
-    root.find('#luker_rpg_memory_advanced_extract_exclude_recent_turns').val(String(normalizeExtractExcludeRecentTurns(source.extractExcludeRecentTurns ?? defaultSettings.extractExcludeRecentTurns)));
-    root.find('#luker_rpg_memory_advanced_recall_query_messages').val(String(sanitizeRecallQueryMessages(source.recallQueryMessages)));
-    root.find('#luker_rpg_memory_advanced_llm_visible_recent_messages').val(String(Math.max(0, Math.min(200, Number(source.llmVisibleRecentMessages ?? defaultSettings.llmVisibleRecentMessages)))));
-    root.find('#luker_rpg_memory_advanced_extract_batch_turns').val(String(Math.max(1, Number(source.extractBatchTurns ?? defaultSettings.extractBatchTurns))));
-    root.find('#luker_rpg_memory_advanced_extract_mode').val(String(source.extractMode || defaultSettings.extractMode));
-    root.find('#luker_rpg_memory_advanced_extract_crawl_rounds').val(String(Math.max(1, Math.min(5, Number(source.extractCrawlMaxRounds ?? defaultSettings.extractCrawlMaxRounds)))));
-    root.find('#luker_rpg_memory_advanced_extract_crawl_candidates').val(String(Math.max(10, Math.min(100, Number(source.extractCrawlCandidateLimit ?? defaultSettings.extractCrawlCandidateLimit)))));
-    root.find('#luker_rpg_memory_advanced_extract_crawl_reads').val(String(Math.max(1, Math.min(30, Number(source.extractCrawlMaxReads ?? defaultSettings.extractCrawlMaxReads)))));
-    root.find('#luker_rpg_memory_advanced_extract_system_prompt').val(String(source.extractSystemPrompt || DEFAULT_EXTRACT_SYSTEM_PROMPT));
-    root.find('#luker_rpg_memory_advanced_extract_crawl_system_prompt').val(String(source.extractCrawlSystemPrompt || DEFAULT_CRAWL_SYSTEM_PROMPT));
-    root.find('#luker_rpg_memory_advanced_recall_route_prompt').val(String(source.recallRouteSystemPrompt || DEFAULT_RECALL_ROUTE_SYSTEM_PROMPT));
-    root.find('#luker_rpg_memory_advanced_recall_finalize_prompt').val(String(source.recallFinalizeSystemPrompt || DEFAULT_RECALL_FINALIZE_SYSTEM_PROMPT));
-    root.find('#luker_rpg_memory_advanced_rag_rewrite_prompt').val(String(source.ragRewriteSystemPrompt || DEFAULT_RAG_REWRITE_SYSTEM_PROMPT));
-    root.find('#luker_rpg_memory_advanced_schema_iter_system_prompt').val(String(source.schemaIterSystemPrompt || DEFAULT_SCHEMA_ITER_SYSTEM_PROMPT));
-    root.find('#luker_rpg_memory_advanced_graph_iter_system_prompt').val(String(source.graphIterSystemPrompt || ''));
-    const ragRewriteVisible = String(source.recallMethod || 'llm') === 'rag' && Boolean(source.ragUseQueryRewrite);
-    root.find('#luker_rpg_memory_advanced_rag_rewrite_prompt_block').toggle(ragRewriteVisible);
-}
-
-function readAdvancedTabFields(root) {
-    if (!root?.length) return null;
-    return {
-        includeWorldInfoWithPreset: Boolean(root.find('#luker_rpg_memory_advanced_include_world_info').prop('checked')),
-        recentRawTurns: Number(root.find('#luker_rpg_memory_advanced_recent_raw_turns').val()),
-        persistentInjectionMaxSeqDistance: Number(root.find('#luker_rpg_memory_advanced_persistent_injection_max_seq_distance').val()),
-        recallMaxIterations: Number(root.find('#luker_rpg_memory_advanced_recall_iterations').val()),
-        toolCallRetryMax: Number(root.find('#luker_rpg_memory_advanced_tool_retries').val()),
-        rpmLimit: Number(root.find('#luker_rpg_memory_advanced_rpm_limit').val()),
-        extractContextTurns: Number(root.find('#luker_rpg_memory_advanced_extract_context_turns').val()),
-        extractExcludeRecentTurns: Number(root.find('#luker_rpg_memory_advanced_extract_exclude_recent_turns').val()),
-        recallQueryMessages: Number(root.find('#luker_rpg_memory_advanced_recall_query_messages').val()),
-        llmVisibleRecentMessages: Number(root.find('#luker_rpg_memory_advanced_llm_visible_recent_messages').val()),
-        extractBatchTurns: Number(root.find('#luker_rpg_memory_advanced_extract_batch_turns').val()),
-        extractMode: String(root.find('#luker_rpg_memory_advanced_extract_mode').val() || defaultSettings.extractMode),
-        extractCrawlMaxRounds: Number(root.find('#luker_rpg_memory_advanced_extract_crawl_rounds').val()),
-        extractCrawlCandidateLimit: Number(root.find('#luker_rpg_memory_advanced_extract_crawl_candidates').val()),
-        extractCrawlMaxReads: Number(root.find('#luker_rpg_memory_advanced_extract_crawl_reads').val()),
-        extractSystemPrompt: String(root.find('#luker_rpg_memory_advanced_extract_system_prompt').val() || '').trim(),
-        extractCrawlSystemPrompt: String(root.find('#luker_rpg_memory_advanced_extract_crawl_system_prompt').val() || '').trim(),
-        recallRouteSystemPrompt: String(root.find('#luker_rpg_memory_advanced_recall_route_prompt').val() || '').trim(),
-        recallFinalizeSystemPrompt: String(root.find('#luker_rpg_memory_advanced_recall_finalize_prompt').val() || '').trim(),
-        ragRewriteSystemPrompt: String(root.find('#luker_rpg_memory_advanced_rag_rewrite_prompt').val() || '').trim(),
-        schemaIterSystemPrompt: String(root.find('#luker_rpg_memory_advanced_schema_iter_system_prompt').val() || '').trim(),
-        graphIterSystemPrompt: String(root.find('#luker_rpg_memory_advanced_graph_iter_system_prompt').val() || '').trim(),
-    };
-}
-
-function markAdvancedTabDirty(root, dirty) {
-    root.find('#luker_rpg_memory_advanced_dirty_note').toggle(Boolean(dirty));
-}
-
-function applyAdvancedTabToLiveSettings(root, settings) {
-    const values = readAdvancedTabFields(root);
-    if (!values) return;
-    const normalized = normalizeAdvancedSettings(values, settings);
-    applyAdvancedSettings(settings, normalized);
-    markAdvancedTabDirty(root, true);
-}
-
-
-function getCompressibleTypeSpecs(settings, context = null) {
+export function getCompressibleTypeSpecs(settings, context = null) {
     const schema = getEffectiveNodeTypeSchema(context, settings);
     const specs = [];
     for (const item of schema) {
@@ -14562,218 +8969,47 @@ function getCompressibleTypeSpecs(settings, context = null) {
             id: typeId,
             label: String(item?.label || typeId),
             mode: config.mode,
+            threshold: config.threshold,
+            fanIn: config.fanIn,
+            maxDepth: config.maxDepth,
+            keepRecentLeaves: config.keepRecentLeaves,
         });
     }
     return specs;
 }
 
-async function openManualCompressionPopup(context, settings) {
-    const compressibleTypes = getCompressibleTypeSpecs(settings, context);
-    if (compressibleTypes.length === 0) {
-        notifyError(i18n('No compressible types in current schema.'));
-        return;
-    }
-    await ensureMemoryStoreLoaded(context);
-    const store = getMemoryStore(context);
-    if (!store) {
-        notifyError(i18n('No active chat selected.'));
-        return;
-    }
 
-    const popupId = `luker_rpg_memory_manual_compress_${Date.now()}`;
-    const html = buildManualCompressionPopupHtml({
-        escapeHtml,
-        i18n,
-    }, popupId, settings, compressibleTypes);
-    const readValues = () => {
-        const popupRoot = jQuery(`#${popupId}`);
-        if (!popupRoot.length) {
-            return null;
-        }
-        const selectedTypeIds = popupRoot
-            .find('input[data-field="type"]:checked')
-            .map((_, el) => String(jQuery(el).val() || '').trim().toLowerCase())
-            .get()
-            .filter(Boolean);
-        return {
-            scope: String(popupRoot.find(`#${popupId}_scope`).val() || 'all').trim(),
-            mode: String(popupRoot.find(`#${popupId}_mode`).val() || 'schema').trim(),
-            excludeRecent: Math.max(0, Math.floor(Number(popupRoot.find(`#${popupId}_exclude_recent`).val()) || 0)),
-            maxRoundsPerType: Math.max(1, Math.floor(Number(popupRoot.find(`#${popupId}_max_rounds`).val()) || 1)),
-            selectedTypeIds,
-        };
-    };
-
-    let captured = null;
-    const result = await context.callGenericPopup(
-        html,
-        context.POPUP_TYPE.CONFIRM,
-        '',
-        {
-            okButton: i18n('Apply Manual Compression'),
-            cancelButton: i18n('Cancel'),
-            wide: true,
-            large: false,
-            allowVerticalScrolling: true,
-            onOpen: () => {
-                const popupRoot = jQuery(`#${popupId}`);
-                const scopeSelect = popupRoot.find(`#${popupId}_scope`);
-                const excludeLabel = popupRoot.find(`#${popupId}_exclude_recent_label`);
-                const toggleExclude = () => excludeLabel.toggle(scopeSelect.val() === 'older');
-                toggleExclude();
-                scopeSelect.on('change', toggleExclude);
-            },
-            onClosing: () => {
-                captured = readValues();
-                return true;
-            },
-        },
-    );
-    if (result !== context.POPUP_RESULT.AFFIRMATIVE) {
-        return;
-    }
-    const values = captured || readValues();
-    if (!values) {
-        notifyError(i18n('Failed to read advanced settings.'));
-        return;
-    }
-    if (!Array.isArray(values.selectedTypeIds) || values.selectedTypeIds.length === 0) {
-        notifyError(i18n('Select at least one type to compress.'));
-        return;
-    }
-
-    let maxSeq = null;
-    if (values.scope === 'older') {
-        const latestSeq = Math.max(0, Number(buildPlayableFramesFromContext(context).length || 0));
-        maxSeq = Math.max(0, latestSeq - Math.max(0, values.excludeRecent));
-        if (maxSeq <= 0) {
-            notifyError(i18n('No nodes are eligible for the selected scope.'));
-            return;
-        }
-    }
-
-    const beforeNodes = Object.values(store.nodes || {});
-    const beforeNodeCount = beforeNodes.length;
-    const beforeArchivedCount = beforeNodes.filter(node => Boolean(node?.archived)).length;
-    const beforeStore = normalizeStoreForRuntime(store);
-    const compressionStats = createCompressionStats();
-    const compressionAbortController = new AbortController();
-    activeExtractionAbortController = compressionAbortController;
-    showRuntimeInfoToast(i18n('Memory graph update running...'), {
-        stopLabel: i18n('Stop'),
-        onStop: () => {
-            if (!compressionAbortController.signal.aborted) {
-                compressionAbortController.abort();
-            }
-        },
-    });
-    try {
-        // Manual compression collapses into a single tail commit after all
-        // rounds finish. Per-round commits would form a non-monotonic anchor
-        // sequence (each round's roundSeqTo can jump backwards across types),
-        // and floor-state's incremental patch model can't replay such a log
-        // after truncation. The covered seq advances by the highest roundSeqTo
-        // observed, which yields the same anchor as the legacy "one commit at
-        // tail" shape.
-        let highestRoundSeqTo = getStoreCoveredSeqTo(store);
-        const changed = await runCompressionLoop(context, store, settings, {
-            typeIds: values.selectedTypeIds,
-            force: values.mode === 'force' || values.mode === 'flat',
-            flatten: values.mode === 'flat',
-            maxRoundsPerType: values.maxRoundsPerType,
-            maxSeq,
-            compressionStats,
-            abortSignal: compressionAbortController.signal,
-            onRoundApplied: ({ roundSeqTo }) => {
-                const candidate = Number(roundSeqTo || 0);
-                if (Number.isFinite(candidate) && candidate > highestRoundSeqTo) {
-                    highestRoundSeqTo = candidate;
-                }
-            },
-        });
-        if (!changed) {
-            notifySuccess(i18n('Manual compression made no changes.'));
-            return;
-        }
-        await commitMemoryStoreDiffByChatKey(
-            context,
-            getChatKey(context),
-            beforeStore,
-            store,
-            highestRoundSeqTo,
-            { syncPersistentProjection: true, floor: seqToFloor(context, highestRoundSeqTo) },
-        );
-        const afterNodes = Object.values(store.nodes || {});
-        const afterNodeCount = afterNodes.length;
-        const afterArchivedCount = afterNodes.filter(node => Boolean(node?.archived)).length;
-        const createdDelta = Math.max(0, afterNodeCount - beforeNodeCount);
-        const archivedDelta = Math.max(0, afterArchivedCount - beforeArchivedCount);
-        refreshUiStats();
-        const summary = i18nFormat('Manual compression completed. Created=${0}, archived=${1}', createdDelta, archivedDelta);
-        notifySuccess(summary);
-        notifyEventCompressionIfAny(compressionStats);
-        updateUiStatus(summary);
-    } catch (error) {
-        if (isAbortError(error, compressionAbortController.signal)) {
-            updateUiStatus(i18n('Memory graph update cancelled by user.'));
-            return;
-        }
-        console.warn(`[${MODULE_NAME}] Manual compression failed`, error);
-        notifyError(i18nFormat('Recall injection failed (${0}): ${1}', 'compress', String(error?.message || error)));
-    } finally {
-        if (activeExtractionAbortController === compressionAbortController) {
-            activeExtractionAbortController = null;
-            }
-            clearRuntimeInfoToast('extraction');
-        }
-        }
-
-async function openVectorRecomputePopup(context, settings) {
+async function prepareVectorRecompute(context, settings) {
     await ensureMemoryStoreLoaded(context);
     const chatKey = getChatKey(context);
     const store = memoryStoreCache.get(chatKey);
     if (!store) {
         notifyError(i18n('No active chat selected.'));
-        return;
+        return null;
     }
 
     const vectorConfig = getVectorConfigFromSettings(settings);
     const validation = validateVectorConfig(vectorConfig);
     if (!validation.valid) {
         notifyError(i18n('Embedding profile is not configured. Configure it in the settings above first.'));
-        return;
+        return null;
     }
 
     const nodes = store?.nodes || {};
     const hasAnyNode = Object.values(nodes).some(node => !node?.archived);
     if (!hasAnyNode) {
         notifyInfo(i18n('No eligible nodes to embed.'));
-        return;
+        return null;
     }
-
-    const content = `
-        <div class="flex-container flexFlowColumn" style="gap:6px">
-            <div>${escapeHtml(i18n('Recompute vector embeddings for memory graph nodes.'))}</div>
-            <div style="opacity:0.85">${escapeHtml(i18n('Fill Missing: re-embed only nodes whose vectors are missing or stale (after node edits).'))}</div>
-            <div style="opacity:0.85">${escapeHtml(i18n('Full Rebuild: clear and re-embed all eligible nodes (after changing embedding model/profile).'))}</div>
-        </div>
-    `;
-    const choice = await context.callGenericPopup(content, context.POPUP_TYPE.TEXT, '', {
-        okButton: false,
-        cancelButton: i18n('Cancel'),
-        wider: true,
-        customButtons: [
-            { text: i18n('Fill Missing'), result: context.POPUP_RESULT.CUSTOM1 },
-            { text: i18n('Full Rebuild'), result: context.POPUP_RESULT.CUSTOM2 },
-        ],
-    });
-
-    if (choice === context.POPUP_RESULT.CUSTOM1) {
-        await runVectorRecompute(context, settings, store, chatKey, { mode: 'incremental' });
-    } else if (choice === context.POPUP_RESULT.CUSTOM2) {
-        await runVectorRecompute(context, settings, store, chatKey, { mode: 'full' });
-    }
+    return { store, chatKey };
 }
+
+/** Recomputes vectors for the current chat; mode is incremental or full. */
+export async function runVectorRecomputeForChat(context, mode, settings = getEffectiveSettings(context, getSettings())) {
+    const prepared = await prepareVectorRecompute(context, settings);
+    if (prepared) await runVectorRecompute(context, settings, prepared.store, prepared.chatKey, { mode });
+}
+
 
 async function runVectorRecompute(context, settings, store, chatKey, { mode }) {
     const vectorConfig = getVectorConfigFromSettings(settings);
@@ -14812,439 +9048,678 @@ async function runVectorRecompute(context, settings, store, chatKey, { mode }) {
         progressToast = null;
     };
 
+    const vectorAbortController = new AbortController();
+    activeVectorAbortController = vectorAbortController;
     notifyInfo(i18n('Starting vector recompute…'));
-    try {
-        const result = await syncVectorIndex(store, vectorConfig, chatKey, {
-            schema,
-            purge,
-            tolerateErrors: true,
-            onProgress: ({ current, total }) => updateProgressToast(current, total),
-        });
-        await persistMemoryStoreByChatKey(context, chatKey, store, { syncPersistentProjection: false });
-        const total = Number(result?.stats?.total || 0);
-        const inserted = Number(result?.insertedCount || 0);
-        const deleted = Number(result?.deletedCount || 0);
-        const failed = Array.isArray(result?.failedNodeIds) ? result.failedNodeIds.length : 0;
-        if (total === 0) {
-            notifyInfo(i18n('No eligible nodes to embed.'));
-        } else if (inserted === 0 && deleted === 0 && failed === 0) {
-            notifySuccess(i18n('Vector index already up to date.'));
-        } else if (failed > 0) {
-            notifyError(i18nFormat('Vector recompute complete: ${0} indexed, ${1} failed (see console).', inserted, failed));
-        } else {
-            notifySuccess(i18nFormat('Vector recompute complete: ${0} indexed.', inserted));
+    await runWithMemoryActivity(context, {
+        source: 'memory-graph:vector-recompute',
+        label: i18n('Memory graph vector recompute'),
+        abortController: vectorAbortController,
+    }, async () => {
+        try {
+            const result = await syncVectorIndex(store, vectorConfig, chatKey, {
+                schema,
+                purge,
+                tolerateErrors: true,
+                signal: vectorAbortController.signal,
+                onProgress: ({ current, total }) => updateProgressToast(current, total),
+            });
+            if (vectorAbortController.signal.aborted) {
+                updateUiStatus(i18n('Memory graph vector recompute cancelled by user.'));
+                return;
+            }
+            await persistMemoryStoreByChatKey(context, chatKey, store, { syncPersistentProjection: false });
+            const total = Number(result?.stats?.total || 0);
+            const inserted = Number(result?.insertedCount || 0);
+            const deleted = Number(result?.deletedCount || 0);
+            const failed = Array.isArray(result?.failedNodeIds) ? result.failedNodeIds.length : 0;
+            if (total === 0) {
+                notifyInfo(i18n('No eligible nodes to embed.'));
+            } else if (inserted === 0 && deleted === 0 && failed === 0) {
+                notifySuccess(i18n('Vector index already up to date.'));
+            } else if (failed > 0) {
+                notifyError(i18nFormat('Vector recompute complete: ${0} indexed, ${1} failed (see console).', inserted, failed));
+            } else {
+                notifySuccess(i18nFormat('Vector recompute complete: ${0} indexed.', inserted));
+            }
+        } catch (error) {
+            if (isAbortError(error, vectorAbortController.signal)) {
+                updateUiStatus(i18n('Memory graph vector recompute cancelled by user.'));
+                return;
+            }
+            console.error(`[${MODULE_NAME}] Vector recompute (${mode}) failed:`, error);
+            notifyError(i18nFormat('Vector recompute failed: ${0}', String(error?.message || error)));
+        } finally {
+            if (activeVectorAbortController === vectorAbortController) {
+                activeVectorAbortController = null;
+            }
+            dismissProgressToast();
+            refreshUiStats();
         }
-    } catch (error) {
-        console.error(`[${MODULE_NAME}] Vector recompute (${mode}) failed:`, error);
-        notifyError(i18nFormat('Vector recompute failed: ${0}', String(error?.message || error)));
-    } finally {
-        dismissProgressToast();
-        refreshUiStats();
+    });
+}
+
+// ---- Shared by the settings drawer and Memory Lens --------------------------
+
+const memoryStatusListeners = new Set();
+let lastMemoryStatus = '';
+
+function emitMemoryStatus(text) {
+    lastMemoryStatus = String(text || '');
+    for (const cb of memoryStatusListeners) {
+        try { cb(lastMemoryStatus); } catch { /* listener errors stay local */ }
     }
 }
 
-function bindUi() {
-    const context = getContext();
-    const settings = getSettings();
-    const root = jQuery(`#${UI_BLOCK_ID}`);
+export function getMemoryStatus() {
+    return lastMemoryStatus;
+}
 
-    if (!root.length) {
+export function addMemoryStatusListener(cb) {
+    memoryStatusListeners.add(cb);
+    return () => memoryStatusListeners.delete(cb);
+}
+
+export function getMemoryGraphStats(context) {
+    return getStoreStats(getMemoryStore(context) || createEmptyStore());
+}
+
+/** Same effect as the runtime toast's Stop button for the running extraction. */
+export function stopMemoryExtraction() {
+    if (activeExtractionAbortController && !activeExtractionAbortController.signal.aborted) {
+        activeExtractionAbortController.abort();
+    }
+}
+
+export function getRebuildableRange(context, settings = getSettings()) {
+    const runtimeSettings = getEffectiveSettings(context, settings);
+    const frames = buildPlayableFramesFromContext(context);
+    const latestSeq = getExtractableLatestSeq(frames.length, runtimeSettings);
+    if (latestSeq <= 0) {
+        return { latestSeq: 0, minFloor: 0, maxFloor: -1, assistantFloors: [] };
+    }
+    const assistantFloors = frames.slice(0, latestSeq).map(frame => frame.source_index);
+    return {
+        latestSeq,
+        minFloor: 0,
+        maxFloor: assistantFloors[assistantFloors.length - 1],
+        assistantFloors,
+    };
+}
+
+export function getRebuildableLatestSeq(context, settings = getSettings()) {
+    return getRebuildableRange(context, settings).latestSeq;
+}
+
+/** Routes to Workbench AI iteration for the chat memory graph. */
+export function openMemoryGraphStudio(context = getContext()) {
+    const wb = context?.workbench || getContext()?.workbench;
+    if (typeof wb?.open !== 'function') {
+        notifyError(i18n('Workbench is unavailable.'));
+        return Promise.resolve(null);
+    }
+    return wb.open({ page: 'ai', ws: 'memory_graph', scope: 'chat' });
+}
+
+const clampInt = (value, min, max, fallback) => Math.max(min, Math.min(max, Math.floor(Number(value) || fallback)));
+const trimmed = (value) => String(value || '').trim();
+const recallPreset = { read: trimmed, recall: true };
+const plainPreset = { read: trimmed };
+
+const MEMORY_SETTING_RULES = {
+    enabled: {
+        read: Boolean,
+        after(settings) {
+            invalidateLatestRecallSnapshot();
+            syncGenerationVisibleHistoryRuntimeRegexScripts();
+            void syncMemoryLorebookActivation(getContext(), settings);
+            if (settings.enabled) {
+                void syncPersistentProjectionForCurrentChat(getContext());
+            } else {
+                void stopMemoryRuntimeWork();
+                updateUiStatus(i18n('Memory disabled, cleared memory lorebook injections.'));
+            }
+        },
+    },
+    recallEnabled: { read: Boolean, recall: true },
+    autoExtractionEnabled: { read: Boolean },
+    autoCompressionEnabled: { read: Boolean },
+    recallMethod: { read: (v) => trimmed(v) || 'llm', recall: true },
+    vectorTopK: { read: (v) => clampInt(v, 5, 100, 20), recall: true },
+    hybridMaxResults: { read: (v) => clampInt(v, 3, 50, 15), recall: true },
+    ragDefaultPerTypeK: {
+        // cap-ok: bounded by hybridMaxResults ceiling (50) in RAG retrieval
+        read: (v) => Math.max(0, Math.min(50, Math.floor(Number.isFinite(Number(v)) ? Number(v) : defaultSettings.ragDefaultPerTypeK))),
+        recall: true,
+    },
+    embeddingProfileId: { read: (v) => String(v || ''), recall: true },
+    rerankProfileId: { read: (v) => String(v || ''), recall: true },
+    ragUseRerank: { read: Boolean, recall: true },
+    ragUseQueryRewrite: { read: Boolean, recall: true },
+    ragRewriteApiPresetName: recallPreset,
+    ragRewriteLlmPresetName: recallPreset,
+    recallInjectPosition: { read: normalizeRecallInjectPosition, projection: true },
+    recallInjectDepth: { read: normalizeRecallInjectDepth, projection: true },
+    recallInjectRole: { read: normalizeRecallInjectRole, projection: true },
+    recallApiPresetName: recallPreset,
+    recallPresetName: recallPreset,
+    extractApiPresetName: plainPreset,
+    extractPresetName: plainPreset,
+    requestApiPresetName: plainPreset,
+    requestLlmPresetName: plainPreset,
+};
+
+/** Writes one drawer-level setting with the side effects of its native control. */
+export function setMemorySetting(key, value) {
+    const rule = MEMORY_SETTING_RULES[key];
+    if (!rule) throw new Error(`Unknown memory setting: ${key}`);
+    const settings = getSettings();
+    settings[key] = rule.read(value);
+    if (rule.recall) invalidateLatestRecallSnapshot();
+    if (rule.projection) void syncPersistentProjectionForCurrentChat(getContext());
+    rule.after?.(settings);
+    saveSettingsDebounced();
+    return settings[key];
+}
+
+/** Everything the settings page shows: values, choices and the advanced scope. */
+export function getMemorySettingsView(context) {
+    const settings = getSettings();
+    const values = Object.fromEntries(Object.keys(MEMORY_SETTING_RULES).map(key => [key, structuredClone(settings[key])]));
+    const info = getAdvancedScopeInfo(context, settings);
+    return {
+        values,
+        options: {
+            connections: getConnectionProfileNames(getConnectionProfiles()),
+            presets: getOpenAIPresetNames(context),
+            positions: { ...world_info_position },
+            roles: { ...extension_prompt_roles },
+            compressibleTypes: getCompressibleTypeSpecs(getEffectiveSettings(context, settings), context),
+        },
+        advanced: {
+            values: info.settings,
+            defaults: normalizeAdvancedSettings(defaultSettings, defaultSettings),
+            scope: info.scope,
+            hasAvatar: info.hasAvatar,
+            hasOverride: info.hasOverride,
+            avatar: info.avatar,
+            characterName: info.characterName,
+        },
+    };
+}
+
+/** @param {'global'|'character'} scope */
+export async function saveMemoryAdvancedSettings(context, values, scope, expectedAvatar) {
+    const settings = getSettings();
+    const rawValues = values && typeof values === 'object' ? values : {};
+    const preparedValues = Object.prototype.hasOwnProperty.call(rawValues, 'toolCallRetryMax')
+        ? {
+            ...rawValues,
+            toolCallRetryMax: normalizeToolCallRetryMax(rawValues.toolCallRetryMax, defaultSettings.toolCallRetryMax),
+        }
+        : rawValues;
+    const normalized = normalizeAdvancedSettings(preparedValues, settings);
+    if (scope === 'character') {
+        const info = getAdvancedScopeInfo(context, settings);
+        if (expectedAvatar !== undefined && info.avatar !== expectedAvatar) throw new Error(i18n('The active character has changed.'));
+        if (!info.hasAvatar) throw new Error(i18n('No active character selected.'));
+        if (!await persistAdvancedToCharacter(context, info.avatar, normalized)) {
+            throw new Error(i18n('Failed to persist character advanced override.'));
+        }
+    } else {
+        const outcome = await persistAdvancedToGlobal(settings, normalized);
+        if (outcome && typeof outcome === 'object' && outcome.ok === false) {
+            throw new Error(i18n('Operation failed'));
+        }
+    }
+    syncGenerationVisibleHistoryRuntimeRegexScripts();
+}
+
+export async function clearMemoryAdvancedOverride(context, expectedAvatar) {
+    const info = getAdvancedScopeInfo(context, getSettings());
+    if (expectedAvatar !== undefined && info.avatar !== expectedAvatar) throw new Error(i18n('The active character has changed.'));
+    if (!info.hasAvatar) throw new Error(i18n('No active character selected.'));
+    if (!await removeCharacterAdvancedOverride(context, info.avatar)) {
+        throw new Error(i18n('Failed to clear character advanced override.'));
+    }
+    syncGenerationVisibleHistoryRuntimeRegexScripts();
+    invalidateLatestRecallSnapshot();
+}
+
+
+/** Stops running work, then imports a graph file into the current chat. */
+export async function importMemoryGraphFile(context, file) {
+    await stopMemoryRuntimeWork();
+    await ensureMemoryStoreLoaded(context);
+    const store = getMemoryStore(context);
+    if (!store) {
+        notifyError(i18n('No active chat selected.'));
         return;
     }
-
-    root.find('#luker_rpg_memory_enabled').prop('checked', Boolean(settings.enabled));
-    root.find('#luker_rpg_memory_auto_extraction_enabled').prop('checked', settings.autoExtractionEnabled !== false);
-    root.find('#luker_rpg_memory_auto_compression_enabled').prop('checked', settings.autoCompressionEnabled !== false);
-    root.find('#luker_rpg_memory_recall_enabled').prop('checked', Boolean(settings.recallEnabled));
-    root.find('#luker_rpg_memory_recall_inject_position').val(String(normalizeRecallInjectPosition(settings.recallInjectPosition)));
-    root.find('#luker_rpg_memory_recall_inject_depth').val(String(normalizeRecallInjectDepth(settings.recallInjectDepth)));
-    root.find('#luker_rpg_memory_recall_inject_role').val(String(normalizeRecallInjectRole(settings.recallInjectRole)));
-    root.find('#luker_rpg_memory_recall_api_preset').val(String(settings.recallApiPresetName || ''));
-    root.find('#luker_rpg_memory_recall_preset').val(String(settings.recallPresetName || ''));
-    root.find('#luker_rpg_memory_extract_api_preset').val(String(settings.extractApiPresetName || ''));
-    root.find('#luker_rpg_memory_extract_preset').val(String(settings.extractPresetName || ''));
-    root.find('#luker_rpg_memory_request_api_preset').val(String(settings.requestApiPresetName || ''));
-    root.find('#luker_rpg_memory_request_llm_preset').val(String(settings.requestLlmPresetName || ''));
-    root.find('#luker_rpg_memory_update_every').val(String(settings.updateEvery));
-    const schemaScopeInfo = getSchemaScopeInfo(context, settings);
-    updateSchemaSummary(root, schemaScopeInfo.schema);
-    updateSchemaScopeIndicator(root, schemaScopeInfo);
-    const advancedScopeInfo = getAdvancedScopeInfo(context, settings);
-    updateAdvancedScopeIndicator(root, advancedScopeInfo);
-    root.find('#luker_rpg_memory_advanced_save_character').prop('disabled', !advancedScopeInfo.hasAvatar);
-    root.find('#luker_rpg_memory_advanced_clear_character_override').prop('disabled', !(advancedScopeInfo.hasAvatar && advancedScopeInfo.hasOverride));
-    hydrateAdvancedTabFields(root, advancedScopeInfo.settings);
-    markAdvancedTabDirty(root, false);
-    refreshOpenAIPresetSelectors(root, context, settings);
-
-    ensureMemoryStoreLoaded(context)
-        .then(() => refreshUiStats())
-        .catch(() => refreshUiStats());
-
-    root.find('#luker_rpg_memory_enabled').off('input').on('input', function () {
-        settings.enabled = Boolean(jQuery(this).prop('checked'));
-        syncGenerationVisibleHistoryRuntimeRegexScripts();
-        void syncMemoryLorebookActivation(getContext(), settings);
-        if (settings.enabled) {
-            void syncPersistentProjectionForCurrentChat(getContext());
+    const importToast = toastr.info(i18n('Importing memory graph…'), '', {
+        timeOut: 0,
+        extendedTimeOut: 0,
+        tapToDismiss: false,
+    });
+    try {
+        await new Promise(resolve => setTimeout(resolve, 0));
+        const parsed = JSON.parse(await getFileText(file));
+        await new Promise(resolve => setTimeout(resolve, 0));
+        const imported = await importMemoryGraphStore(context, parsed);
+        if (!imported) {
+            return;
+        }
+        notifySuccess(i18n('Memory graph imported for current chat.'));
+        if (imported.importMode === 'restore') {
+            updateUiStatus(i18nFormat('Imported memory graph and restored exported floor ${0}.', imported.bindFloor));
+        } else if (imported.importMode === 'bind_latest') {
+            updateUiStatus(i18nFormat('Imported memory graph and bound it to latest assistant floor ${0}.', imported.bindFloor));
         } else {
-            void stopMemoryRuntimeWork();
-            updateUiStatus(i18n('Memory disabled, cleared memory lorebook injections.'));
+            updateUiStatus(i18nFormat('Imported memory graph and bound it to assistant floor ${0}.', imported.bindFloor));
         }
-        saveSettingsDebounced();
-    });
-
-    root.find('#luker_rpg_memory_recall_enabled').off('input').on('input', function () {
-        settings.recallEnabled = Boolean(jQuery(this).prop('checked'));
-        saveSettingsDebounced();
-    });
-
-    root.find('#luker_rpg_memory_auto_extraction_enabled').off('input').on('input', function () {
-        settings.autoExtractionEnabled = Boolean(jQuery(this).prop('checked'));
-        saveSettingsDebounced();
-    });
-
-    root.find('#luker_rpg_memory_auto_compression_enabled').off('input').on('input', function () {
-        settings.autoCompressionEnabled = Boolean(jQuery(this).prop('checked'));
-        saveSettingsDebounced();
-    });
-
-    // Recall method selector + RAG settings visibility
-    root.find('#luker_rpg_memory_recall_method').val(String(settings.recallMethod || 'llm'));
-
-    root.find('#luker_rpg_memory_vector_topk').val(String(settings.vectorTopK || 20));
-    root.find('#luker_rpg_memory_hybrid_max_results').val(String(settings.hybridMaxResults || 15));
-    root.find('#luker_rpg_memory_rag_default_per_type_k').val(String(
-        Number.isFinite(Number(settings.ragDefaultPerTypeK))
-            ? Number(settings.ragDefaultPerTypeK)
-            : defaultSettings.ragDefaultPerTypeK,
-    ));
-    root.find('#luker_rpg_memory_rag_use_rerank').prop('checked', Boolean(settings.ragUseRerank));
-    root.find('#luker_rpg_memory_rag_use_query_rewrite').prop('checked', Boolean(settings.ragUseQueryRewrite));
-
-    function refreshMemoryEmbeddingSelect() {
-        const sel = /** @type {HTMLSelectElement} */ (root.find('#luker_rpg_memory_embedding_profile')[0]);
-        if (!sel) return;
-        renderProfileSelect(sel, 'embed', settings.embeddingProfileId || '');
-        const actual = String(sel.value || '');
-        if (actual !== (settings.embeddingProfileId || '')) {
-            settings.embeddingProfileId = actual;
-            saveSettingsDebounced();
+    } catch (error) {
+        notifyError(i18nFormat('Import failed: ${0}', error?.message || error));
+        updateUiStatus(i18n('Memory graph import failed.'));
+    } finally {
+        if (importToast) {
+            toastr.clear(importToast);
         }
     }
-    function refreshMemoryRerankSelect() {
-        const sel = /** @type {HTMLSelectElement} */ (root.find('#luker_rpg_memory_rerank_profile')[0]);
-        if (!sel) return;
-        renderProfileSelect(sel, 'rerank', settings.rerankProfileId || '');
-        const actual = String(sel.value || '');
-        if (actual !== (settings.rerankProfileId || '')) {
-            settings.rerankProfileId = actual;
-            saveSettingsDebounced();
-        }
+}
+
+/** Downloads the current chat's memory graph as JSON. */
+export async function exportMemoryGraph(context) {
+    await ensureMemoryStoreLoaded(context);
+    const store = getMemoryStore(context);
+    if (!store) {
+        notifyError(i18n('No active chat selected.'));
+        return;
     }
-    refreshMemoryEmbeddingSelect();
-    refreshMemoryRerankSelect();
+    const fileName = getMemoryGraphExportFileNameForContext(context);
+    download(JSON.stringify(store, null, 2), fileName, 'application/json');
+    notifySuccess(i18n('Memory graph exported for current chat.'));
+    updateUiStatus(i18nFormat('Downloaded memory graph file: ${0}', fileName));
+}
 
-    function updateRecallMethodVisibility() {
-        const method = String(root.find('#luker_rpg_memory_recall_method').val() || 'llm');
-        const isRag = method === 'rag';
-        const isLlm = method === 'llm';
-        // RAG-only blocks
-        root.find('#luker_rpg_memory_rag_settings').toggle(isRag);
-        root.find('#luker_rpg_memory_rag_rerank_block').toggle(isRag && Boolean(settings.ragUseRerank));
-        root.find('#luker_rpg_memory_rag_rewrite_block').toggle(isRag && Boolean(settings.ragUseQueryRewrite));
-        // Advanced tab's rag rewrite system prompt textarea follows the same gate.
-        root.find('#luker_rpg_memory_advanced_rag_rewrite_prompt_block').toggle(isRag && Boolean(settings.ragUseQueryRewrite));
-        // LLM-only fields: preset row + iterations + stage prompts. Hidden when RAG.
-        root.find('#luker_rpg_memory_recall_llm_settings').toggle(isLlm);
-        root.find('#luker_rpg_memory_advanced_recall_iterations_row').toggle(isLlm);
-        root.find('#luker_rpg_memory_advanced_recall_route_prompt_row').toggle(isLlm);
-        root.find('#luker_rpg_memory_advanced_recall_finalize_prompt_row').toggle(isLlm);
-        // Chat-depth-only injection controls: shown only when position === atDepth.
-        const positionVal = Number(root.find('#luker_rpg_memory_recall_inject_position').val());
-        const isAtDepth = positionVal === Number(world_info_position.atDepth);
-        root.find('#luker_rpg_memory_recall_inject_depth_block').toggle(isAtDepth);
-        root.find('#luker_rpg_memory_recall_inject_role_block').toggle(isAtDepth);
+/** Clears the current chat's graph, projections and vectors. */
+export async function resetMemoryGraphForChat(context, settings = getSettings()) {
+    await stopMemoryRuntimeWork();
+    const chatKey = getChatKey(context);
+    const target = memoryStoreTargets.get(chatKey) || buildMemoryTargetFromContext(context);
+    if (target) {
+        memoryStoreTargets.set(chatKey, target);
     }
-    updateRecallMethodVisibility();
-
-    root.find('#luker_rpg_memory_recall_method').off('change').on('change', function () {
-        settings.recallMethod = String(jQuery(this).val() || 'llm').trim();
-        updateRecallMethodVisibility();
-        saveSettingsDebounced();
-    });
-
-    root.find('#luker_rpg_memory_vector_topk').off('change input').on('change input', function () {
-        settings.vectorTopK = Math.max(5, Math.min(100, Math.floor(Number(jQuery(this).val()) || 20)));
-        jQuery(this).val(String(settings.vectorTopK));
-        saveSettingsDebounced();
-    });
-    root.find('#luker_rpg_memory_hybrid_max_results').off('change input').on('change input', function () {
-        settings.hybridMaxResults = Math.max(3, Math.min(50, Math.floor(Number(jQuery(this).val()) || 15)));
-        jQuery(this).val(String(settings.hybridMaxResults));
-        saveSettingsDebounced();
-    });
-    root.find('#luker_rpg_memory_rag_default_per_type_k').off('change input').on('change input', function () {
-        const raw = Number(jQuery(this).val());
-        const next = Number.isFinite(raw) ? raw : defaultSettings.ragDefaultPerTypeK;
-        settings.ragDefaultPerTypeK = Math.max(0, Math.min(50, Math.floor(next)));
-        jQuery(this).val(String(settings.ragDefaultPerTypeK));
-        saveSettingsDebounced();
-    });
-
-    root.find('#luker_rpg_memory_embedding_profile').off('change').on('change', function () {
-        settings.embeddingProfileId = String(jQuery(this).val() || '');
-        saveSettingsDebounced();
-    });
-
-    root.find('#luker_rpg_memory_rerank_profile').off('change').on('change', function () {
-        settings.rerankProfileId = String(jQuery(this).val() || '');
-        saveSettingsDebounced();
-    });
-
-    root.find('#luker_rpg_memory_rag_use_rerank').off('input').on('input', function () {
-        settings.ragUseRerank = Boolean(jQuery(this).prop('checked'));
-        updateRecallMethodVisibility();
-        saveSettingsDebounced();
-    });
-
-    root.find('#luker_rpg_memory_rag_use_query_rewrite').off('input').on('input', function () {
-        settings.ragUseQueryRewrite = Boolean(jQuery(this).prop('checked'));
-        updateRecallMethodVisibility();
-        saveSettingsDebounced();
-    });
-
-    root.find('#luker_rpg_memory_rag_rewrite_api_preset').off('change').on('change', function () {
-        settings.ragRewriteApiPresetName = String(jQuery(this).val() || '').trim();
-        saveSettingsDebounced();
-    });
-
-    root.find('#luker_rpg_memory_rag_rewrite_llm_preset').off('change').on('change', function () {
-        settings.ragRewriteLlmPresetName = String(jQuery(this).val() || '').trim();
-        saveSettingsDebounced();
-    });
-
-    [event_types.CONNECTION_PROFILE_CREATED, event_types.CONNECTION_PROFILE_UPDATED, event_types.CONNECTION_PROFILE_DELETED].forEach(evt => {
-        eventSource.on(evt, () => {
-            refreshMemoryEmbeddingSelect();
-            refreshMemoryRerankSelect();
-        });
-    });
-
-    root.find('#luker_rpg_memory_recall_inject_position').off('change').on('change', function () {
-        settings.recallInjectPosition = normalizeRecallInjectPosition(jQuery(this).val());
-        jQuery(this).val(String(settings.recallInjectPosition));
-        updateRecallMethodVisibility();
-        void syncPersistentProjectionForCurrentChat(getContext());
-        saveSettingsDebounced();
-    });
-
-    root.find('#luker_rpg_memory_recall_inject_depth').off('change input').on('change input', function (event) {
-        settings.recallInjectDepth = normalizeRecallInjectDepth(jQuery(this).val());
-        jQuery(this).val(String(settings.recallInjectDepth));
-        if (event?.type === 'change') {
-            void syncPersistentProjectionForCurrentChat(getContext());
+    memoryStoreCache.set(chatKey, createEmptyStore());
+    clearCachedMeta(chatKey);
+    clearRollbackHistory(chatKey);
+    let resetResult = { ok: true, partial: {} };
+    if (target) {
+        resetResult = await deleteMemoryStoreByTarget(context, target);
+    }
+    await clearAllMemoryLorebookProjection(context, settings);
+    try {
+        const vectorConfig = getVectorConfigFromSettings(settings);
+        if (vectorConfig) {
+            await purgeVectorCollection(buildCollectionId(chatKey));
         }
-        saveSettingsDebounced();
-    });
+    } catch (vectorError) {
+        console.warn(`[${MODULE_NAME}] Failed to purge vector collection on reset`, vectorError);
+    }
+    refreshUiStats();
+    if (resetResult.ok) {
+        notifySuccess(i18n('Current chat memory graph reset.'));
+    } else {
+        const stages = Object.entries(resetResult.partial).map(([k, v]) => `${k}=${v}`).join(', ');
+        notifyError(i18nFormat('Memory graph reset incomplete: ${0}', stages));
+    }
+    updateUiStatus(i18n('Reset memory graph for current chat.'));
+}
 
-    root.find('#luker_rpg_memory_recall_inject_role').off('change').on('change', function () {
-        settings.recallInjectRole = normalizeRecallInjectRole(jQuery(this).val());
-        jQuery(this).val(String(settings.recallInjectRole));
-        void syncPersistentProjectionForCurrentChat(getContext());
-        saveSettingsDebounced();
-    });
-
-    root.find('#luker_rpg_memory_recall_api_preset').off('change').on('change', function () {
-        settings.recallApiPresetName = String(jQuery(this).val() || '').trim();
-        saveSettingsDebounced();
-    });
-
-    root.find('#luker_rpg_memory_recall_preset').off('change').on('change', function () {
-        settings.recallPresetName = String(jQuery(this).val() || '').trim();
-        saveSettingsDebounced();
-    });
-
-    root.find('#luker_rpg_memory_extract_api_preset').off('change').on('change', function () {
-        settings.extractApiPresetName = String(jQuery(this).val() || '').trim();
-        saveSettingsDebounced();
-    });
-
-    root.find('#luker_rpg_memory_extract_preset').off('change').on('change', function () {
-        settings.extractPresetName = String(jQuery(this).val() || '').trim();
-        saveSettingsDebounced();
-    });
-
-    root.find('#luker_rpg_memory_request_api_preset').off('change').on('change', function () {
-        settings.requestApiPresetName = String(jQuery(this).val() || '').trim();
-        saveSettingsDebounced();
-    });
-
-    root.find('#luker_rpg_memory_request_llm_preset').off('change').on('change', function () {
-        settings.requestLlmPresetName = String(jQuery(this).val() || '').trim();
-        saveSettingsDebounced();
-    });
-
-    root.find('#luker_rpg_memory_update_every').off('change input').on('change input', function () {
-        const nextValue = Math.max(1, Math.floor(Number(jQuery(this).val()) || defaultSettings.updateEvery));
-        settings.updateEvery = nextValue;
-        jQuery(this).val(String(nextValue));
-        saveSettingsDebounced();
-    });
-
-    root.find('#luker_rpg_memory_open_schema_editor').off('click').on('click', async function () {
-        await openSchemaEditorPopup(context, settings, root);
-    });
-    root.find('#luker_rpg_memory_open_schema_studio').off('click').on('click', async function () {
-        await openSchemaIterationStudio({
-            context,
-            settings,
-            root,
-            normalizeNodeTypeSchema,
-            getEffectiveNodeTypeSchema,
-            getEffectiveSettings,
-            getSchemaScopeInfo,
-            persistCharacterSchemaOverride,
-            saveSettings,
-            i18n,
-            i18nFormat,
-            refreshRootUi: (uiRoot) => {
-                if (!uiRoot?.length) {
-                    return;
+async function runPartialRebuildFromSeq(context, startSeq, {
+    store,
+    chatKey,
+    runtimeSettings,
+    latestSeq,
+    operationName,
+    onComplete,
+}) {
+    const workingStore = normalizeStoreForRuntime(store);
+    truncateStoreFromSeq(workingStore, startSeq);
+    updateStoreSourceState(workingStore, context);
+    const rebuildAbortController = new AbortController();
+    activeExtractionAbortController = rebuildAbortController;
+    await runWithMemoryActivity(context, {
+        source: 'memory-graph:update',
+        label: i18n('Memory graph update'),
+        abortController: rebuildAbortController,
+    }, async () => {
+        let hasCommittedBatch = false;
+        const extractBatchTurns = Math.max(
+            1,
+            Math.floor(Number(runtimeSettings?.extractBatchTurns || defaultSettings.extractBatchTurns || 1)),
+        );
+        const initialEndSeq = Math.min(
+            latestSeq,
+            startSeq + extractBatchTurns - 1,
+        );
+        showRuntimeInfoToast(formatExtractionRangeToast(startSeq, initialEndSeq, latestSeq), {
+            stopLabel: i18n('Stop'),
+            onStop: () => {
+                if (!rebuildAbortController.signal.aborted) {
+                    rebuildAbortController.abort();
                 }
-                const nextScopeInfo = getSchemaScopeInfo(context, settings);
-                updateSchemaSummary(uiRoot, nextScopeInfo.schema);
-                updateSchemaScopeIndicator(uiRoot, nextScopeInfo);
             },
         });
-    });
-    root.find('#luker_rpg_memory_open_graph_studio').off('click').on('click', async function () {
-        await openGraphIterationStudioWithDeps(context);
-    });
-    // Advanced tab: change handlers on the 21 fields — apply to live settings
-    // immediately (in-memory) but do NOT persist. Dirty note appears until a
-    // scope save button is clicked (or a fresh bindUi() clears the note).
-    const advancedFieldSelectors = [
-        '#luker_rpg_memory_advanced_include_world_info',
-        '#luker_rpg_memory_advanced_recent_raw_turns',
-        '#luker_rpg_memory_advanced_recall_iterations',
-        '#luker_rpg_memory_advanced_tool_retries',
-        '#luker_rpg_memory_advanced_rpm_limit',
-        '#luker_rpg_memory_advanced_extract_context_turns',
-        '#luker_rpg_memory_advanced_extract_exclude_recent_turns',
-        '#luker_rpg_memory_advanced_recall_query_messages',
-        '#luker_rpg_memory_advanced_llm_visible_recent_messages',
-        '#luker_rpg_memory_advanced_extract_batch_turns',
-        '#luker_rpg_memory_advanced_extract_mode',
-        '#luker_rpg_memory_advanced_extract_crawl_rounds',
-        '#luker_rpg_memory_advanced_extract_crawl_candidates',
-        '#luker_rpg_memory_advanced_extract_crawl_reads',
-        '#luker_rpg_memory_advanced_extract_system_prompt',
-        '#luker_rpg_memory_advanced_extract_crawl_system_prompt',
-        '#luker_rpg_memory_advanced_recall_route_prompt',
-        '#luker_rpg_memory_advanced_recall_finalize_prompt',
-        '#luker_rpg_memory_advanced_rag_rewrite_prompt',
-        '#luker_rpg_memory_advanced_schema_iter_system_prompt',
-        '#luker_rpg_memory_advanced_graph_iter_system_prompt',
-    ].join(', ');
-    root.find(advancedFieldSelectors).off('input change').on('input change', function () {
-        applyAdvancedTabToLiveSettings(root, settings);
-    });
-
-    root.find('#luker_rpg_memory_advanced_reset').off('click').on('click', function () {
-        if (!window.confirm(i18n('Reset advanced settings editor to default? This will overwrite current unsaved advanced edits.'))) {
-            return;
-        }
-        hydrateAdvancedTabFields(root, defaultSettings);
-        applyAdvancedTabToLiveSettings(root, settings);
-        notifySuccess(i18n('Advanced settings reset to defaults in editor.'));
-    });
-
-    root.find('#luker_rpg_memory_advanced_save_global').off('click').on('click', async function () {
-        // Ensure form values are applied to memory first, then persist to global.
-        applyAdvancedTabToLiveSettings(root, settings);
-        const info = getAdvancedScopeInfo(context, settings);
-        await persistAdvancedToGlobal(settings, info.settings);
-        syncGenerationVisibleHistoryRuntimeRegexScripts();
-        const nextScopeInfo = getAdvancedScopeInfo(context, settings);
-        updateAdvancedScopeIndicator(root, nextScopeInfo);
-        root.find('#luker_rpg_memory_advanced_save_character').prop('disabled', !nextScopeInfo.hasAvatar);
-        root.find('#luker_rpg_memory_advanced_clear_character_override').prop('disabled', !(nextScopeInfo.hasAvatar && nextScopeInfo.hasOverride));
-        markAdvancedTabDirty(root, false);
-        notifySuccess(i18n('Advanced settings saved to global settings.'));
-        updateUiStatus(i18n('Advanced settings saved to global settings.'));
-    });
-    root.find('#luker_rpg_memory_advanced_save_character').off('click').on('click', async function () {
-        const info = getAdvancedScopeInfo(context, settings);
-        if (!info.hasAvatar) {
-            notifyError(i18n('No active character selected.'));
-            return;
-        }
-        applyAdvancedTabToLiveSettings(root, settings);
-        const refreshedInfo = getAdvancedScopeInfo(context, settings);
-        const ok = await persistAdvancedToCharacter(context, refreshedInfo.avatar, refreshedInfo.settings);
-        if (!ok) {
-            notifyError(i18n('Failed to persist character advanced override.'));
-            return;
-        }
-        syncGenerationVisibleHistoryRuntimeRegexScripts();
-        const nextScopeInfo = getAdvancedScopeInfo(context, settings);
-        updateAdvancedScopeIndicator(root, nextScopeInfo);
-        root.find('#luker_rpg_memory_advanced_save_character').prop('disabled', !nextScopeInfo.hasAvatar);
-        root.find('#luker_rpg_memory_advanced_clear_character_override').prop('disabled', !(nextScopeInfo.hasAvatar && nextScopeInfo.hasOverride));
-        markAdvancedTabDirty(root, false);
-        notifySuccess(i18nFormat('Advanced settings saved to character override: ${0}.', nextScopeInfo.characterName || refreshedInfo.characterName || refreshedInfo.avatar));
-        updateUiStatus(i18nFormat('Advanced settings saved to character override: ${0}.', nextScopeInfo.characterName || refreshedInfo.characterName || refreshedInfo.avatar));
-    });
-    root.find('#luker_rpg_memory_advanced_clear_character_override').off('click').on('click', async function () {
-        const info = getAdvancedScopeInfo(context, settings);
-        if (!info.hasAvatar) {
-            notifyError(i18n('No active character selected.'));
-            return;
-        }
-        const ok = await removeCharacterAdvancedOverride(context, info.avatar);
-        if (!ok) {
-            notifyError(i18n('Failed to clear character advanced override.'));
-            return;
-        }
-        syncGenerationVisibleHistoryRuntimeRegexScripts();
-        const nextScopeInfo = getAdvancedScopeInfo(context, settings);
-        updateAdvancedScopeIndicator(root, nextScopeInfo);
-        root.find('#luker_rpg_memory_advanced_save_character').prop('disabled', !nextScopeInfo.hasAvatar);
-        root.find('#luker_rpg_memory_advanced_clear_character_override').prop('disabled', !(nextScopeInfo.hasAvatar && nextScopeInfo.hasOverride));
-        // After clearing, form should reflect the freshly-effective settings (global values).
-        hydrateAdvancedTabFields(root, nextScopeInfo.settings);
-        // Also apply back to live settings so any dirty in-memory state is discarded.
-        applyAdvancedSettings(settings, nextScopeInfo.settings);
-        markAdvancedTabDirty(root, false);
-        notifySuccess(i18nFormat('Cleared character advanced override: ${0}.', info.characterName || info.avatar));
-        updateUiStatus(i18nFormat('Cleared character advanced override: ${0}.', info.characterName || info.avatar));
-    });
-
-    root.find('#luker_rpg_memory_view_graph').off('click').on('click', async function () {
-        await openGraphInspectorPopup(context);
-    });
-
-    root.find('#luker_rpg_memory_fill').off('click').on('click', async function () {
-        await ensureStoreSyncedWithChat(context);
-        const chatKey = getChatKey(context);
-        const store = memoryStoreCache.get(chatKey);
-        if (!store) {
-            notifyError(i18n('No active chat selected.'));
-            return;
-        }
-        const runtimeSettings = getEffectiveSettings(context, settings);
-        alignStoreCoverageToChat(store, context, runtimeSettings);
-        const fillAbortController = new AbortController();
-        activeExtractionAbortController = fillAbortController;
         try {
-            const preview = computeExtractionWindow(context, store, null, runtimeSettings);
-            if (preview.beginSeq > preview.latestSeq) {
-                notifySuccess(i18n('Memory graph is already up to date.'));
-                updateUiStatus(i18n('Memory graph is already up to date.'));
+            const extracted = await runExtractionForStore(context, workingStore, {
+                force: true,
+                startSeq,
+                abortSignal: rebuildAbortController.signal,
+                onBatchStart: ({ beginSeq, endSeq, latestSeq: latest }) => {
+                    updateRuntimeInfoToastMessage(formatExtractionRangeToast(beginSeq, endSeq, latest));
+                },
+                onPhaseProgress: ({ beginSeq, endSeq, latestSeq: latest, stage, done, total }) => {
+                    updateRuntimeInfoToastMessage(`${formatExtractionRangeToast(beginSeq, endSeq, latest)} · ${formatExtractionPhaseToast(stage, done, total)}`);
+                },
+                onBatchApplied: async ({ endSeq }) => {
+                    if (!hasCommittedBatch) {
+                        const currentBatchEntries = getRollbackHistory(chatKey)
+                            .filter(entry => Number(entry?.seqTo || 0) === Number(endSeq || 0));
+                        trimRollbackHistoryFromSeq(chatKey, startSeq);
+                        for (const entry of currentBatchEntries) {
+                            recordRollbackEntry(chatKey, entry);
+                        }
+                        hasCommittedBatch = true;
+                    }
+                    await commitMemoryStoreReplaceByChatKey(
+                        context,
+                        chatKey,
+                        workingStore,
+                        endSeq,
+                        { syncPersistentProjection: true, floor: seqToFloor(context, endSeq) },
+                    );
+                },
+                onCompressionApplied: async ({ batchEndSeq }) => {
+                    await commitMemoryStoreReplaceByChatKey(
+                        context,
+                        chatKey,
+                        workingStore,
+                        batchEndSeq,
+                        { syncPersistentProjection: true, floor: seqToFloor(context, batchEndSeq) },
+                    );
+                },
+            });
+            const debug = workingStore.lastExtractionDebug || {};
+            if (!extracted && Number(debug.latestSeq || 0) >= startSeq && String(debug.reason || '') !== 'no_graph_changes') {
+                throw new Error('Memory extraction returned no graph updates. Existing graph preserved.');
+            }
+            const finalSeq = Number(latestSeq || debug.latestSeq || 0);
+            const persistResult = await commitMemoryStoreReplaceByChatKey(
+                context,
+                chatKey,
+                workingStore,
+                finalSeq,
+                { syncPersistentProjection: true, floor: seqToFloor(context, finalSeq) },
+            );
+            const persistedStore = persistResult.store;
+            const committedDebug = persistedStore?.lastExtractionDebug || debug;
+            const committedLatestSeq = Number(committedDebug.latestSeq || latestSeq);
+            refreshUiStats();
+            onComplete({ committedLatestSeq });
+        } catch (error) {
+            if (isAbortError(error, rebuildAbortController.signal)) {
+                updateUiStatus(i18n('Memory graph update cancelled by user.'));
                 refreshUiStats();
                 return;
             }
+            console.warn(`[${MODULE_NAME}] Partial rebuild (${operationName}) failed`, error);
+            notifyError(i18nFormat('Memory graph operation failed (${0}): ${1}', operationName, String(error?.message || error)));
+        } finally {
+            if (activeExtractionAbortController === rebuildAbortController) {
+                activeExtractionAbortController = null;
+            }
+            clearRuntimeInfoToast('extraction');
+        }
+    });
+}
+
+/** Re-extracts the latest N assistant turns. */
+export async function runRebuildRecent(context, recentTurns, settings = getSettings()) {
+    await ensureMemoryStoreLoaded(context);
+    const chatKey = getChatKey(context);
+    const store = memoryStoreCache.get(chatKey);
+    if (!store) {
+        notifyError(i18n('No active chat selected.'));
+        return;
+    }
+    const runtimeSettings = getEffectiveSettings(context, settings);
+    alignStoreCoverageToChat(store, context, runtimeSettings);
+    const range = getRebuildableRange(context, runtimeSettings);
+    if (range.latestSeq <= 0) {
+        notifyError(i18n('No assistant turns available to rebuild.'));
+        return;
+    }
+    if (typeof recentTurns !== 'number' || !Number.isInteger(recentTurns) || recentTurns < 1 || recentTurns > range.latestSeq) {
+        notifyError(i18nFormat('Please enter a valid integer between 1 and ${0}.', range.latestSeq));
+        return;
+    }
+
+    const startSeq = Math.max(1, range.latestSeq - recentTurns + 1);
+    await runPartialRebuildFromSeq(context, startSeq, {
+        store,
+        chatKey,
+        runtimeSettings,
+        latestSeq: range.latestSeq,
+        operationName: 'rebuild_recent',
+        onComplete: ({ committedLatestSeq }) => {
+            notifySuccess(i18nFormat('Memory graph rebuilt for recent ${0} assistant turn(s).', recentTurns));
+            updateUiStatus(i18nFormat('Rebuilt recent memory graph range: seq ${0}-${1}.', startSeq, committedLatestSeq));
+        },
+    });
+}
+
+/** Re-extracts from the specified 0-based chat floor through the latest extractable turn. */
+export async function runRebuildFromFloor(context, startFloor, settings = getSettings()) {
+    await ensureMemoryStoreLoaded(context);
+    const chatKey = getChatKey(context);
+    const store = memoryStoreCache.get(chatKey);
+    if (!store) {
+        notifyError(i18n('No active chat selected.'));
+        return;
+    }
+    const runtimeSettings = getEffectiveSettings(context, settings);
+    alignStoreCoverageToChat(store, context, runtimeSettings);
+    const range = getRebuildableRange(context, runtimeSettings);
+    if (range.latestSeq <= 0) {
+        notifyError(i18n('No assistant turns available to rebuild.'));
+        return;
+    }
+
+    const startSeq = resolveStartSeqFromFloor(range.assistantFloors, startFloor);
+    if (startSeq === null) {
+        notifyError(i18nFormat('Please enter a valid integer between ${0} and ${1}.', range.minFloor, range.maxFloor));
+        return;
+    }
+
+    await runPartialRebuildFromSeq(context, startSeq, {
+        store,
+        chatKey,
+        runtimeSettings,
+        latestSeq: range.latestSeq,
+        operationName: 'rebuild_from_floor',
+        onComplete: ({ committedLatestSeq }) => {
+            const endFloor = seqToFloor(context, committedLatestSeq) ?? range.maxFloor;
+            notifySuccess(i18nFormat('Memory graph rebuilt from floor ${0}.', startFloor));
+            updateUiStatus(i18nFormat('Rebuilt memory graph from floor ${0} to ${1}.', startFloor, endFloor));
+        },
+    });
+}
+
+/** Rebuilds the whole graph from the current chat. */
+export async function runRebuildGraph(context, settings = getSettings()) {
+    const runtimeSettings = getEffectiveSettings(context, settings);
+    const rebuildLatestSeq = getExtractableLatestSeq(buildPlayableFramesFromContext(context).length, runtimeSettings);
+    if (rebuildLatestSeq <= 0) {
+        notifyError(i18n('No assistant turns available to rebuild.'));
+        return;
+    }
+    const rebuildAbortController = new AbortController();
+    activeExtractionAbortController = rebuildAbortController;
+    await runWithMemoryActivity(context, {
+        source: 'memory-graph:update',
+        label: i18n('Memory graph update'),
+        abortController: rebuildAbortController,
+    }, async () => {
+        showRuntimeInfoToast(formatExtractionRangeToast(1, Math.min(1, rebuildLatestSeq || 1), Math.max(1, rebuildLatestSeq)), {
+            stopLabel: i18n('Stop'),
+            onStop: () => {
+                if (!rebuildAbortController.signal.aborted) {
+                    rebuildAbortController.abort();
+                }
+            },
+        });
+        try {
+            const store = await rebuildStoreFromCurrentChat(context, {
+                abortSignal: rebuildAbortController.signal,
+                onBatchStart: ({ beginSeq, endSeq, latestSeq }) => {
+                    updateRuntimeInfoToastMessage(formatExtractionRangeToast(beginSeq, endSeq, latestSeq));
+                },
+                onPhaseProgress: ({ beginSeq, endSeq, latestSeq, stage, done, total }) => {
+                    updateRuntimeInfoToastMessage(`${formatExtractionRangeToast(beginSeq, endSeq, latestSeq)} · ${formatExtractionPhaseToast(stage, done, total)}`);
+                },
+            });
+            if (!store) {
+                notifyError(i18n('No active chat selected.'));
+                return;
+            }
+            refreshUiStats();
+            notifySuccess(i18n('Memory graph rebuilt from current chat.'));
+            notifyEventCompressionIfAny(store?.lastExtractionDebug?.compression);
+            updateUiStatus(i18n('Rebuilt memory graph and compression from chat.'));
+        } catch (error) {
+            if (isAbortError(error, rebuildAbortController.signal)) {
+                updateUiStatus(i18n('Memory graph update cancelled by user.'));
+                refreshUiStats();
+                return;
+            }
+            console.warn(`[${MODULE_NAME}] Rebuild failed`, error);
+            notifyError(i18nFormat('Memory graph operation failed (${0}): ${1}', 'rebuild', String(error?.message || error)));
+        } finally {
+            if (activeExtractionAbortController === rebuildAbortController) {
+                activeExtractionAbortController = null;
+            }
+            clearRuntimeInfoToast('extraction');
+        }
+    });
+}
+
+/** Runs recall for a test query without injecting anything. */
+export async function runRecallDebug(context, query = '') {
+    await ensureStoreSyncedWithChat(context);
+    const store = getMemoryStore(context);
+    if (!store) {
+        notifyError(i18n('No active chat selected.'));
+        return null;
+    }
+    const effectiveSettings = getEffectiveSettings(context, getSettings());
+    const payload = {
+        coreChat: buildRecallDebugCoreChat(context, query, effectiveSettings),
+        forceWorldInfoResimulate: true,
+    };
+
+    const recallMethod = String(effectiveSettings.recallMethod || 'llm').trim().toLowerCase();
+    let selectedNodes = [];
+    let trace = [];
+
+    if (recallMethod === 'rag' && !hasRecallableNodes(store)) {
+        trace = [{ step: 'skip_rag_recall_no_nodes' }];
+    } else if (recallMethod === 'rag') {
+        const chatKey = getChatKey(context);
+        const queryBundle = getRecallQueryBundle(payload, context, effectiveSettings);
+        const queryText = normalizeText(queryBundle.fullText || '');
+
+        let rewrittenQuery = null;
+        if (effectiveSettings.ragUseQueryRewrite && String(effectiveSettings.ragRewriteApiPresetName || '').trim()) {
+            rewrittenQuery = await runQueryRewrite(context, effectiveSettings, queryBundle, {
+                abortSignal: null,
+                recallRunToken: null,
+            });
+        }
+
+        const useRerank = Boolean(effectiveSettings.ragUseRerank);
+        const rerankProfile = useRerank ? getRerankProfileFromSettings(effectiveSettings) : null;
+        const { perTypeK, defaultPerTypeK } = buildRagPerTypeQuotas(context, effectiveSettings);
+
+        const alwaysInjectNodes = collectAlwaysInjectNodes(
+            store,
+            context,
+            effectiveSettings,
+            computeRecallAlwaysInjectOptions(store, effectiveSettings),
+        );
+        const alwaysInjectSet = new Set(alwaysInjectNodes.map(n => n?.id).filter(Boolean));
+        const excludeNodeIds = new Set(alwaysInjectSet);
+
+        const ragResult = await runRagRecall(store, queryText, chatKey, effectiveSettings, {
+            maxResults: Number(effectiveSettings.hybridMaxResults) || 15,
+            vectorTopK: Number(effectiveSettings.vectorTopK) || 20,
+            useRerank,
+            rerankProfile,
+            rewrittenQuery,
+            perTypeK,
+            defaultPerTypeK,
+            excludeNodeIds,
+            signal: null,
+        });
+
+        selectedNodes = ragResult.candidates
+            .map(c => store.nodes?.[c.nodeId])
+            .filter(node => node && !node.archived && !alwaysInjectSet.has(node.id))
+            .sort(compareNodesByTimeline);
+
+        trace = [{
+            step: 'rag_recall',
+            method: 'rag',
+            meta: ragResult.meta,
+            selected_ids: selectedNodes.map(n => n.id),
+        }];
+    } else {
+        const result = await runLLMDrivenRecall(context, store, payload);
+        selectedNodes = result.selectedNodes;
+        trace = result.trace;
+    }
+
+    store.lastRecallTrace = trace;
+    updateUiStatus(i18nFormat('Recall ready. selected=${0}', selectedNodes.length));
+    refreshUiStats();
+    return { selectedNodes, trace };
+}
+
+/** Extracts every assistant turn the graph has not covered yet. */
+export async function runFillGraph(context, settings = getSettings()) {
+    await ensureStoreSyncedWithChat(context);
+    const chatKey = getChatKey(context);
+    const store = memoryStoreCache.get(chatKey);
+    if (!store) {
+        notifyError(i18n('No active chat selected.'));
+        return;
+    }
+    const runtimeSettings = getEffectiveSettings(context, settings);
+    alignStoreCoverageToChat(store, context, runtimeSettings);
+    const preview = computeExtractionWindow(context, store, null, runtimeSettings);
+    if (preview.beginSeq > preview.latestSeq) {
+        notifySuccess(i18n('Memory graph is already up to date.'));
+        updateUiStatus(i18n('Memory graph is already up to date.'));
+        refreshUiStats();
+        return;
+    }
+    const fillAbortController = new AbortController();
+    activeExtractionAbortController = fillAbortController;
+    await runWithMemoryActivity(context, {
+        source: 'memory-graph:update',
+        label: i18n('Memory graph update'),
+        abortController: fillAbortController,
+    }, async () => {
+        try {
             const extractBatchTurns = Math.max(
                 1,
                 Math.floor(Number(runtimeSettings?.extractBatchTurns || defaultSettings.extractBatchTurns || 1)),
@@ -15268,6 +9743,9 @@ function bindUi() {
                 abortSignal: fillAbortController.signal,
                 onBatchStart: ({ beginSeq, endSeq, latestSeq }) => {
                     updateRuntimeInfoToastMessage(formatExtractionRangeToast(beginSeq, endSeq, latestSeq));
+                },
+                onPhaseProgress: ({ beginSeq, endSeq, latestSeq, stage, done, total }) => {
+                    updateRuntimeInfoToastMessage(`${formatExtractionRangeToast(beginSeq, endSeq, latestSeq)} · ${formatExtractionPhaseToast(stage, done, total)}`);
                 },
                 onBatchApplied: async ({ endSeq }) => {
                     const batchResult = await commitMemoryStoreDiffByChatKey(
@@ -15319,7 +9797,7 @@ function bindUi() {
                 return;
             }
             console.warn(`[${MODULE_NAME}] Incremental fill failed`, error);
-            notifyError(i18nFormat('Recall injection failed (${0}): ${1}', 'fill', String(error?.message || error)));
+            notifyError(i18nFormat('Memory graph operation failed (${0}): ${1}', 'fill', String(error?.message || error)));
         } finally {
             if (activeExtractionAbortController === fillAbortController) {
                 activeExtractionAbortController = null;
@@ -15327,410 +9805,217 @@ function bindUi() {
             clearRuntimeInfoToast('extraction');
         }
     });
+}
 
-    root.find('#luker_rpg_memory_recall_debug').off('click').on('click', async function () {
-        await ensureStoreSyncedWithChat(context);
-        const store = getMemoryStore(context);
-        if (!store) {
-            notifyError(i18n('No active chat selected.'));
+/** Routes to Workbench AI iteration for Memory Graph configuration. */
+export function openMemoryConfigStudio(context = getContext(), _settings = getSettings()) {
+    const wb = context?.workbench || getContext()?.workbench;
+    if (typeof wb?.open !== 'function') {
+        notifyError(i18n('Workbench is unavailable.'));
+        return Promise.resolve(null);
+    }
+    const info = getSchemaScopeInfo(context, getSettings());
+    const scope = info?.hasAvatar && !context?.groupId ? 'character' : 'global';
+    return wb.open({ page: 'ai', ws: 'memory', scope });
+}
+
+/** Runs manual compression with already-collected options. */
+export async function runManualCompression(context, settings, values) {
+    await ensureMemoryStoreLoaded(context);
+    const store = getMemoryStore(context);
+    if (!store) {
+        notifyError(i18n('No active chat selected.'));
+        return;
+    }
+    if (!Array.isArray(values.selectedTypeIds) || values.selectedTypeIds.length === 0) {
+        notifyError(i18n('Select at least one type to compress.'));
+        return;
+    }
+
+    let maxSeq = null;
+    if (values.scope === 'older') {
+        const latestSeq = Math.max(0, Number(buildPlayableFramesFromContext(context).length || 0));
+        maxSeq = Math.max(0, latestSeq - Math.max(0, values.excludeRecent));
+        if (maxSeq <= 0) {
+            notifyError(i18n('No nodes are eligible for the selected scope.'));
             return;
         }
-        const query = String(root.find('#luker_rpg_memory_debug_query').val() || '');
-        const effectiveSettings = getEffectiveSettings(context, getSettings());
-        const payload = {
-            coreChat: buildRecallDebugCoreChat(context, query, effectiveSettings),
-            forceWorldInfoResimulate: true,
-        };
+    }
 
-        const recallMethod = String(effectiveSettings.recallMethod || 'llm').trim().toLowerCase();
-        let selectedNodes = [];
-        let trace = [];
-
-        if (recallMethod === 'rag') {
-            const chatKey = getChatKey(context);
-            const queryBundle = getRecallQueryBundle(payload, context, effectiveSettings);
-            const queryText = normalizeText(queryBundle.fullText || '');
-
-            let rewrittenQuery = null;
-            if (effectiveSettings.ragUseQueryRewrite && String(effectiveSettings.ragRewriteApiPresetName || '').trim()) {
-                rewrittenQuery = await runQueryRewrite(context, effectiveSettings, queryBundle, {
-                    abortSignal: null,
-                    recallRunToken: null,
-                });
-            }
-
-            const useRerank = Boolean(effectiveSettings.ragUseRerank);
-            const rerankProfile = useRerank ? getRerankProfileFromSettings(effectiveSettings) : null;
-            const { perTypeK, defaultPerTypeK } = buildRagPerTypeQuotas(context, effectiveSettings);
-
-            const ragResult = await runRagRecall(store, queryText, chatKey, effectiveSettings, {
-                maxResults: Number(effectiveSettings.hybridMaxResults) || 15,
-                vectorTopK: Number(effectiveSettings.vectorTopK) || 20,
-                useRerank,
-                rerankProfile,
-                rewrittenQuery,
-                perTypeK,
-                defaultPerTypeK,
-                signal: null,
-            });
-
-            const latestSeqIndex = getLatestSeqIndex(store);
-            const excludeMessages = Math.max(0, Number(effectiveSettings.recentRawTurns ?? defaultSettings.recentRawTurns));
-
-            selectedNodes = ragResult.candidates
-                .map(c => store.nodes?.[c.nodeId])
-                .filter(node => node && !node.archived)
-                .filter(node => !isNodeInRecentExcludeWindow(node, latestSeqIndex, excludeMessages))
-                .sort(compareNodesByTimeline);
-
-            trace = [{
-                step: 'rag_recall',
-                method: 'rag',
-                meta: ragResult.meta,
-                selected_ids: selectedNodes.map(n => n.id),
-            }];
-        } else {
-            const result = await runLLMDrivenRecall(context, store, payload);
-            selectedNodes = result.selectedNodes;
-            trace = result.trace;
-        }
-
-        store.lastRecallTrace = trace;
-        updateUiStatus(i18nFormat('Recall ready. selected=${0}', selectedNodes.length));
-        refreshUiStats();
-    });
-
-    root.find('#luker_rpg_memory_view_last_injection').off('click').on('click', async function () {
-        await ensureMemoryStoreLoaded(context);
-        const store = getMemoryStore(context);
-        if (!store) {
-            notifyError(i18n('No active chat selected.'));
-            return;
-        }
-        ensureInjectionViewerBindings();
-        const html = buildLastRecallCorePacketHtml(store, { showHeader: true });
-        await context.callGenericPopup(html, context.POPUP_TYPE.TEXT, i18n('View Last Injection'), { wide: true, large: true });
-    });
-
-    root.find('#luker_rpg_memory_rebuild').off('click').on('click', async function () {
-        const runtimeSettings = getEffectiveSettings(context, settings);
-        const rebuildLatestSeq = getExtractableLatestSeq(buildPlayableFramesFromContext(context).length, runtimeSettings);
-        if (rebuildLatestSeq <= 0) {
-            notifyError(i18n('No assistant turns available to rebuild.'));
-            return;
-        }
-        const rebuildAbortController = new AbortController();
-        activeExtractionAbortController = rebuildAbortController;
-        showRuntimeInfoToast(formatExtractionRangeToast(1, Math.min(1, rebuildLatestSeq || 1), Math.max(1, rebuildLatestSeq)), {
+    const beforeStore = normalizeStoreForRuntime(store);
+    const workingStore = normalizeStoreForRuntime(store);
+    const beforeNodes = Object.values(beforeStore.nodes || {});
+    const beforeNodeCount = beforeNodes.length;
+    const beforeArchivedCount = beforeNodes.filter(node => Boolean(node?.archived)).length;
+    const compressionStats = createCompressionStats();
+    const compressionAbortController = new AbortController();
+    activeExtractionAbortController = compressionAbortController;
+    await runWithMemoryActivity(context, {
+        source: 'memory-graph:update',
+        label: i18n('Memory graph update'),
+        abortController: compressionAbortController,
+    }, async () => {
+        showRuntimeInfoToast(i18n('Memory graph update running...'), {
             stopLabel: i18n('Stop'),
             onStop: () => {
-                if (!rebuildAbortController.signal.aborted) {
-                    rebuildAbortController.abort();
+                if (!compressionAbortController.signal.aborted) {
+                    compressionAbortController.abort();
                 }
             },
         });
+        // Manual compression collapses into a single tail commit after all
+        // rounds finish. Per-round commits would form a non-monotonic anchor
+        // sequence (each round's roundSeqTo can jump backwards across types),
+        // and floor-state's incremental patch model can't replay such a log
+        // after truncation. The covered seq advances by the highest roundSeqTo
+        // observed, which yields the same anchor as the legacy "one commit at
+        // tail" shape.
+        let highestRoundSeqTo = getStoreCoveredSeqTo(workingStore);
+        let completedRounds = 0;
         try {
-            const store = await rebuildStoreFromCurrentChat(context, {
-                abortSignal: rebuildAbortController.signal,
-                onBatchStart: ({ beginSeq, endSeq, latestSeq }) => {
-                    updateRuntimeInfoToastMessage(formatExtractionRangeToast(beginSeq, endSeq, latestSeq));
-                },
-            });
-            if (!store) {
-                notifyError(i18n('No active chat selected.'));
-                return;
-            }
-            refreshUiStats();
-            notifySuccess(i18n('Memory graph rebuilt from current chat.'));
-            notifyEventCompressionIfAny(store?.lastExtractionDebug?.compression);
-            updateUiStatus(i18n('Rebuilt memory graph and compression from chat.'));
-        } catch (error) {
-            if (isAbortError(error, rebuildAbortController.signal)) {
-                updateUiStatus(i18n('Memory graph update cancelled by user.'));
-                refreshUiStats();
-                return;
-            }
-            console.warn(`[${MODULE_NAME}] Rebuild failed`, error);
-            notifyError(i18nFormat('Recall injection failed (${0}): ${1}', 'rebuild', String(error?.message || error)));
-            } finally {
-                if (activeExtractionAbortController === rebuildAbortController) {
-                    activeExtractionAbortController = null;
-                }
-                clearRuntimeInfoToast('extraction');
-            }
-            });
-
-    root.find('#luker_rpg_memory_rebuild_recent').off('click').on('click', async function () {
-        await ensureMemoryStoreLoaded(context);
-        const chatKey = getChatKey(context);
-        let store = memoryStoreCache.get(chatKey);
-        if (!store) {
-            notifyError(i18n('No active chat selected.'));
-            return;
-        }
-        const runtimeSettings = getEffectiveSettings(context, settings);
-        alignStoreCoverageToChat(store, context, runtimeSettings);
-        const latestSeq = getExtractableLatestSeq(buildPlayableFramesFromContext(context).length, runtimeSettings);
-        if (latestSeq <= 0) {
-            notifyError(i18n('No assistant turns available to rebuild.'));
-            return;
-        }
-
-        const defaultRecentTurns = Math.min(20, latestSeq);
-        const input = await context.callGenericPopup(
-            i18nFormat('Rebuild recent assistant turns: enter N (1-${0}).', latestSeq),
-            context.POPUP_TYPE.INPUT,
-            String(defaultRecentTurns),
-            { okButton: i18n('Rebuild Recent'), cancelButton: i18n('Cancel') },
-        );
-        if (!input || typeof input !== 'string') {
-            return;
-        }
-        const trimmed = String(input).trim();
-        if (!/^\d+$/.test(trimmed)) {
-            notifyError(i18nFormat('Please enter a valid integer between 1 and ${0}.', latestSeq));
-            return;
-        }
-        const recentTurns = Number(trimmed);
-        if (!Number.isFinite(recentTurns) || recentTurns < 1 || recentTurns > latestSeq) {
-            notifyError(i18nFormat('Please enter a valid integer between 1 and ${0}.', latestSeq));
-            return;
-        }
-
-        const startSeq = Math.max(1, latestSeq - recentTurns + 1);
-        const workingStore = normalizeStoreForRuntime(store);
-        truncateStoreFromSeq(workingStore, startSeq);
-        updateStoreSourceState(workingStore, context);
-        const rebuildAbortController = new AbortController();
-        activeExtractionAbortController = rebuildAbortController;
-        let hasCommittedBatch = false;
-        const extractBatchTurns = Math.max(
-            1,
-            Math.floor(Number(runtimeSettings?.extractBatchTurns || defaultSettings.extractBatchTurns || 1)),
-        );
-        const initialEndSeq = Math.min(
-            latestSeq,
-            startSeq + extractBatchTurns - 1,
-        );
-        showRuntimeInfoToast(formatExtractionRangeToast(startSeq, initialEndSeq, latestSeq), {
-            stopLabel: i18n('Stop'),
-            onStop: () => {
-                if (!rebuildAbortController.signal.aborted) {
-                    rebuildAbortController.abort();
-                }
-            },
-        });
-        try {
-            const extracted = await runExtractionForStore(context, workingStore, {
-                force: true,
-                startSeq,
-                abortSignal: rebuildAbortController.signal,
-                onBatchStart: ({ beginSeq, endSeq, latestSeq: latest }) => {
-                    updateRuntimeInfoToastMessage(formatExtractionRangeToast(beginSeq, endSeq, latest));
-                },
-                onBatchApplied: async ({ endSeq }) => {
-                    if (!hasCommittedBatch) {
-                        const currentBatchEntries = getRollbackHistory(chatKey)
-                            .filter(entry => Number(entry?.seqTo || 0) === Number(endSeq || 0));
-                        trimRollbackHistoryFromSeq(chatKey, startSeq);
-                        for (const entry of currentBatchEntries) {
-                            recordRollbackEntry(chatKey, entry);
-                        }
-                        hasCommittedBatch = true;
+            const changed = await compressSemanticTypesIfNeeded(context, workingStore, settings, {
+                typeIds: values.selectedTypeIds,
+                force: values.mode === 'force' || values.mode === 'flat',
+                flatten: values.mode === 'flat',
+                maxRoundsPerType: values.maxRoundsPerType,
+                maxSeq,
+                compressionStats,
+                abortSignal: compressionAbortController.signal,
+                onRoundApplied: ({ roundSeqTo }) => {
+                    completedRounds += 1;
+                    const candidate = Number(roundSeqTo || 0);
+                    if (Number.isFinite(candidate) && candidate > highestRoundSeqTo) {
+                        highestRoundSeqTo = candidate;
                     }
-                    await commitMemoryStoreReplaceByChatKey(
-                        context,
-                        chatKey,
-                        workingStore,
-                        endSeq,
-                        { syncPersistentProjection: true, floor: seqToFloor(context, endSeq) },
-                    );
-                },
-                onCompressionApplied: async ({ batchEndSeq }) => {
-                    await commitMemoryStoreReplaceByChatKey(
-                        context,
-                        chatKey,
-                        workingStore,
-                        batchEndSeq,
-                        { syncPersistentProjection: true, floor: seqToFloor(context, batchEndSeq) },
-                    );
                 },
             });
-            const debug = workingStore.lastExtractionDebug || {};
-            if (!extracted && Number(debug.latestSeq || 0) >= startSeq && String(debug.reason || '') !== 'no_graph_changes') {
-                throw new Error('Memory extraction returned no graph updates. Existing graph preserved.');
-            }
-            const finalSeq = Number(latestSeq || debug.latestSeq || 0);
-            const persistResult = await commitMemoryStoreReplaceByChatKey(
-                context,
-                chatKey,
-                workingStore,
-                finalSeq,
-                { syncPersistentProjection: true, floor: seqToFloor(context, finalSeq) },
-            );
-            const persistedStore = persistResult.store;
-            const committedDebug = persistedStore?.lastExtractionDebug || debug;
-            refreshUiStats();
-            notifySuccess(i18nFormat('Memory graph rebuilt for recent ${0} assistant turn(s).', recentTurns));
-            updateUiStatus(i18nFormat('Rebuilt recent memory graph range: seq ${0}-${1}.', startSeq, Number(committedDebug.latestSeq || latestSeq)));
-        } catch (error) {
-            if (isAbortError(error, rebuildAbortController.signal)) {
+            if (compressionAbortController.signal.aborted) {
                 updateUiStatus(i18n('Memory graph update cancelled by user.'));
                 refreshUiStats();
                 return;
             }
-            console.warn(`[${MODULE_NAME}] Recent rebuild failed`, error);
-            notifyError(i18nFormat('Recall injection failed (${0}): ${1}', 'rebuild_recent', String(error?.message || error)));
-            } finally {
-                if (activeExtractionAbortController === rebuildAbortController) {
-                    activeExtractionAbortController = null;
-                }
-                clearRuntimeInfoToast('extraction');
-            }
-            });
-
-    root.find('#luker_rpg_memory_manual_compress').off('click').on('click', async function () {
-        await openManualCompressionPopup(context, getEffectiveSettings(context, settings));
-    });
-
-    root.find('#luker_rpg_memory_reset').off('click').on('click', async function () {
-        const confirm = await context.callGenericPopup(
-            i18n('Reset current chat memory graph? This cannot be undone.'),
-            context.POPUP_TYPE.CONFIRM,
-            '',
-            { okButton: i18n('Reset'), cancelButton: i18n('Cancel') },
-        );
-        if (confirm !== context.POPUP_RESULT.AFFIRMATIVE) {
-            return;
-        }
-        await stopMemoryRuntimeWork();
-        const chatKey = getChatKey(context);
-        const target = memoryStoreTargets.get(chatKey) || buildMemoryTargetFromContext(context);
-        if (target) {
-            memoryStoreTargets.set(chatKey, target);
-        }
-        memoryStoreCache.set(chatKey, createEmptyStore());
-        clearCachedMeta(chatKey);
-        clearRollbackHistory(chatKey);
-        let resetResult = { ok: true, partial: {} };
-        if (target) {
-            resetResult = await deleteMemoryStoreByTarget(context, target);
-        }
-        await clearAllMemoryLorebookProjection(context, settings);
-        try {
-            const vectorConfig = getVectorConfigFromSettings(settings);
-            if (vectorConfig) {
-                await purgeVectorCollection(buildCollectionId(chatKey));
-            }
-        } catch (vectorError) {
-            console.warn(`[${MODULE_NAME}] Failed to purge vector collection on reset`, vectorError);
-        }
-        refreshUiStats();
-        if (resetResult.ok) {
-            notifySuccess(i18n('Current chat memory graph reset.'));
-        } else {
-            const stages = Object.entries(resetResult.partial).map(([k, v]) => `${k}=${v}`).join(', ');
-            notifyError(i18nFormat('Memory graph reset incomplete: ${0}', stages));
-        }
-        updateUiStatus(i18n('Reset memory graph for current chat.'));
-    });
-
-    root.find('#luker_rpg_memory_recompute_vectors').off('click').on('click', async function () {
-        await openVectorRecomputePopup(context, getEffectiveSettings(context, settings));
-    });
-
-    const importFileInput = root.find('#luker_rpg_memory_import_file');
-
-    root.find('#luker_rpg_memory_export').off('click').on('click', async function () {
-        await ensureMemoryStoreLoaded(context);
-        const store = getMemoryStore(context);
-        if (!store) {
-            notifyError(i18n('No active chat selected.'));
-            return;
-        }
-        const fileName = getMemoryGraphExportFileNameForContext(context);
-        download(JSON.stringify(store, null, 2), fileName, 'application/json');
-        notifySuccess(i18n('Memory graph exported for current chat.'));
-        updateUiStatus(i18nFormat('Downloaded memory graph file: ${0}', fileName));
-    });
-
-    root.find('#luker_rpg_memory_import').off('click').on('click', function () {
-        if (!importFileInput.length) {
-            notifyError(i18n('Memory graph import failed.'));
-            return;
-        }
-        importFileInput.val('');
-        importFileInput.trigger('click');
-    });
-
-    importFileInput.off('change').on('change', async function () {
-        const file = this.files?.[0];
-        this.value = '';
-        if (!file) {
-            return;
-        }
-        await stopMemoryRuntimeWork();
-        await ensureMemoryStoreLoaded(context);
-        const store = getMemoryStore(context);
-        if (!store) {
-            notifyError(i18n('No active chat selected.'));
-            return;
-        }
-        const importToast = toastr.info(i18n('Importing memory graph…'), '', {
-            timeOut: 0,
-            extendedTimeOut: 0,
-            tapToDismiss: false,
-        });
-        try {
-            await new Promise(resolve => setTimeout(resolve, 0));
-            const parsed = JSON.parse(await getFileText(file));
-            await new Promise(resolve => setTimeout(resolve, 0));
-            const imported = await importMemoryGraphStore(context, parsed);
-            if (!imported) {
+            if (!changed) {
+                notifySuccess(i18n('Manual compression made no changes.'));
                 return;
             }
-            notifySuccess(i18n('Memory graph imported for current chat.'));
-            if (imported.importMode === 'restore') {
-                updateUiStatus(i18nFormat('Imported memory graph and restored exported floor ${0}.', imported.bindFloor));
-            } else if (imported.importMode === 'bind_latest') {
-                updateUiStatus(i18nFormat('Imported memory graph and bound it to latest assistant floor ${0}.', imported.bindFloor));
-            } else {
-                updateUiStatus(i18nFormat('Imported memory graph and bound it to assistant floor ${0}.', imported.bindFloor));
-            }
+            await commitMemoryStoreDiffByChatKey(
+                context,
+                getChatKey(context),
+                beforeStore,
+                workingStore,
+                highestRoundSeqTo,
+                { syncPersistentProjection: true, floor: seqToFloor(context, highestRoundSeqTo) },
+            );
+            const afterNodes = Object.values(workingStore.nodes || {});
+            const afterNodeCount = afterNodes.length;
+            const afterArchivedCount = afterNodes.filter(node => Boolean(node?.archived)).length;
+            const createdDelta = Math.max(0, afterNodeCount - beforeNodeCount);
+            const archivedDelta = Math.max(0, afterArchivedCount - beforeArchivedCount);
+            refreshUiStats();
+            const summary = i18nFormat('Manual compression completed. Created=${0}, archived=${1}', createdDelta, archivedDelta);
+            notifySuccess(summary);
+            notifyEventCompressionIfAny(compressionStats);
+            updateUiStatus(summary);
         } catch (error) {
-            notifyError(i18nFormat('Import failed: ${0}', error?.message || error));
-            updateUiStatus(i18n('Memory graph import failed.'));
-        } finally {
-            if (importToast) {
-                toastr.clear(importToast);
+            if (isAbortError(error, compressionAbortController.signal)) {
+                updateUiStatus(i18n('Memory graph update cancelled by user.'));
+                refreshUiStats();
+                return;
             }
+            if (completedRounds > 0) {
+                try {
+                    await commitMemoryStoreDiffByChatKey(
+                        context,
+                        getChatKey(context),
+                        beforeStore,
+                        workingStore,
+                        highestRoundSeqTo,
+                        { syncPersistentProjection: true, floor: seqToFloor(context, highestRoundSeqTo) },
+                    );
+                } catch (commitError) {
+                    console.error(`[${MODULE_NAME}] Failed to commit partial manual compression rounds`, commitError);
+                    notifyError(i18nFormat('Failed to save completed compression rounds: ${0}', String(commitError?.message || commitError)));
+                }
+            }
+            refreshUiStats();
+            console.warn(`[${MODULE_NAME}] Manual compression failed`, error);
+            notifyError(i18nFormat('Memory graph operation failed (${0}): ${1}', 'compress', String(error?.message || error)));
+        } finally {
+            if (activeExtractionAbortController === compressionAbortController) {
+                activeExtractionAbortController = null;
+            }
+            clearRuntimeInfoToast('extraction');
         }
     });
 }
 
+export function getRawGraphJson(context) {
+    const store = getMemoryStore(context);
+    return store ? JSON.stringify(store, null, 2) : '';
+}
+
+/** Replaces the current chat's graph with edited JSON. Throws on invalid JSON. */
+export async function applyRawGraphJson(context, raw, base) {
+    const chatKey = getChatKey(context);
+    function validate() {
+        if (base && (base.chatKey !== getChatKey(getContext()) || getRawGraphJson(context) !== base.text)) {
+            throw new Error(i18n('The memory graph changed. Reopen the editor before applying changes.'));
+        }
+    }
+    validate();
+    const parsed = JSON.parse(raw);
+    const migrated = normalizeStoreForRuntime(parsed);
+    updateStoreSourceState(migrated, context);
+    const migratedSeq = getStoreCoveredSeqTo(migrated);
+    const applyResult = await commitMemoryStoreReplaceByChatKey(
+        context,
+        chatKey,
+        migrated,
+        migratedSeq,
+        { floor: seqToFloor(context, migratedSeq), validate },
+    );
+    if (applyResult && applyResult.skipped) {
+        notifyError(i18nFormat('Failed to apply graph JSON: ${0}', applyResult.hint || applyResult.reason || i18n('reason unknown')));
+        return false;
+    }
+    clearRollbackHistory(chatKey);
+    await persistMemoryStoreByChatKey(context, chatKey, migrated, { syncPersistentProjection: true });
+    refreshUiStats();
+    try { await syncGraphVectorsAfterMutation(context, chatKey, migrated); } catch (err) {
+        notifyError(i18nFormat('Vector recompute failed: ${0}', err?.message || err));
+    }
+    emitStoreCommit(chatKey);
+    updateUiStatus(i18n('Applied raw graph JSON edit.'));
+    notifySuccess(i18n('Memory graph JSON updated.'));
+    return true;
+}
+
 function ensureUi() {
+    if (typeof jQuery !== 'function' || typeof document === 'undefined') {
+        return;
+    }
     const host = jQuery('#extensions_settings2');
-    if (!host.length) {
+    if (!host.length || jQuery(`#${UI_BLOCK_ID}`).length) {
         return;
     }
-
-    ensureStyles();
-
-    if (jQuery(`#${UI_BLOCK_ID}`).length) {
-        bindUi();
-        return;
-    }
-
-    const html = buildMemoryGraphSettingsHtml({
-        escapeHtml,
-        extension_prompt_roles,
-        i18n,
-        UI_BLOCK_ID,
-        world_info_position,
-    });
-
-    host.append(html);
-    bindUi();
+    const block = jQuery(`<div id="${UI_BLOCK_ID}" class="extension_settings">`)
+        .append(
+            jQuery('<div class="inline-drawer">').append(
+                jQuery('<div class="inline-drawer-toggle inline-drawer-header">').append(
+                    jQuery('<b>').text(i18n('Memory')),
+                    jQuery('<div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>'),
+                ),
+                jQuery('<div class="inline-drawer-content">').append(
+                    jQuery('<p class="opacity70p">').text(i18n('Memory graph settings, visualization, and schema tools are located in Workbench.')),
+                    jQuery('<button type="button" class="menu_button">')
+                        .text(i18n('Open in Workbench'))
+                        .on('click', () => {
+                            void getContext()?.workbench?.open?.({ ws: 'memory' });
+                        }),
+                ),
+            ),
+        );
+    host.append(block);
 }
 
 /**
@@ -15866,10 +10151,17 @@ async function applyMutationInvalidationImpl(fromSeq = null, { scheduleReplay = 
     //
     //   noop:                fromSeq > scope.latestSeq — pass hasn't
     //                        reached the affected region, let it run.
-    //   shrink:              committed < fromSeq <= latestSeq — the
-    //                        not-yet-committed tail is now stale; lower
-    //                        latestSeq so the loop winds down at
-    //                        fromSeq - 1 on its next batch check.
+    //   shrink:              the mutation lands in a tail batch that has
+    //                        not been dispatched yet; lower latestSeq so
+    //                        the loop winds down at fromSeq - 1 on its
+    //                        next batch check.
+    //   abort_in_flight_batch:
+    //                        fromSeq sits inside the batch currently being
+    //                        processed. Its prompt was built from the
+    //                        launch-time frames snapshot, so the stale
+    //                        batch cannot be salvaged by lowering the
+    //                        bound — abort and let the post-regeneration
+    //                        schedule re-extract the new content.
     //   abort_committed_hit: fromSeq <= committed — already-committed
     //                        work covers the affected region; abort and
     //                        let the store refresh below re-materialize
@@ -15878,22 +10170,15 @@ async function applyMutationInvalidationImpl(fromSeq = null, { scheduleReplay = 
     //                        preserves the pre-refactor behaviour.
     if (activeExtractionAbortController && !activeExtractionAbortController.signal.aborted) {
         const scope = activeExtractionScope;
-        let decision;
-        if (normalizedFromSeq === null || !scope) {
-            decision = 'abort_no_metadata';
-        } else if (normalizedFromSeq <= scope.committedSeq) {
-            decision = 'abort_committed_hit';
-        } else if (normalizedFromSeq <= scope.latestSeq) {
-            decision = 'shrink';
-        } else {
-            decision = 'noop';
-        }
-        if (decision === 'abort_no_metadata' || decision === 'abort_committed_hit') {
+        const decision = classifyExtractionMutation(scope, normalizedFromSeq);
+        if (decision === 'abort_no_metadata'
+            || decision === 'abort_committed_hit'
+            || decision === 'abort_in_flight_batch') {
             if (isCurrentChat) {
                 clearRuntimeInfoToast('extraction');
             }
             activeExtractionAbortController.abort();
-        } else if (decision === 'shrink') {
+        } else if (decision === 'shrink' && scope) {
             scope.latestSeq = normalizedFromSeq - 1;
             // Keep the toast — the pass is winding down, not being killed.
         }
@@ -16048,6 +10333,11 @@ async function drainAndSyncPersistentForCurrentChat() {
         }
         return;
     }
+    // Recall focus is a per-generation artifact. Clear it before the scan so
+    // a missed or still-running GENERATION_ENDED cleanup can never leak the
+    // previous turn's recall candidates into this prompt. Persistent
+    // injection is a separate managed entry and stays untouched.
+    await clearRuntimeLorebookProjection(ctx, settings);
     const store = await ensureStoreSyncedWithChat(ctx);
     if (!store) return;
     try {
@@ -16108,6 +10398,11 @@ export function _getRecallRuntimeStateForTest() {
         pendingMutationInvalidation,
     };
 }
+export function _getLatestRecallSnapshotForTest() {
+    return latestRecallSnapshot
+        ? structuredClone(latestRecallSnapshot)
+        : null;
+}
 export function _resetRecallRuntimeStateForTest(seed = {}) {
     activeRecallRunToken = Number.isFinite(Number(seed.activeRecallRunToken))
         ? Number(seed.activeRecallRunToken)
@@ -16126,10 +10421,38 @@ export function _setPersistentDrainHookForTest(hook) {
     __testPersistentDrainHook = (typeof hook === 'function') ? hook : null;
 }
 export { buildRoleSplitChatMessages as _buildRoleSplitChatMessagesForTest };
+export { runScheduledExtractionPass as _runScheduledExtractionPassForTest };
+export { isRollupNode as _isRollupNodeForTest };
+export { summarizeRollupWithLLM as _summarizeRollupWithLLMForTest };
+export { buildCompressionRuleMatcher as _buildCompressionRuleMatcherForTest };
+export { runCompressionLoop as _runCompressionLoopForTest };
+export { runExtractionForStore as _runExtractionForStoreForTest };
+export { buildGraphNodeRow as _buildGraphNodeRowForTest };
+export { buildFocusTablesText as _buildFocusTablesTextForTest };
 
-jQuery(() => {
+async function initializeCharacterPromptDefaults(context) {
+    try {
+        const avatar = getCurrentAvatar(context);
+        const override = avatar ? getCharacterAdvancedOverrideByAvatar(context, avatar) : null;
+        if (!override) return;
+        const migratedPrompts = migrateAdvancedPromptSettings(override, { sparse: true });
+        const migratedWorldInfo = migrateLegacyWorldInfoToggle(override);
+        if (!migratedPrompts && !migratedWorldInfo) return;
+        const patch = migratedWorldInfo
+            ? { set: override, unset: ['includeWorldInfoWithPreset'] }
+            : { set: override };
+        await persistCharacterAdvancedOverridePatch(context, avatar, patch, { requireSaved: true });
+    } catch (error) {
+        console.error(`[${MODULE_NAME}] Character prompt initialization failed`, error);
+        toastr.error(String(error?.message || error), i18n('Failed to initialize character prompt defaults.'));
+    }
+}
+
+jQuery(async () => {
     const context = getContext();
-    registerLocaleData();
+    import('./lens/index.js')
+        .then(({ initMemoryLens }) => initMemoryLens())
+        .catch(err => console.error(`[${MODULE_NAME}] Failed to start Memory Lens`, err));
     ensureSettings();
     configureCharacterOverrides({
         MODULE_NAME,
@@ -16138,11 +10461,13 @@ jQuery(() => {
         normalizeAdvancedSettings,
         getSettings,
     });
+    await initializeCharacterPromptDefaults(context);
     registerMemoryGraphCardBindingSlot(getContext());
-    generationVisibleHistoryRegexProvider = registerManagedRegexProvider(GENERATION_VISIBLE_HISTORY_REGEX_PROVIDER_ID);
+    generationVisibleHistoryRegexProvider = getContext().regex.registerManagedRegexProvider(GENERATION_VISIBLE_HISTORY_REGEX_PROVIDER_ID);
     syncGenerationVisibleHistoryRuntimeRegexScripts();
     saveSettingsDebounced();
     ensureUi();
+    void ensureMemoryStoreLoaded(context).catch(() => {});
     void syncPersistentProjectionForCurrentChat();
     // memory-graph publishes its 15 read/write tools into the
     // orchestrator's Layer-2 registry so any of the four orchestration
@@ -16161,8 +10486,15 @@ jQuery(() => {
     // early on every chat switch; (b) run an explicit migration for the
     // initial chat before mounting the singleton.
     context.eventSource.on(context.eventTypes.CHAT_CHANGED, async () => {
+        if (activeExtractionAbortController && !activeExtractionAbortController.signal.aborted) {
+            activeExtractionAbortController.abort();
+        }
+        if (activeVectorAbortController && !activeVectorAbortController.signal.aborted) {
+            activeVectorAbortController.abort();
+        }
+        await initializeCharacterPromptDefaults(getContext());
         latestRecallSnapshot = null;
-        ensureUi();
+        void ensureMemoryStoreLoaded(getContext()).catch(() => {});
         const runtimeContext = getContext();
         const newTarget = buildMemoryTargetFromContext(runtimeContext);
         const newChatKey = getChatKey(runtimeContext);
@@ -16285,22 +10617,6 @@ jQuery(() => {
             const fromSeq = findAffectedAssistantSeqFromMessageIndex(getContext(), messageId);
             scheduleMutationInvalidation(fromSeq, 'refresh');
         });
-    }
-    if (context.eventTypes.PRESET_CHANGED) {
-        context.eventSource.on(context.eventTypes.PRESET_CHANGED, (event) => {
-            if (String(event?.apiId || '') === 'openai') {
-                ensureUi();
-            }
-        });
-    }
-    const connectionProfileEvents = [
-        context.eventTypes.CONNECTION_PROFILE_LOADED,
-        context.eventTypes.CONNECTION_PROFILE_CREATED,
-        context.eventTypes.CONNECTION_PROFILE_DELETED,
-        context.eventTypes.CONNECTION_PROFILE_UPDATED,
-    ].filter(Boolean);
-    for (const eventName of connectionProfileEvents) {
-        context.eventSource.on(eventName, () => ensureUi());
     }
     context.eventSource.on(context.eventTypes.CHAT_CHANGED, async () => {
         // The pre-fs-mount CHAT_CHANGED handler at the top of jQuery init

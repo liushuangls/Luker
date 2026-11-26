@@ -1,41 +1,51 @@
 // A deletes a file, B edits the same file.
-// Conflict UI shows the delete-vs-edit shape; user picks Local (B's
-// edit survives); the file remains on both sides.
+// The Sync issues page lists the file; B picks its own edit, which survives
+// on both sides.
 
-import { test, expect } from '@playwright/test';
+import { test, expect } from '../../harness/playwright.js';
 import fs from 'node:fs';
 import path from 'node:path';
+import git from 'isomorphic-git';
 
-import { startServer, tearDownServer } from '../_lib/server.js';
-import { markOnboarded } from '../_lib/fixtures.js';
+import { startServer } from '../../harness/server.js';
 import { awaitMainUI } from '../_lib/page.js';
 import {
     openLanSyncPanel,
     generatePairingLink,
     acceptPairingLink,
-    resolveAllConflictsAs,
     clickSyncNow,
-    listConflictKinds,
-    applyConflictResolutions,
+    waitForBackgroundSync,
+    waitForSyncPopup,
+    listPopupConflicts,
+    conflictSideFromShadow,
+    chooseConflictVersion,
+    applyConflictChoices,
+    readUserFile,
+    userRootOf,
+    backendIdOf,
 } from '../_lib/sync.js';
 
 let A, B;
 
-test.beforeAll(async () => {
-    A = await startServer({
+const sharedBook = content => JSON.stringify({
+    entries: { 0: { uid: 0, displayIndex: 0, comment: 'Doomed', content, key: ['doomed'], keysecondary: [] } },
+});
+const sharedContent = file => Object.values(JSON.parse(file).entries)[0].content;
+
+test.beforeAll(async ({ workerResources }, testInfo) => {
+    const scope = await workerResources.scenario(testInfo.file);
+    A = await startServer({ scope,
         batchKey: 'sync',
         scenarioId: 'delvs-A',
     });
-    B = await startServer({
+    B = await startServer({ scope,
         batchKey: 'sync',
         scenarioId: 'delvs-B',
     });
-    markOnboarded({ dataRoot: A.dataRoot });
-    markOnboarded({ dataRoot: B.dataRoot });
 
-    // Pre-seed both sides with the same file so pairing puts it in the
+    // Pre-seed both sides with the same world book so pairing puts it in the
     // shared history before A deletes / B edits it.
-    const initial = JSON.stringify({ name: 'doomed', notes: 'pre-pair' });
+    const initial = sharedBook('pre-pair');
     const aWorlds = path.join(A.dataRoot, 'default-user', 'worlds');
     const bWorlds = path.join(B.dataRoot, 'default-user', 'worlds');
     fs.mkdirSync(aWorlds, { recursive: true });
@@ -44,13 +54,10 @@ test.beforeAll(async () => {
     fs.writeFileSync(path.join(bWorlds, 'doomed.json'), initial);
 });
 
-test.afterAll(async () => {
-    await tearDownServer(A);
-    await tearDownServer(B);
-});
+
 
 test.describe('LAN Sync — delete vs edit conflict', () => {
-    test('A deletes, B edits → conflict shape correct → B picks Local → file kept on both sides', async ({ browser }) => {
+    test('A deletes, B edits → Sync issues page → B picks its edit → file kept on both sides', async ({ browser }) => {
         const ctxA = await browser.newContext();
         const ctxB = await browser.newContext();
         const pageA = await ctxA.newPage();
@@ -60,19 +67,21 @@ test.describe('LAN Sync — delete vs edit conflict', () => {
         await awaitMainUI(pageB, B.baseURL);
 
         // Pair on the seed-identical state.
+        const pairedSince = Date.now();
         await openLanSyncPanel(pageA);
         const link = await generatePairingLink(pageA, {
             label: 'B device',
             categories: ['worlds'],
         });
         await openLanSyncPanel(pageB);
-        const pairOutcome = await acceptPairingLink(pageB, link, {
+        expect(await acceptPairingLink(pageB, link, {
             categories: ['worlds'],
             localLabel: 'A device',
-        });
-        if (pairOutcome === 'warning') {
-            await resolveAllConflictsAs(pageB, 'theirs');
-        }
+        })).toBe('success');
+        // A syncs in the background on B's notify; edits made during that
+        // run would race it.
+        await waitForBackgroundSync(pageA, { since: pairedSince });
+        await waitForBackgroundSync(pageB, { since: pairedSince });
 
         // A deletes the file.
         fs.unlinkSync(path.join(A.dataRoot, 'default-user', 'worlds', 'doomed.json'));
@@ -80,44 +89,36 @@ test.describe('LAN Sync — delete vs edit conflict', () => {
         // B edits the file (different content from the pre-pair snapshot).
         fs.writeFileSync(
             path.join(B.dataRoot, 'default-user', 'worlds', 'doomed.json'),
-            JSON.stringify({ name: 'doomed', notes: 'B-saved-it' }),
+            sharedBook('B-saved-it'),
         );
 
-        // B syncs. The conflict from B's perspective is:
-        //   - ours (B): file edited
-        //   - theirs (A): file deleted
-        // → kind = 'deleteByTheirs' (the other side deleted what we
-        // edited).
+        // B syncs: one side edited what the other deleted.
         const syncOutcome = await clickSyncNow(pageB, 'A device');
         expect(syncOutcome).toBe('warning');
 
-        const kinds = await listConflictKinds(pageB);
-        expect(kinds['worlds/doomed.json']).toBe('deleteByTheirs');
-
-        // B picks Local — keep B's edit, override A's delete.
-        const resolveOutcome = await applyConflictResolutions(pageB, {
-            'worlds/doomed.json': 'ours',
+        await waitForSyncPopup(pageB);
+        expect(await listPopupConflicts(pageB)).toEqual([{ path: 'worlds/doomed.json', stale: false }]);
+        // The merge decides which device is `ours`, so find B's version by its content.
+        const bChoice = await conflictSideFromShadow(B, pageB, 'worlds/doomed.json', 'B-saved-it');
+        const pending = await pageB.evaluate(async () => {
+            const status = await (await fetch('/api/sync/v1/status')).json();
+            return status.conflicts.find(conflict => conflict.path === 'worlds/doomed.json');
         });
-        expect(resolveOutcome).toBe('success');
-
-        // B's live file holds B's edit.
-        const onB = JSON.parse(fs.readFileSync(
-            path.join(B.dataRoot, 'default-user', 'worlds', 'doomed.json'),
-            'utf8',
-        ));
-        expect(onB.notes).toBe('B-saved-it');
-
-        // A's live file gets restored to B's edit via the responder
-        // reconcile — A's delete was overridden by B's pick.
-        await expect.poll(
-            () => fs.existsSync(path.join(A.dataRoot, 'default-user', 'worlds', 'doomed.json')),
-            { timeout: 10_000 },
-        ).toBe(true);
-        const onA = JSON.parse(fs.readFileSync(
-            path.join(A.dataRoot, 'default-user', 'worlds', 'doomed.json'),
-            'utf8',
-        ));
-        expect(onA.notes).toBe('B-saved-it');
+        const gitdir = path.join(userRootOf(B), '.sync', backendIdOf(B), 'repo.git');
+        const blob = await git.readBlob({ fs, gitdir, oid: pending[bChoice] });
+        const object = path.join(gitdir, 'objects', blob.oid.slice(0, 2), blob.oid.slice(2));
+        const original = fs.readFileSync(object);
+        try {
+            fs.writeFileSync(object, 'corrupt shadow object');
+            await expect(conflictSideFromShadow(B, pageB, 'worlds/doomed.json', 'B-saved-it')).rejects.toThrow(/Cannot read conflict shadow.*worlds\/doomed\.json/);
+        } finally {
+            fs.writeFileSync(object, original);
+        }
+        await chooseConflictVersion(pageB, 'worlds/doomed.json', bChoice);
+        expect(await applyConflictChoices(pageB)).toBe('success');
+        expect(sharedContent(readUserFile(B, 'worlds/doomed.json'))).toBe('B-saved-it');
+        // B pushes the resolution and A applies it from the notify-driven run.
+        await expect.poll(() => { try { return sharedContent(readUserFile(A, 'worlds/doomed.json')); } catch { return null; } }, { timeout: 30_000 }).toBe('B-saved-it');
 
         await ctxA.close();
         await ctxB.close();

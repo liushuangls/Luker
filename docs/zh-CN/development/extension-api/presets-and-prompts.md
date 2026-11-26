@@ -71,7 +71,7 @@ presets.resolve(
 所有方法均接受 `options.target`（`PresetRef`）和 `options.collection` 做跨预设读写；两者默认指向当前选中的预设。
 
 ::: warning 行为变更（2026-06-28）
-预设状态的读写 API（`get`、`getBatch`、`update`、`patch`、`delete`、`deleteAll`）在 HTTP 失败时不再抛出异常，改为返回 `{ok, ...}` envelope（与聊天状态一致）。如果你的插件原本写了 `try { await ctx.presets.state.get(...) } catch (e) { ... }`，请改用 `if (!result.ok) { ... }`。
+预设状态的读写 API（`get`、`getBatch`、`update`、`patch`、`delete`、`deleteAll`）在 HTTP 失败时不再抛出异常，改为返回 `{ok, ...}` 结果对象（与聊天状态一致）。如果你的插件原本写了 `try { await ctx.presets.state.get(...) } catch (e) { ... }`，请改用 `if (!result.ok) { ... }`。
 :::
 
 #### presets.state.get
@@ -199,6 +199,10 @@ presets.state.deleteAll(target?: PresetRef | string | null): Promise<
 
 ## 提示词与世界书组装
 
+普通插件 LLM 请求应优先使用 [`generateTask`](/zh-CN/development/extension-api/generation)。它在一次调用中完成连接配置解析、世界书激活、提示词组装、请求分发和响应归一化。
+
+下面的 API 是底层原语。仅在需要拿到组装后的提示词但不发送，或通过 `generateTask` 不支持的传输方式发送时使用。
+
 ### buildPresetAwarePromptMessages
 
 ```ts
@@ -271,13 +275,18 @@ const response = await sendOpenAIRequest('quiet', promptMessages, signal, {
 
 ::: tip 关于后处理钩子（postActivationHook）
 `resolveWorldInfoForMessages` 的 `postActivationHook` 参数允许你在世界书激活后、注入前对条目进行任意修改——包括修改内容、调整注入位置和深度、甚至增删条目。hook 接收归一化后的完整世界书 payload 并返回修改后的版本。例如记忆图插件利用此钩子将 depth 类型的世界书条目重写到 after 位置，避免插入到聊天深度中干扰插件自己的指令。
+
+`generateTask` 接受同一个钩子，并在内部解析世界书时执行。手动组装提示词时仍可使用下面的原语。
 :::
 
 ### resolveWorldInfoForMessages
 
 ```ts
 resolveWorldInfoForMessages(
-  messages: Array<{ role: string, content: string }>,
+  messages: Array<
+    | { role: string, content: string }
+    | { mes: string, is_user?: boolean, is_system?: boolean, name?: string }
+  >,
   options?: {
     type?: string,
     fallbackToCurrentChat?: boolean,
@@ -292,7 +301,7 @@ resolveWorldInfoForMessages(
 
 | 参数 | 说明 |
 |------|------|
-| `messages` | 用于触发世界书关键词匹配的消息列表 |
+| `messages` | 用于触发世界书关键词匹配的消息列表。接受 `{ role, content }` 或 SillyTavern 聊天记录 `{ mes, is_user, is_system, name }` |
 | `options.type` | 激活类型（如 `'quiet'` 表示静默扫描，不影响主对话） |
 | `options.fallbackToCurrentChat` | 如果 messages 为空，是否回退到当前聊天消息 |
 | `options.postActivationHook` | 激活后的钩子函数，接收完整的世界书 payload，可以修改条目的内容、位置、深度，或增删条目 |
@@ -306,9 +315,25 @@ resolveWorldInfoForMessages(
 - 在不影响主对话的情况下进行世界书激活模拟
 :::
 
-### 推荐的独立 LLM 调用模式
+### 独立 LLM 调用
 
-当插件需要进行独立的 LLM 调用（如弹窗中的 AI 辅助功能）时，推荐以下模式：
+插件弹窗或后台任务调用 `generateTask`，传入任务消息并选择世界书激活方式：
+
+```js
+const context = Luker.getContext();
+
+const result = await context.generateTask({
+  taskMessages: myCustomMessages,
+  worldInfoSource: 'chat',
+  includeCharacterCard: true,
+});
+```
+
+`worldInfoSource: 'chat'` 从当前聊天记录激活世界书。任务消息本身应参与匹配时用 `'task'`；显式提供扫描来源时用 `'custom'` 并传 `customWorldInfoMessages`。完整参数见[生成请求](/zh-CN/development/extension-api/generation)。
+
+#### 手动组装（高级）
+
+需要拿到组装后的提示词但不发送、需要检查或修改组装后的提示词，或需要 `generateTask` 不支持的传输方式时，使用底层原语：
 
 ```js
 import { sendOpenAIRequest } from '../../../openai.js';
@@ -332,11 +357,11 @@ const result = await sendOpenAIRequest('quiet', requestMessages, signal, {
 });
 ```
 
-如果不需要角色卡和世界书，可以跳过步骤 1-2，直接传 messages 给 `sendOpenAIRequest`。`sendOpenAIRequest` 详见 [生成请求](/zh-CN/development/extension-api/generation)。
+如果不需要角色卡和世界书，可以直接把 messages 传给 `sendOpenAIRequest`。`sendOpenAIRequest` 详见 [生成请求](/zh-CN/development/extension-api/generation)。
 
-## Prompt 信封检视
+## 提示词结构检视
 
-对于诊断 UI 和「预览将要发送的内容」类工具，插件可以读取已组装好的 prompt 信封和 layout，而不必真的发起请求。
+对于诊断 UI 和「预览将要发送的内容」类工具，插件可以读取已组装好的提示词结构和 layout，而不必真的发起请求。
 
 ### getActivePromptPresetEnvelope
 
@@ -378,7 +403,7 @@ getActivePromptLayout(options?: object): PromptLayoutEntry[]
 formatPromptPresetEnvelope(envelope?: object, options?: { label?: string }): string
 ```
 
-把信封格式化为 `[[LABEL]]\n<json>` 形式，便于嵌入另一段 prompt（例如委托给一个需要推理用户 prompt 配置的 meta-LLM）。未提供时默认使用当前信封。
+把提示词结构格式化为 `[[LABEL]]\n<json>` 形式，便于嵌入另一段 prompt（例如委托给一个需要推理用户 prompt 配置的 meta-LLM）。未提供时默认使用当前提示词结构。
 
 ```js
 const ctx = Luker.getContext();

@@ -50,7 +50,7 @@ router.post('/something', async function (req, res) {
 | `SettingsRepo` | `settings` | `<root>/settings.json` |
 | `PresetRepo` | `preset` | `<apiFolder>/<name>.json` (apiId → folder map) |
 | `WorldInfoRepo` | `world` | `<worlds>/<name>.json` with tolerant filename lookup |
-| `NamedDocRepo` | `named-doc` | `<themes\|movingUI\|quickreplies>/<name>.json` (one Repo, three buckets) |
+| `NamedDocRepo` | `named-doc` | `<themes\|movingUI\|quickreplies\|states>/<name>.json` (one Repo, four buckets) |
 | `GroupRepo` | `group` | `<groups>/<id>.json`; `delete` cascades member chat JSONLs |
 | `StatsRepo` | `stats` | `<root>/stats.json` (compact JSON, internal IO only) |
 
@@ -63,12 +63,13 @@ router.post('/something', async function (req, res) {
 | `/api/presets` | `/save`, `/patch`, `/delete`, `/state/get`, `/state/get-batch`, `/state/patch`, `/state/delete`, `/state/delete-all`, `/state/rename` |
 | `/api/worldinfo` | `/list`, `/list-lite`, `/get`, `/get-batch`, `/delete`, `/import`, `/edit`, `/patch` |
 | `/api/themes`, `/api/moving-ui`, `/api/quick-replies` | `/save`, `/delete` |
+| `/api/state` | `/get`, `/get-batch`, `/set`, `/patch`, `/delete` |
 | `/api/groups` | `/all`, `/create`, `/edit`, `/delete` (also `getGroupsSnapshot` consumed by `/api/bootstrap`) |
 | `/api/stats` | internal IO only (`init`, `saveStatsToFile`); endpoints unchanged because they read/write the in-memory `STATS` Map |
 
 ### Still on direct `fs.*` access
 
-- **Chats**: `/recent` (in-memory cached index — keeps parity with SqliteEngine's indexed scan), `/meta`, `/meta/patch`, `/get-delta`, `/export`, `/import`, `/search`, `/group/*` (all `/api/chats/group/*` group-chat handlers).
+- **Chats**: `/recent` (in-memory cached index — keeps parity with SqliteEngine's indexed scan), `/meta`, `/meta/patch`, `/export`, `/import`, `/search`, `/group/*` (all `/api/chats/group/*` group-chat handlers).
 - **Settings snapshot endpoints**: `/get-snapshots`, `/load-snapshot`, `/make-snapshot`, `/restore-snapshot` — covered by the engine-level snapshot API once they migrate.
 - **Presets**: `/restore` (reads from `getDefaultPresets`/`getDefaultPresetFile` content-manager, not user data).
 - **Secrets, user accounts, admin settings, announcements**: `src/endpoints/secrets.js`, `src/endpoints/users-private.js`, `src/endpoints/users-admin.js`, `src/admin-settings.js`, `src/announcements.js`. Secrets has ~20 external callers (`readSecret(directories, ...)` across `src/additional-headers.js`, `src/endpoints/{azure,novelai,translate,...}.js`, `src/users.js`); migrating to the handle-based API is a separate per-caller pass. User accounts / admin settings / announcements live in `node-persist` (`<dataRoot>/_storage/`), not user files, and would need a `NodePersistEngine` to share the Engine contract.
@@ -96,10 +97,22 @@ router.post('/something', async function (req, res) {
 |---|---|
 | `SettingsRepo` | `get(handle)`, `save(handle, doc)`, `patch(handle, ops)` — `patch` throws `NotFoundError` when settings file missing |
 | `PresetRepo` | `get/save/delete/exists/patch(handle, apiId, name, ...)`, `getState/setState/deleteState/deleteAllStates/listStateNamespaces(... , namespace)`, `renameStates(... , oldName, newName)` |
-| `WorldInfoRepo` | `get/save/delete/exists/patch/list/resolveName(handle, name, ...)` — `save` and `patch` enforce `{entries: object}` invariant; `resolveName` performs tolerant lookup and returns the canonical name (without extension) for direct re-use with `get/save` |
-| `NamedDocRepo` | `save/delete(handle, bucket, name, {strict?})` — buckets: `themes`, `movingUI`, `quickReplies` |
+| `WorldInfoRepo` | `get/save/delete/getVersion/exists/patch/list/resolveName(handle, name, ...)` — `save` and `patch` enforce `{entries: object}` invariant; `save` returns the original write version; `resolveName` performs tolerant lookup and returns the canonical name (without extension) for direct re-use with `get/save` |
+| `NamedDocRepo` | `get/list/listWithDocs/save/patch/delete(handle, bucket, name, {strict?})` — buckets: `themes`, `movingUI`, `quickReplies`, `globalStates` |
 | `GroupRepo` | `get/save/delete/list/listWithChatStats(handle, ...)` — `delete` returns `{deleted, chatsDeleted}` and cascades member chat JSONLs (and their sidecars) via the chat handler |
 | `StatsRepo` | `get(handle)`, `save(handle, doc)` |
+
+## Conditional world cleanup
+
+`WorldInfoRepo.save` returns an opaque version from the actual write. `getVersion` validates that receipt; it must not establish ownership after intervening changes. `delete(handle, name, { expectedVersion, beforeDelete })` runs the adoption inspection inside an engine/user-scoped coordination queue and holds that scope through transaction completion. The actual resource deletion still checks its original version. `beforeDelete` can read persisted settings asynchronously. Conflicts throw `ConflictError` with `world_changed` or `world_in_use`.
+
+The existing character writer and SettingsRepo.save/patch use the same queue. Persisted character adoption includes PNG primary bindings and auxiliary `charLore[].extraBooks` in the active settings repository. A reference write queued behind a committed deletion rejects with `world_deleted` before mutation. A failed deletion releases waiting writes. Receipts exist only for overlapping operations, so ordinary unresolved-name payloads retain their existing storage behavior. Settings documents use `world_info_settings.world_info`; the existing reader also accepts the older top-level `world_info` shape. Coordination is in-process and provides ordering, not a cross-resource transaction.
+
+Filesystem versions include bytes and file identity. Validation and unlink have no asynchronous gap in the handler; this is not a cross-process filesystem lock. SQL writes rotate a nullable `worlds.revision`, and conditional deletion uses a revision predicate in the DELETE statement. Existing documents are unchanged. Legacy rows have no cleanup receipt until saved. SQL text dumps omit cleanup revisions, and SQLite restore clears them, so restoring data does not restore earlier cleanup ownership. Older SQLite schemas are validated against their declared schema before upgrading.
+
+`/api/worldinfo/edit` returns the write version in `X-World-Version`. `/api/characters/merge-attributes` returns `X-Character-Version` captured immediately after its file write. Optional `ifMatch` supplies that original character version and `{ world: { name, version } }` for cleanup restoration. Resource and adoption inspection run in the coordinated character writer; the character file is revalidated immediately before writing. Primary or auxiliary adoption refuses restoration. Conditional world deletion can still fail after restoration succeeds.
+
+Conditional deletion errors report observed `resourceState` as `present`, `missing` or `unknown`. A missing book does not become confirmed retention through a version conflict, and a lost successful response leaves deletion unconfirmed. Client caches remain valid observations of earlier reads, not proof of current resource presence. `/api/settings` returns a typed `world_deleted` refusal for an overtaken reference write; the settings client terminates that captured attempt without repeating a full payload.
 
 ## On-disk conventions (FsEngine)
 
@@ -112,7 +125,7 @@ router.post('/something', async function (req, res) {
 ## What FS mode does NOT provide
 
 - **Cross-resource transactions.** `withTransaction(fn)` on FsEngine runs `fn` sequentially; if a write inside the closure throws after earlier writes succeeded, the earlier writes are NOT rolled back. SqliteEngine provides true transactions.
-- **Concurrent-write linearization.** Chats use the integrity slug (409 → client retries) for safety, not file locks. Other resources have no OCC at all — concurrent writers to the same file race. FS mode introduces no `_journal/`, `_locks/`, or other files that would break vanilla SillyTavern compatibility.
+- **Concurrent-write linearization.** Chat integrity and conditional world deletion detect source conflicts; they do not provide general filesystem write locks. Other concurrent writers can race.
 
 ## Testing
 
@@ -186,7 +199,7 @@ One table per resource kind (`chats`, `chat_states`, `settings`, `presets`, `pre
 
 ## Dependencies and install gotchas
 
-- Native dep: `better-sqlite3`. Pulled in automatically by `npm install`.
+- Native dep: `better-sqlite3`. Dependency install scripts stay disabled, so run `npm run storage:install-sqlite` after `npm install` when the SQLite backend is needed. The Docker image and desktop start scripts run it during setup. Android leaves it opt-in: there is no prebuilt binary, so the SQLite backend requires a source build.
 - SQLite version requirement: ≥ 3.31 (for `STORED GENERATED COLUMN` support in the `chats` table). better-sqlite3 bundles a recent SQLite, so this is satisfied out of the box.
 - macOS install gotcha: Homebrew Python 3.14.6 ships a broken `pyexpat`, which makes node-gyp's setup crash before better-sqlite3 can build. Workaround: rerun the install with `npm rebuild better-sqlite3 --python=/usr/bin/python3` (system Python) or set `PYTHON=/usr/bin/python3` for the install command.
 
@@ -263,7 +276,7 @@ Reads `./config.yaml` from the CWD (so the script assumes you ran it from the re
 
 ### Admin panel UI
 
-`public/scripts/templates/admin.html` + `public/scripts/user.js`:
+`public/scripts/account-admin.js` + `public/scripts/user.js`:
 
 - "Storage Backend" tab in the admin panel.
 - Shows current mode, the read-only flag, and the last-migration timestamp returned by `/api/users/storage/status`.
@@ -321,7 +334,7 @@ In db modes (sqlite / mysql / postgres), the resources below live in the engine.
 | Presets (Kobold/OpenAI/NovelAI/textgen, instruct, context, sysprompt, reasoning) | `presets` | — |
 | Per-preset sidecar state | `preset_states` | — |
 | World info books | `worlds` | — |
-| Named docs (themes, moving UI, quick replies) | `named_docs` | — |
+| Named docs (themes, moving UI, quick replies, global states) | `named_docs` | — |
 | Group definitions | `groups_table` | — |
 | User-level chat stats | `stats` | — |
 | Character cards (PNG with embedded JSON) | — | `<root>/<handle>/characters/*.png` |

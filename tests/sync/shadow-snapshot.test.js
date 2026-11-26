@@ -69,6 +69,71 @@ describe('snapshotLiveToShadow', () => {
         expect(fs.existsSync(path.join(paths.workdir, 'worlds/lore.json'))).toBe(false);
     });
 
+    test('unions additional sources into the same commit (SQL-mode disk-backed categories)', async () => {
+        // Simulate the SQL-engine split: the materialized SQL-backed subset
+        // lives in a staging tree passed as the main source, while
+        // disk-backed categories (characters) live under the real user root
+        // and arrive via `additionalSources`.
+        const stagingRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'luker-sync-snap-staging-'));
+        try {
+            fs.mkdirSync(path.join(stagingRoot, 'worlds'), { recursive: true });
+            fs.writeFileSync(path.join(stagingRoot, 'worlds', 'lore.json'), '{"name":"Lore"}');
+            fs.writeFileSync(path.join(liveRoot, 'characters', 'char.png'), 'PNG');
+
+            const result = await snapshotLiveToShadow({
+                userRoot, peerId: 'p',
+                directories: fakeDirsAt(stagingRoot),
+                enabledCategoryIds: ['worlds'],
+                liveRoot: stagingRoot,
+                additionalSources: [{
+                    directories: fakeDirsAt(liveRoot),
+                    liveRoot,
+                    enabledCategoryIds: ['characters'],
+                }],
+            });
+
+            expect(result.committed).toBe(true);
+            const paths = await ensureShadowRepo({ userRoot, peerId: 'p' });
+            const headOid = await git.resolveRef({ fs, dir: paths.workdir, gitdir: paths.gitDir, ref: 'HEAD' });
+            const files = await git.listFiles({ fs, dir: paths.workdir, gitdir: paths.gitDir, ref: headOid });
+            expect(files.sort()).toEqual(['characters/char.png', 'worlds/lore.json']);
+        } finally {
+            fs.rmSync(stagingRoot, { recursive: true, force: true });
+        }
+    });
+
+    test('additional-source files are pruned when they disappear from live', async () => {
+        const stagingRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'luker-sync-snap-staging-'));
+        try {
+            fs.mkdirSync(path.join(stagingRoot, 'worlds'), { recursive: true });
+            fs.writeFileSync(path.join(stagingRoot, 'worlds', 'lore.json'), '{}');
+            fs.writeFileSync(path.join(liveRoot, 'characters', 'char.png'), 'PNG');
+
+            const makeArgs = () => ({
+                userRoot, peerId: 'p',
+                directories: fakeDirsAt(stagingRoot),
+                enabledCategoryIds: ['worlds'],
+                liveRoot: stagingRoot,
+                additionalSources: [{
+                    directories: fakeDirsAt(liveRoot),
+                    liveRoot,
+                    enabledCategoryIds: ['characters'],
+                }],
+            });
+
+            await snapshotLiveToShadow(makeArgs());
+            fs.unlinkSync(path.join(liveRoot, 'characters', 'char.png'));
+            const second = await snapshotLiveToShadow(makeArgs());
+
+            expect(second.committed).toBe(true);
+            const paths = await ensureShadowRepo({ userRoot, peerId: 'p' });
+            expect(fs.existsSync(path.join(paths.workdir, 'characters/char.png'))).toBe(false);
+            expect(fs.existsSync(path.join(paths.workdir, 'worlds/lore.json'))).toBe(true);
+        } finally {
+            fs.rmSync(stagingRoot, { recursive: true, force: true });
+        }
+    });
+
     test('deletes shadow files that disappeared from live', async () => {
         fs.writeFileSync(path.join(liveRoot, 'characters', 'will_delete.png'), 'a');
         await snapshotLiveToShadow({
@@ -296,6 +361,40 @@ describe('snapshotLiveToShadow', () => {
         const tracked = await git.listFiles({ fs, dir: paths.workdir, gitdir: paths.gitDir, ref: headOid });
         expect(tracked).toEqual(['characters/char.png']);
         expect(fs.existsSync(path.join(paths.workdir, 'luker-storage.sqlite'))).toBe(false);
+    });
+
+    test.each(['directory', 'intermediate', 'file'])('refuses a linked %s category root before snapshot publication', async kind => {
+        fs.writeFileSync(path.join(liveRoot, 'characters/safe.png'), 'SAFE');
+        const args = { userRoot, peerId: 'p', directories: fakeDirsAt(liveRoot), enabledCategoryIds: ['characters'] };
+        const before = await snapshotLiveToShadow(args);
+        const paths = await ensureShadowRepo({ userRoot, peerId: 'p' });
+        const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'luker-snapshot-outside-'));
+        try {
+            fs.writeFileSync(path.join(outside, 'private.png'), 'PRIVATE_OUTSIDE_BYTES');
+            if (kind === 'file') {
+                fs.symlinkSync(path.join(outside, 'private.png'), path.join(liveRoot, 'settings.json'));
+                args.enabledCategoryIds = ['settings'];
+            } else if (kind === 'intermediate') {
+                fs.mkdirSync(path.join(outside, 'characters'));
+                fs.writeFileSync(path.join(outside, 'characters/private.png'), 'PRIVATE_NESTED_BYTES');
+                fs.symlinkSync(outside, path.join(liveRoot, 'linked'));
+                args.directories.characters = path.join(liveRoot, 'linked/characters');
+            } else {
+                fs.unlinkSync(path.join(liveRoot, 'characters/safe.png'));
+                fs.rmdirSync(path.join(liveRoot, 'characters'));
+                fs.symlinkSync(outside, path.join(liveRoot, 'characters'));
+            }
+            const entries = fs.readdirSync(outside, { recursive: true }).sort();
+            await expect(snapshotLiveToShadow(args)).rejects.toMatchObject({ code: 'SYNC_UNSAFE_LIVE_PATH' });
+            expect(await git.resolveRef({ fs, gitdir: paths.gitDir, ref: 'HEAD' })).toBe(before.oid);
+            expect(await git.listFiles({ fs, dir: paths.workdir, gitdir: paths.gitDir, ref: before.oid })).toEqual(['characters/safe.png']);
+            expect(fs.readdirSync(outside, { recursive: true }).sort()).toEqual(entries);
+            expect(fs.readFileSync(path.join(outside, 'private.png'), 'utf8')).toBe('PRIVATE_OUTSIDE_BYTES');
+            const contents = Object.fromEntries(entries.filter(entry => fs.statSync(path.join(outside, entry)).isFile()).map(entry => [entry, fs.readFileSync(path.join(outside, entry), 'utf8')]));
+            expect(contents).toEqual(kind === 'intermediate'
+                ? { 'private.png': 'PRIVATE_OUTSIDE_BYTES', 'characters/private.png': 'PRIVATE_NESTED_BYTES' }
+                : { 'private.png': 'PRIVATE_OUTSIDE_BYTES' });
+        } finally { fs.rmSync(outside, { recursive: true }); }
     });
 
     test('skips symlinks in the live tree', async () => {

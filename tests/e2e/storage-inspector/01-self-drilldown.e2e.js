@@ -6,7 +6,7 @@
 // popup entirely through real DOM gestures:
 //
 //   1. Open Storage Inspector via #user-settings-button → #account_button
-//      → .userStorageInspectorButton.
+//      → Account window → Storage → Server storage.
 //   2. Verify L1 shows the stacked bar + at least the categories that our
 //      fixture populates.
 //   3. Drill Chats → default_Seraphina → first chat file.
@@ -16,59 +16,42 @@
 // Also captures three doc screenshots on the way — 01-self-l1.png,
 // 02-self-chats-drilldown.png, 03-self-chat-file.png — that live under
 // docs/public/images/storage-inspector/ so the user-facing docs can
-// reference them without a separate capture pass.
+// reference them without a separate capture pass. The writes are gated
+// behind LUKER_UPDATE_DOC_SCREENSHOTS (see _lib/doc-screenshots.js).
 
-import { test, expect } from '@playwright/test';
+import { test, expect } from '../../harness/playwright.js';
 import { resolve } from 'node:path';
-import { startServer, tearDownServer } from '../_lib/server.js';
+import { startServer } from '../../harness/server.js';
+import { markOnboarded } from '../_lib/fixtures.js';
 import { awaitMainUI } from '../_lib/page.js';
+import { openStorageInspectorPage } from '../_lib/account-window.js';
+import { takeDocScreenshot } from '../_lib/doc-screenshots.js';
 import { seedFixtureUser } from './_helpers.js';
 
 const SCREENSHOT_DIR = resolve(import.meta.dirname, '../../../docs/public/images/storage-inspector');
 
 let server;
 
-test.beforeAll(async () => {
-    server = await startServer({
+test.beforeAll(async ({ workerResources }, testInfo) => {
+    const scope = await workerResources.scenario(testInfo.file);
+    server = await startServer({ scope,
         batchKey: 'storage-inspector',
         scenarioId: 'self-drilldown',
     });
+    markOnboarded({ dataRoot: server.dataRoot });
     await seedFixtureUser(server.dataRoot, 'default-user');
 });
 
-test.afterAll(async () => {
-    await tearDownServer(server);
-});
+
 
 test.describe('Storage Inspector · self drill-down', () => {
     test('drills L1 → chats → character → chat → back via breadcrumb', async ({ page }) => {
         await awaitMainUI(page, server.baseURL);
 
         // Open user-settings drawer, click Account (#account_button) to
-        // launch the User Profile popup, then the Storage Inspector button
-        // inside it.
-        const drawerClosed = await page.locator('#user-settings-button .drawer-icon.closedIcon').count().then(n => n > 0);
-        if (drawerClosed) {
-            await page.locator('#user-settings-button .drawer-toggle').click();
-            await page.waitForFunction(() => {
-                const el = document.getElementById('user-settings-block');
-                return el && !el.classList.contains('closedDrawer');
-            }, { timeout: 5_000 });
-        }
-        await page.locator('#account_button').click();
-        // User Profile popup is a callGenericPopup TEXT modal — wait for
-        // its Storage Inspector button to be visible.
-        const profilePopup = page.locator('dialog.popup[open]').last();
-        await profilePopup.locator('.userStorageInspectorButton').click();
-
-        // The Inspector popup is a NEW callGenericPopup mounted on top of
-        // the profile popup. Grab the top-most open dialog and scope from
-        // there for the rest of the drill.
-        const inspector = page.locator('dialog.popup[open]').last().locator('.storageInspectorContainer');
-        await inspector.waitFor({ state: 'visible', timeout: 10_000 });
-
-        // Wait for the L1 fetch to settle — loading skeleton disappears.
-        await inspector.locator('.storageInspectorLoading.displayNone').waitFor({ state: 'attached', timeout: 15_000 });
+        // open the Account window, then its Storage page (server storage).
+        // Resolves once the L1 fetch settled (loading skeleton hidden).
+        const inspector = await openStorageInspectorPage(page, 'server');
 
         // L1 · stacked bar has multiple segments; the entry list has all
         // the categories the fixture populated (chats + worlds + images +
@@ -78,8 +61,7 @@ test.describe('Storage Inspector · self drill-down', () => {
         await expect(inspector.locator('.storageInspectorEntry[data-key="chats"]')).toBeVisible();
 
         // Screenshot 01 — L1 view (stacked bar + entry list visible).
-        await page.screenshot({
-            path: resolve(SCREENSHOT_DIR, '01-self-l1.png'),
+        await takeDocScreenshot(page, resolve(SCREENSHOT_DIR, '01-self-l1.png'), {
             fullPage: false,
         });
 
@@ -91,8 +73,7 @@ test.describe('Storage Inspector · self drill-down', () => {
         await expect(inspector.locator('.storageInspectorEntry[data-key="default_Seraphina"]')).toBeVisible();
 
         // Screenshot 02 — L2 chats view showing per-character rows.
-        await page.screenshot({
-            path: resolve(SCREENSHOT_DIR, '02-self-chats-drilldown.png'),
+        await takeDocScreenshot(page, resolve(SCREENSHOT_DIR, '02-self-chats-drilldown.png'), {
             fullPage: false,
         });
 
@@ -112,8 +93,7 @@ test.describe('Storage Inspector · self drill-down', () => {
         expect(await inspector.locator('.storageInspectorEntry[data-kind="chat-sidecar"]').count()).toBeGreaterThanOrEqual(2);
 
         // Screenshot 03 — L4 chat file view (metadata + messages + sidecars).
-        await page.screenshot({
-            path: resolve(SCREENSHOT_DIR, '03-self-chat-file.png'),
+        await takeDocScreenshot(page, resolve(SCREENSHOT_DIR, '03-self-chat-file.png'), {
             fullPage: false,
         });
 

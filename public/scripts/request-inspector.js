@@ -6,6 +6,26 @@
 
 import { callGenericPopup, POPUP_TYPE } from './popup.js';
 import { t } from './i18n.js';
+import { getRequestHeaders } from '../script.js';
+import {
+    normalizeWireTools,
+    describeToolChoice,
+    buildToolParamRows,
+    countToolParams,
+    normalizeRequestId,
+} from './request-inspector-tools.js';
+import {
+    extractMessageReasoning,
+    renderReasoningItem,
+    renderReasoningItems,
+} from './request-inspector-reasoning.js';
+import {
+    describeImagePart,
+    elideBase64Json,
+    extractMessageImages,
+    imageToHtml,
+    responsePartToImage,
+} from './request-inspector-images.js';
 
 const MODULE_NAME = 'RequestInspector';
 let cachedList = [];
@@ -115,133 +135,6 @@ function formatMessage(msg) {
     return sections.join('\n\n');
 }
 
-/**
- * Collect reasoning artifacts (thinking blocks, encrypted signatures, plain
- * reasoning text) attached to a message across every provider dialect Luker
- * touches. Returns a flat ordered list so the UI can render each item with a
- * dedicated block style, replacing the raw-JSON fallback for opaque payloads.
- *
- * Supported inputs:
- *   - Claude request side: assistant `content` array containing
- *     `{type:'thinking',thinking,signature}` / `{type:'redacted_thinking',data}`
- *   - Server-normalized OpenAI-shape: `message.reasoning_content` /
- *     `message.reasoning` (plain text) and `message.reasoning_blocks`
- *     (Anthropic-native array) and `message.reasoning_details` (OpenRouter
- *     opaque encrypted array). Top-level `message.signature` is captured too.
- */
-function extractMessageReasoning(msg) {
-    const items = [];
-    if (msg && typeof msg === 'object') {
-        if (typeof msg.reasoning_content === 'string' && msg.reasoning_content) {
-            items.push({ kind: 'text', text: msg.reasoning_content, source: 'reasoning_content' });
-        }
-        if (typeof msg.reasoning === 'string' && msg.reasoning) {
-            items.push({ kind: 'text', text: msg.reasoning, source: 'reasoning' });
-        }
-        if (Array.isArray(msg.reasoning_blocks)) {
-            for (const b of msg.reasoning_blocks) {
-                if (b?.type === 'thinking') {
-                    items.push({ kind: 'thinking', text: b.thinking || '', signature: b.signature || '', source: 'reasoning_blocks' });
-                } else if (b?.type === 'redacted_thinking') {
-                    items.push({ kind: 'redacted_thinking', data: b.data || '', source: 'reasoning_blocks' });
-                }
-            }
-        }
-        if (Array.isArray(msg.reasoning_details) && msg.reasoning_details.length) {
-            items.push({ kind: 'details', details: msg.reasoning_details, source: 'reasoning_details' });
-        }
-        if (typeof msg.signature === 'string' && msg.signature) {
-            items.push({ kind: 'signature', signature: msg.signature, source: 'signature' });
-        }
-        if (Array.isArray(msg.content)) {
-            for (const p of msg.content) {
-                if (p?.type === 'thinking') {
-                    items.push({ kind: 'thinking', text: p.thinking || '', signature: p.signature || '', source: 'content_block' });
-                } else if (p?.type === 'redacted_thinking') {
-                    items.push({ kind: 'redacted_thinking', data: p.data || '', source: 'content_block' });
-                }
-            }
-        }
-    }
-    return items;
-}
-
-/**
- * Render a single reasoning artifact into the Inspector's styled block.
- * Kept consistent with tool_call rendering: badge header + monospace body,
- * folded inside a <details> so long payloads don't dominate the panel.
- */
-function renderReasoningItem(item, q) {
-    if (!item) return '';
-    const kind = String(item.kind || '');
-    let badge = t`Reasoning`;
-    let bodyHtml = '';
-    let extraMeta = '';
-
-    if (kind === 'thinking') {
-        badge = t`Thinking`;
-        const textPart = item.text
-            ? `<pre class="ri-reasoning-body">${highlightHtml(item.text, q)}</pre>`
-            : `<div class="ri-reasoning-empty">${escapeHtml(t`(empty thinking body)`)}</div>`;
-        const sigPart = item.signature
-            ? `<div class="ri-reasoning-sig-row"><span class="ri-reasoning-sig-label">${escapeHtml(t`Signature`)}</span><code class="ri-reasoning-sig">${escapeHtml(item.signature)}</code></div>`
-            : '';
-        bodyHtml = textPart + sigPart;
-    } else if (kind === 'redacted_thinking') {
-        badge = t`Redacted Thinking`;
-        bodyHtml = `<div class="ri-reasoning-sig-row"><span class="ri-reasoning-sig-label">${escapeHtml(t`Data`)}</span><code class="ri-reasoning-sig">${escapeHtml(item.data || '')}</code></div>`;
-    } else if (kind === 'text') {
-        badge = t`Reasoning`;
-        if (item.source === 'reasoning_content') extraMeta = 'reasoning_content';
-        else if (item.source === 'reasoning') extraMeta = 'reasoning';
-        bodyHtml = `<pre class="ri-reasoning-body">${highlightHtml(item.text || '', q)}</pre>`;
-    } else if (kind === 'details') {
-        badge = t`Reasoning Details`;
-        extraMeta = `${item.details?.length || 0} entries`;
-        const rows = [];
-        for (const d of (item.details || [])) {
-            const type = d?.type || '?';
-            const id = d?.id ? `<span class="ri-tool-call-id" title="${escapeHtml(d.id)}">${escapeHtml(d.id)}</span>` : '';
-            const format = d?.format ? `<span class="ri-reasoning-detail-format">${escapeHtml(d.format)}</span>` : '';
-            const data = typeof d?.data === 'string' ? d.data : '';
-            const dataRow = data ? `<code class="ri-reasoning-sig">${escapeHtml(data)}</code>` : '';
-            rows.push(`
- <div class="ri-reasoning-detail-row">
- <div class="ri-reasoning-detail-header">
- <span class="ri-reasoning-detail-type">${escapeHtml(type)}</span>
- ${format}
- ${id}
- </div>
- ${dataRow}
- </div>`);
-        }
-        bodyHtml = rows.join('\n') || `<div class="ri-reasoning-empty">${escapeHtml(t`(no entries)`)}</div>`;
-    } else if (kind === 'signature') {
-        badge = t`Signature`;
-        bodyHtml = `<div class="ri-reasoning-sig-row"><code class="ri-reasoning-sig">${escapeHtml(item.signature || '')}</code></div>`;
-    } else {
-        badge = kind;
-        bodyHtml = `<pre class="ri-reasoning-body">${escapeHtml(JSON.stringify(item, null, 2))}</pre>`;
-    }
-
-    const sourceLabel = item.source ? `<span class="ri-reasoning-source">${escapeHtml(item.source)}</span>` : '';
-    const metaLabel = extraMeta ? `<span class="ri-reasoning-meta">${escapeHtml(extraMeta)}</span>` : '';
-    return `
- <details class="ri-reasoning" open>
- <summary class="ri-reasoning-header">
- <span class="ri-reasoning-badge">${escapeHtml(badge)}</span>
- ${sourceLabel}
- ${metaLabel}
- </summary>
- <div class="ri-reasoning-body-wrap">${bodyHtml}</div>
- </details>`;
-}
-
-function renderReasoningItems(items, q) {
-    if (!Array.isArray(items) || !items.length) return '';
-    return items.map(it => renderReasoningItem(it, q)).join('\n');
-}
-
 function formatMessageContent(content) {
     if (typeof content === 'string') return content;
     if (content == null) return '';
@@ -256,21 +149,13 @@ function formatMessageContent(content) {
             parts.push(String(part.text ?? ''));
             continue;
         }
-        if (part.type === 'image_url' || part.type === 'input_image') {
-            const url = typeof part.image_url === 'string' ? part.image_url : (part.image_url?.url || '');
-            if (url.startsWith('data:')) {
-                const mime = url.slice(5, url.indexOf(';')) || 'data';
-                parts.push(`[image: ${mime}]`);
-            } else if (url) {
-                parts.push(`[image: ${url.slice(0, 80)}${url.length > 80 ? '…' : ''}]`);
-            } else {
-                parts.push('[image]');
-            }
-            continue;
-        }
-        if (part.type === 'image' && part.source) {
-            const media = part.source.media_type || part.source.type || 'image';
-            parts.push(`[image: ${media}]`);
+        // Image parts across every provider dialect (OpenAI image_url /
+        // input_image, Claude image+source, Gemini inlineData / fileData)
+        // render as a compact marker; the actual previews are lazy-mounted
+        // onto the enclosing details element by bindLazyImagePreviews.
+        const imageDesc = describeImagePart(part);
+        if (imageDesc) {
+            parts.push(imageDesc);
             continue;
         }
         if (part.type === 'tool_use') {
@@ -308,10 +193,13 @@ async function fetchList() {
 }
 
 async function fetchDetail(id) {
+    const safeId = normalizeRequestId(id);
+    if (!safeId) return null;
     try {
-        const res = await fetch(`/api/request-inspector/${id}`);
+        const res = await fetch(`/api/request-inspector/${encodeURIComponent(safeId)}`);
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        return await res.json();
+        const data = await res.json();
+        return data && typeof data === 'object' && !Array.isArray(data) ? data : null;
     } catch (err) {
         console.error(`[${MODULE_NAME}] Failed to fetch detail:`, err);
         return null;
@@ -359,7 +247,13 @@ function buildInfoCell(item) {
     }
     const msgs = item.messageCount != null ? `${item.messageCount} ${t`msgs`}` : '';
     const tokens = item.usage?.prompt_tokens != null ? ` \u00B7 ${formatTokens(item.usage.prompt_tokens)}\u2192${formatTokens(item.usage.completion_tokens)}` : '';
-    return `${msgs}${tokens}`;
+    const ptBadge = item.plainTextFunctionCall?.enabled
+        ? ` <span class="ri-list-badge ri-list-badge-pt">${escapeHtml(t`Plain-Text Function Call`)}</span>`
+        : '';
+    const parseErrBadge = item.parseError
+        ? ` <span class="ri-list-badge ri-list-badge-err">${escapeHtml(t`Parse Failed`)}</span>`
+        : '';
+    return `${msgs}${tokens}${ptBadge}${parseErrBadge}`;
 }
 
 function buildTableHtml(items) {
@@ -395,7 +289,7 @@ function buildTableHtml(items) {
  <td title="${escapeHtml(item.model)}">${escapeHtml(modelShort)}</td>
  <td class="ri-info-cell">${buildInfoCell(item)}</td>
  <td class="ri-mono">${formatDuration(item.durationMs)}</td>
- <td>${statusIcon(item.status)}</td>
+ <td>${statusIcon(item.status)}${item.abortKind ? ` <button class="ri-abort-btn menu_button" data-id="${escapeHtml(item.id)}" data-job-id="${escapeHtml(item.generationJobId || '')}" data-abort-kind="${escapeHtml(item.abortKind)}" title="${escapeHtml(t`Abort Request`)}">${escapeHtml(t`Abort`)}</button>` : ''}</td>
  </tr>`;
     }
 
@@ -416,7 +310,109 @@ function formatToolCallArgsJson(args) {
     try { return JSON.stringify(args, null, 2); } catch { return String(args); }
 }
 
+function formatDiagnosticPayload(rawDiagnostic) {
+    if (rawDiagnostic == null) return '';
+    if (typeof rawDiagnostic === 'string') return rawDiagnostic;
+    try { return JSON.stringify(rawDiagnostic, null, 2); } catch { return String(rawDiagnostic); }
+}
+
+function buildPlainTextStatusBadge(status) {
+    switch (status) {
+        case 'parsed':
+            return `<span class="ri-pt-status ri-pt-status-parsed">${escapeHtml(t`Parsed`)}</span>`;
+        case 'parse_failed':
+            return `<span class="ri-pt-status ri-pt-status-failed">${escapeHtml(t`Parse Failed`)}</span>`;
+        case 'parsing':
+        case 'pending':
+            return `<span class="ri-pt-status ri-pt-status-parsing">${escapeHtml(t`Parsing...`)}</span>`;
+        case 'aborted':
+            return `<span class="ri-pt-status ri-pt-status-aborted">${escapeHtml(t`Aborted`)}</span>`;
+        case 'network_error':
+            return `<span class="ri-pt-status ri-pt-status-failed">${escapeHtml(t`Network Error`)}</span>`;
+        default:
+            return '';
+    }
+}
+
+function buildPlainTextCallRegionHtml(part, regionIdx, q) {
+    const status = String(part?.status || 'parsed');
+    const statusBadge = buildPlainTextStatusBadge(status);
+    const hasRaw = typeof part?.callRegionRaw === 'string' && part.callRegionRaw.length > 0;
+    const toggleBtn = hasRaw
+        ? `<button type="button" class="ri-pt-raw-toggle menu_button" data-region-idx="${regionIdx}" data-mode="parsed">${escapeHtml(t`Show Call Raw Text`)}</button>`
+        : '';
+
+    let parsedBodyHtml = '';
+    if (status === 'parsed') {
+        const calls = Array.isArray(part.calls) ? part.calls : [];
+        parsedBodyHtml = calls.map((call) => {
+            const argsJson = formatToolCallArgsJson(call?.args);
+            const idLine = call?.id ? `<span class="ri-tool-call-id" title="${escapeHtml(call.id)}">${escapeHtml(call.id)}</span>` : '';
+            return `
+ <div class="ri-tool-call">
+ <div class="ri-tool-call-header">
+ <span class="ri-tool-call-badge">${escapeHtml(t`Function Call`)}</span>
+ <span class="ri-tool-call-name">${highlightHtml(call?.name || '?', q)}</span>
+ ${idLine}
+ </div>
+ <pre class="ri-tool-call-args">${highlightHtml(argsJson, q)}</pre>
+ </div>`;
+        }).join('\n');
+    } else if (status === 'parsing' || status === 'pending') {
+        parsedBodyHtml = `<div class="ri-pt-parsing-note">${escapeHtml(t`Parsing plain-text function call...`)}</div>`;
+    } else {
+        const errMsg = part?.error || t`Parse Failed`;
+        parsedBodyHtml = `
+ <div class="ri-pt-error-box">
+ <div class="ri-pt-error-title">${escapeHtml(t`Parse Failed`)}</div>
+ <pre class="ri-pt-error-msg">${highlightHtml(errMsg, q)}</pre>
+ </div>`;
+    }
+
+    const rawViewHtml = hasRaw
+        ? `<div class="ri-pt-raw-view" hidden><pre class="ri-msg-content ri-pt-raw-text">${highlightHtml(part.callRegionRaw, q)}</pre></div>`
+        : '';
+
+    return `
+ <div class="ri-pt-call-region ri-pt-call-region-${escapeHtml(status)}" data-region-idx="${regionIdx}">
+ <div class="ri-pt-header">
+ <span class="ri-pt-badge">${escapeHtml(t`Plain-Text Function Call`)}</span>
+ ${statusBadge}
+ ${toggleBtn}
+ </div>
+ <div class="ri-pt-parsed-view">${parsedBodyHtml}</div>
+ ${rawViewHtml}
+ </div>`;
+}
+
+function buildProtocolParseErrorHtml(detail, q) {
+    const pe = detail?.parseError;
+    if (!pe || typeof pe !== 'object') return '';
+    const diagText = formatDiagnosticPayload(detail.rawDiagnostic);
+    return `
+ <div class="ri-parse-error-box">
+ <div class="ri-parse-error-header">
+ <span class="ri-pt-status ri-pt-status-failed">${escapeHtml(t`Protocol Parse Error`)}</span>
+ </div>
+ <table class="ri-kv ri-parse-error-kv">
+ <tr><td>${escapeHtml(t`Expected Protocol`)}</td><td class="ri-mono">${escapeHtml(String(pe.protocol || 'unknown'))}</td></tr>
+ <tr><td>${escapeHtml(t`Stage`)}</td><td class="ri-mono">${escapeHtml(String(pe.stage || 'payload'))}</td></tr>
+ <tr><td>${escapeHtml(t`Location`)}</td><td class="ri-mono">${escapeHtml(String(pe.location || 'root'))}</td></tr>
+ <tr><td>${escapeHtml(t`Error`)}</td><td class="ri-error-text">${highlightHtml(String(pe.message || detail.error || ''), q)}</td></tr>
+ </table>
+ ${diagText ? `
+ <details class="ri-wire-meta">
+ <summary>${escapeHtml(t`Raw Diagnostic Payload`)}</summary>
+ <pre class="ri-msg-content">${highlightHtml(diagText, q)}</pre>
+ </details>` : ''}
+ </div>`;
+}
+
 function buildResponseBodyHtml(detail, q) {
+    if (detail?.parseError) {
+        return buildProtocolParseErrorHtml(detail, q);
+    }
+
     const parts = Array.isArray(detail.responseParts) ? detail.responseParts : [];
 
     if (!parts.length) {
@@ -425,8 +421,11 @@ function buildResponseBodyHtml(detail, q) {
     }
 
     const blocks = [];
+    let ptRegionIdx = 0;
     for (const part of parts) {
-        if (part?.type === 'tool_call') {
+        if (part?.type === 'plain_text_tool_calls') {
+            blocks.push(buildPlainTextCallRegionHtml(part, ptRegionIdx++, q));
+        } else if (part?.type === 'tool_call') {
             const argsJson = formatToolCallArgsJson(part.args);
             const idLine = part.id ? `<span class="ri-tool-call-id" title="${escapeHtml(part.id)}">${escapeHtml(part.id)}</span>` : '';
             blocks.push(`
@@ -442,7 +441,12 @@ function buildResponseBodyHtml(detail, q) {
             // Server-side extractPartsFromStreamEvents / extractPartsFromPayload
             // emits reasoning parts in the same shape as extractMessageReasoning
             // uses; renderReasoningItem consumes both with no adapter.
-            blocks.push(renderReasoningItem(part, q));
+            blocks.push(renderReasoningItem(part, q, t));
+        } else if (part?.type === 'image') {
+            // Gemini image output, normalized server-side to
+            // {type:'image', mime, data} — render the actual image.
+            const image = responsePartToImage(part);
+            if (image) blocks.push(`<div class="ri-msg-images ri-response-images">${imageToHtml(image)}</div>`);
         } else if (part?.type === 'text' && part.text) {
             blocks.push(`<pre class="ri-msg-content ri-response-body">${highlightHtml(part.text, q)}</pre>`);
         }
@@ -454,11 +458,45 @@ function buildResponseBodyHtml(detail, q) {
     return blocks.join('\n');
 }
 
+// Images extracted during a detail render, keyed for lazy mounting. One
+// render pass owns one key space — buildChatDetailBody clears before
+// rebuilding, so keys never outlive their DOM.
+const pendingImageRegistry = new Map();
+let pendingImageSeq = 0;
+
+function registerPendingImages(images) {
+    const key = `ri-img-${++pendingImageSeq}`;
+    pendingImageRegistry.set(key, images);
+    return key;
+}
+
+function mountImagesFor(detailsEl) {
+    const key = detailsEl.getAttribute('data-ri-imgkey');
+    const container = detailsEl.querySelector('.ri-msg-images');
+    if (!key || !container || container.childElementCount > 0) return;
+    const images = pendingImageRegistry.get(key) ?? [];
+    container.innerHTML = images.map(imageToHtml).join('');
+}
+
+/**
+ * Attach lazy mounting to every message details that carries images. The
+ * `toggle` event does not bubble, so listeners are bound per element right
+ * after the detail HTML lands in the DOM; details that render already open
+ * (search hits) mount immediately.
+ * @param {HTMLElement|Element} rootEl
+ */
+function bindLazyImagePreviews(rootEl) {
+    rootEl?.querySelectorAll?.('details.ri-msg[data-ri-imgkey]').forEach((el) => {
+        el.addEventListener('toggle', () => { if (el.open) mountImagesFor(el); });
+        if (el.open) mountImagesFor(el);
+    });
+}
+
 function renderMessageItem(msg, index, q) {
     const role = msg?.role || '?';
     const content = formatMessage(msg);
     const reasoningItems = extractMessageReasoning(msg);
-    const reasoningHtml = renderReasoningItems(reasoningItems, q);
+    const reasoningHtml = renderReasoningItems(reasoningItems, q, t);
     const reasoningTextForHit = reasoningItems.map(it => {
         if (it.kind === 'text' || it.kind === 'thinking') return String(it.text || '');
         if (it.kind === 'redacted_thinking') return String(it.data || '');
@@ -475,11 +513,13 @@ function renderMessageItem(msg, index, q) {
     const reasoningBadge = reasoningItems.length
         ? `<span class="ri-msg-reasoning-badge" title="${escapeHtml(t`This message carries reasoning artifacts`)}">${escapeHtml(t`reasoning`)}</span>`
         : '';
+    const images = extractMessageImages(msg?.content);
+    const imgKey = images.length ? registerPendingImages(images) : '';
     const contentPre = content
         ? `<pre class="ri-msg-content">${highlightHtml(content, q)}</pre>`
         : (reasoningHtml ? '' : `<pre class="ri-msg-content">${escapeHtml(t`(empty)`)}</pre>`);
     return `
- <details class="ri-msg${hit ? ' ri-msg-hit' : ''}"${hit ? ' open' : ''}>
+ <details class="ri-msg${hit ? ' ri-msg-hit' : ''}"${hit ? ' open' : ''}${imgKey ? ` data-ri-imgkey="${imgKey}"` : ''}>
  <summary class="ri-msg-summary">
  ${indexHtml}
  <span class="ri-msg-role ri-role-${escapeHtml(role)}">${escapeHtml(role)}</span>
@@ -488,6 +528,7 @@ function renderMessageItem(msg, index, q) {
  </summary>
  ${reasoningHtml ? `<div class="ri-msg-reasoning-wrap">${reasoningHtml}</div>` : ''}
  ${contentPre}
+ ${imgKey ? `\n <div class="ri-msg-images" data-ri-imgkey="${imgKey}"></div>` : ''}
  </details>`;
 }
 
@@ -563,8 +604,111 @@ function extractWireMessages(wr) {
     }
 
     const consumedKeys = new Set(['messages', 'contents', 'input', 'system', 'instructions', 'systemInstruction', 'system_instruction']);
+    // Tools are rendered by buildToolsSectionHtml(). Only claim the tool keys
+    // when there is something to render, so a bare `tool_choice` with no tools
+    // still shows up under Other Params instead of silently disappearing.
+    if (normalizeWireTools(wr).tools.length) {
+        for (const key of ['tools', 'functions', 'tool_choice', 'toolChoice', 'function_call']) consumedKeys.add(key);
+    }
     const otherKeys = Object.keys(wr).filter(k => !consumedKeys.has(k));
     return { systemText, items, otherKeys };
+}
+
+// Surface the reasoning-effort value actually sent upstream. The wire body is
+// provider-native, so probe each dialect's key.
+function extractWireReasoningEffort(wr) {
+    if (!wr || typeof wr !== 'object') return null;
+    if (typeof wr.reasoning_effort === 'string' && wr.reasoning_effort) return wr.reasoning_effort;
+    if (wr.reasoning && typeof wr.reasoning === 'object') {
+        if (typeof wr.reasoning.effort === 'string' && wr.reasoning.effort) return wr.reasoning.effort;
+        if (typeof wr.reasoning.max_tokens === 'number') return `max_tokens: ${wr.reasoning.max_tokens}`;
+    }
+    if (wr.output_config && typeof wr.output_config.effort === 'string' && wr.output_config.effort) return wr.output_config.effort;
+    if (typeof wr.reasoning_format === 'string' && wr.reasoning_format) return `format: ${wr.reasoning_format}`;
+    if (typeof wr.enable_thinking === 'boolean') return wr.enable_thinking ? 'on' : 'off';
+    if (wr.thinking && typeof wr.thinking === 'object' && typeof wr.thinking.type === 'string') return wr.thinking.type;
+    const tc = wr.thinkingConfig || wr.generationConfig?.thinkingConfig;
+    if (tc && typeof tc === 'object') {
+        if (typeof tc.thinkingLevel === 'string') return tc.thinkingLevel;
+        if (typeof tc.thinkingBudget === 'number') return `budget: ${tc.thinkingBudget}`;
+    }
+    return null;
+}
+
+// Render the request's tool definitions as a dedicated section: one foldable
+// row per tool (name · description · parameter count) that expands into a
+// parameter table. Tools are pulled out of `Other Params` by
+// extractWireMessages() so they never appear twice.
+function buildToolsSectionHtml(wr, q) {
+    const { tools, toolChoice } = normalizeWireTools(wr);
+    if (!tools.length) return '';
+
+    const qLower = q ? q.trim().toLowerCase() : '';
+    const choiceLabel = describeToolChoice(toolChoice);
+
+    const rows = tools.map(tool => {
+        const paramCount = countToolParams(tool.parameters);
+        const paramRows = buildToolParamRows(tool.parameters);
+        const searchText = [tool.name, tool.description, ...paramRows.map(r => `${r.name} ${r.type} ${r.description}`)]
+            .join(' ').toLowerCase();
+        const hit = !!(qLower && searchText.includes(qLower));
+
+        const descHtml = tool.description
+            ? `<span class="ri-tool-desc" title="${escapeHtml(tool.description)}">${highlightHtml(tool.description, q)}</span>`
+            : '<span class="ri-tool-desc"></span>';
+        const countHtml = paramCount
+            ? `<span class="ri-tool-count">${paramCount} ${escapeHtml(paramCount === 1 ? t`param` : t`params`)}</span>`
+            : '';
+        // The summary keeps a one-line preview; the expanded body carries the
+        // full description in a height-capped scroll area so long tool
+        // descriptions are readable without stretching the row.
+        const fullDescHtml = tool.description
+            ? `<div class="ri-tool-desc-full">${highlightHtml(tool.description, q)}</div>`
+            : '';
+
+        let bodyHtml;
+        if (paramRows.length) {
+            const trs = paramRows.map(r => {
+                const indent = r.depth ? ` style="padding-left:${r.depth * 14}px"` : '';
+                const req = r.required
+                    ? ` <span class="ri-param-req" title="${escapeHtml(t`Required`)}">*</span>`
+                    : '';
+                const descBody = r.description
+                    ? highlightHtml(r.description, q)
+                    : '<span class="ri-param-desc-empty">\u2014</span>';
+                return `<tr><td class="ri-param-name"${indent}>${highlightHtml(r.name, q)}${req}</td><td class="ri-param-type">${escapeHtml(r.type)}</td><td class="ri-param-desc"><div class="ri-param-desc-text">${descBody}</div></td></tr>`;
+            }).join('\n');
+            bodyHtml = `<div class="ri-tool-schema"><table class="ri-params"><thead><tr><th>${t`Parameter`}</th><th>${t`Type`}</th><th>${t`Description`}</th></tr></thead><tbody>${trs}</tbody></table></div>`;
+        } else {
+            bodyHtml = `<div class="ri-tool-schema"><div class="ri-tool-empty">${escapeHtml(t`(no parameters)`)}</div></div>`;
+        }
+
+        return `
+ <details class="ri-msg ri-tool${hit ? ' ri-msg-hit' : ''}"${hit ? ' open' : ''}>
+ <summary class="ri-msg-summary">
+ <span class="ri-tool-name">${highlightHtml(tool.name, q)}</span>
+ ${descHtml}
+ ${countHtml}
+ </summary>
+ ${fullDescHtml}
+ ${bodyHtml}
+ </details>`;
+    }).join('\n');
+
+    const choiceHtml = choiceLabel
+        ? `<span class="ri-tool-choice" title="${escapeHtml(t`Tool Choice`)}">${escapeHtml(choiceLabel)}</span>`
+        : '';
+
+    return `
+ <div class="ri-detail-section">
+ <div class="ri-tools-head">
+ <h4>${t`Tools`} (${tools.length})</h4>
+ ${choiceHtml}
+ </div>
+ <div class="ri-messages">
+ ${rows}
+ </div>
+ </div>`;
 }
 
 function buildWireRequestHtml(detail, q) {
@@ -587,7 +731,7 @@ function buildWireRequestHtml(detail, q) {
     });
 
     const otherJson = otherKeys.length
-        ? JSON.stringify(Object.fromEntries(otherKeys.map(k => [k, wr[k]])), null, 2)
+        ? elideBase64Json(Object.fromEntries(otherKeys.map(k => [k, wr[k]])))
         : '';
 
     const count = (systemText ? 1 : 0) + items.length;
@@ -606,6 +750,9 @@ function buildWireRequestHtml(detail, q) {
 }
 
 function buildChatDetailBody(detail) {
+    // New render pass — drop the previous pass's pending image keys so the
+    // registry never outlives the DOM it was built for.
+    pendingImageRegistry.clear();
     const q = currentDetailSearch;
     let sourceMessagesHtml = '';
     if (Array.isArray(detail.fullMessages)) {
@@ -615,7 +762,11 @@ function buildChatDetailBody(detail) {
     }
 
     const toolCallCount = Array.isArray(detail.responseParts)
-        ? detail.responseParts.filter(p => p?.type === 'tool_call').length
+        ? detail.responseParts.reduce((count, p) => {
+            if (p?.type === 'tool_call') return count + 1;
+            if (p?.type === 'plain_text_tool_calls' && Array.isArray(p.calls)) return count + p.calls.length;
+            return count;
+        }, 0)
         : 0;
     const reasoningCount = Array.isArray(detail.responseParts)
         ? detail.responseParts.filter(p => p?.type === 'reasoning').length
@@ -628,6 +779,12 @@ function buildChatDetailBody(detail) {
         ? `${t`Response Body`} (${(detail.responseText || '').length.toLocaleString()} ${t`chars`}, ${respHeaderExtras})`
         : `${t`Response Body`} (${(detail.responseText || '').length.toLocaleString()} ${t`chars`})`;
 
+    const toolsSource = (detail.wireRequest && normalizeWireTools(detail.wireRequest).tools.length > 0)
+        ? detail.wireRequest
+        : (detail.plainTextFunctionCall?.tools?.length
+            ? { tools: detail.plainTextFunctionCall.tools, tool_choice: detail.plainTextFunctionCall.toolChoice }
+            : detail.wireRequest);
+
     return `
  <div class="ri-detail-section">
  <h4>${responseHeader}</h4>
@@ -635,6 +792,8 @@ function buildChatDetailBody(detail) {
  </div>
 
  ${buildWireRequestHtml(detail, q)}
+
+ ${buildToolsSectionHtml(toolsSource, q)}
 
  <div class="ri-detail-section">
  <h4>${t`Source Messages`} (${detail.messageCount})</h4>
@@ -644,8 +803,34 @@ function buildChatDetailBody(detail) {
  </div>`;
 }
 
+function buildAbortButton(detail) {
+    if (!detail?.abortKind) return '';
+    return `<button class="ri-abort menu_button" data-id="${escapeHtml(detail.id)}" data-job-id="${escapeHtml(detail.generationJobId || '')}" data-abort-kind="${escapeHtml(detail.abortKind)}">${escapeHtml(t`Abort Request`)}</button>`;
+}
+
+function formatNetworkProxy(networkProxy) {
+    const scope = networkProxy?.scope;
+    if (scope !== 'profile' && scope !== 'global' && scope !== 'direct') {
+        return '';
+    }
+    const label = scope === 'profile'
+        ? t`Profile proxy`
+        : scope === 'global'
+            ? t`Global proxy`
+            : t`Direct connection`;
+    return networkProxy.url ? `${label} \u00B7 ${networkProxy.url}` : label;
+}
+
 function buildChatDetailHtml(detail) {
     const usage = detail.usage || {};
+    const wireReasoningEffort = extractWireReasoningEffort(detail.wireRequest);
+    const reasoningEffortRow = wireReasoningEffort != null
+        ? `<tr><td>${t`Reasoning Effort`}</td><td class="ri-mono">${escapeHtml(wireReasoningEffort)}</td></tr>`
+        : '';
+    const networkProxyText = formatNetworkProxy(detail.networkProxy);
+    const networkProxyRow = networkProxyText
+        ? `<tr><td>${t`Network Proxy`}</td><td class="ri-mono" title="${escapeHtml(networkProxyText)}">${escapeHtml(networkProxyText)}</td></tr>`
+        : '';
     const cacheInfo = (usage.cache_read != null || usage.cache_write != null)
         ? `<tr><td>${t`Cache Read`}</td><td>${formatTokens(usage.cache_read)}</td></tr>
  <tr><td>${t`Cache Write`}</td><td>${formatTokens(usage.cache_write)}</td></tr>`
@@ -671,10 +856,33 @@ function buildChatDetailHtml(detail) {
         (norm && norm !== native) ? `<tr><td>${t`Finish Reason`}</td><td class="ri-mono">${escapeHtml(norm)}</td></tr>` : '',
     ].join('');
 
+    const pt = detail.plainTextFunctionCall;
+    const ptRows = pt?.enabled
+        ? [
+            `<tr><td>${t`Plain-Text Function Call`}</td><td><span class="ri-pt-badge">${escapeHtml(t`Plain-Text Function Call`)}</span> ${buildPlainTextStatusBadge(pt.status)}</td></tr>`,
+            (Number(detail.attempt || pt.attempt || 1) > 1 || Number(pt.maxAttempts || 1) > 1)
+                ? `<tr><td>${t`Attempt`}</td><td class="ri-mono">${escapeHtml(String(detail.attempt || pt.attempt || 1))} / ${escapeHtml(String(pt.maxAttempts || 1))}</td></tr>`
+                : '',
+            detail.retryOf
+                ? `<tr><td>${t`Retry Of`}</td><td><button type="button" class="ri-jump-entry menu_button" data-id="${escapeHtml(detail.retryOf)}">${escapeHtml(String(detail.retryOf).slice(0, 8))}</button></td></tr>`
+                : '',
+            Array.isArray(detail.retryEntryIds) && detail.retryEntryIds.length > 0
+                ? `<tr><td>${t`Retry Attempts`}</td><td>${detail.retryEntryIds.map((rid, idx) => `<button type="button" class="ri-jump-entry menu_button" data-id="${escapeHtml(rid)}">#${idx + 2} (${escapeHtml(String(rid).slice(0, 8))})</button>`).join(' ')}</td></tr>`
+                : '',
+            detail.originalError
+                ? `<tr><td>${t`Original Error`}</td><td class="ri-error-text">${escapeHtml(detail.originalError)}</td></tr>`
+                : '',
+            (pt.finalStatus && pt.finalStatus !== pt.status)
+                ? `<tr><td>${t`Final Status`}</td><td>${buildPlainTextStatusBadge(pt.finalStatus)}</td></tr>`
+                : '',
+        ].filter(Boolean).join('')
+        : '';
+
     return `
  <div class="ri-detail">
  <div class="ri-detail-header">
  <button class="ri-back menu_button">\u2190 ${t`Back`}</button>
+ ${buildAbortButton(detail)}
  <button class="ri-export menu_button" data-id="${escapeHtml(detail.id)}">${t`Export JSON`}</button>
  <input type="text" class="ri-detail-search text_pole" placeholder="${t`Search in this request...`}" value="${escapeHtml(currentDetailSearch)}" />
  </div>
@@ -687,10 +895,12 @@ function buildChatDetailHtml(detail) {
  <tr><td>${t`Model`}</td><td>${escapeHtml(detail.model)}</td></tr>
  ${endpointRow}
  ${keyRow}
+ ${networkProxyRow}
  <tr><td>${t`Stream`}</td><td>${detail.stream ? t`Yes` : t`No`}</td></tr>
  <tr><td>${t`Messages`}</td><td>${detail.messageCount}</td></tr>
  <tr><td>${t`Prompt Chars`}</td><td>${(detail.promptCharLength || 0).toLocaleString()}</td></tr>
  <tr><td>${t`Max Tokens`}</td><td>${detail.maxTokens ?? '\u2014'}</td></tr>
+ ${reasoningEffortRow}
   </table>
  </div>
 
@@ -700,6 +910,7 @@ function buildChatDetailHtml(detail) {
  <tr><td>${t`Status`}</td><td>${statusIcon(detail.status)} ${escapeHtml(detail.status)}</td></tr>
  <tr><td>HTTP</td><td>${detail.httpStatus ?? '\u2014'}</td></tr>
  ${finishRows}
+ ${ptRows}
  <tr><td>${t`Duration`}</td><td>${formatDuration(detail.durationMs)}</td></tr>
  <tr><td>${t`Prompt Tokens`}</td><td>${formatTokens(usage.prompt_tokens)}</td></tr>
  <tr><td>${t`Completion Tokens`}</td><td>${formatTokens(usage.completion_tokens)}</td></tr>
@@ -716,6 +927,13 @@ function buildChatDetailHtml(detail) {
 
 function buildImageDetailHtml(detail) {
     const dims = (detail.width && detail.height) ? `${detail.width} \u00D7 ${detail.height}` : '\u2014';
+    const outputImage = responsePartToImage(detail.outputImage);
+    const outputImageSection = outputImage
+        ? `<div class="ri-detail-section">
+ <h4>${t`Output Image`}</h4>
+ <div class="ri-msg-images">${imageToHtml(outputImage)}</div>
+ </div>`
+        : '';
 
     const endpointRow = detail.endpoint
         ? `<tr><td>${t`Endpoint URL`}</td><td class="ri-mono" title="${escapeHtml(detail.endpoint)}">${escapeHtml(detail.endpoint)}</td></tr>`
@@ -728,6 +946,7 @@ function buildImageDetailHtml(detail) {
  <div class="ri-detail">
  <div class="ri-detail-header">
  <button class="ri-back menu_button">\u2190 ${t`Back`}</button>
+ ${buildAbortButton(detail)}
  <button class="ri-export menu_button" data-id="${escapeHtml(detail.id)}">${t`Export JSON`}</button>
  </div>
 
@@ -759,6 +978,8 @@ function buildImageDetailHtml(detail) {
  </table>
  </div>
  </div>
+
+ ${outputImageSection}
 
  <div class="ri-detail-section">
  <h4>${t`Prompt`}</h4>
@@ -844,7 +1065,10 @@ function buildEmbeddingDetailBody(detail) {
 
     let wireRequestJson = '';
     if (detail.wireRequest != null) {
-        try { wireRequestJson = JSON.stringify(detail.wireRequest, null, 2); } catch { wireRequestJson = String(detail.wireRequest); }
+        // Base64 media payloads are elided so the wire dump stays readable
+        // and the DOM node stays cheap; full bytes remain in the message
+        // image previews and the export endpoint.
+        wireRequestJson = elideBase64Json(detail.wireRequest);
     }
     const wireHit = !!(qLower && wireRequestJson.toLowerCase().includes(qLower));
 
@@ -891,6 +1115,7 @@ function buildEmbeddingDetailHtml(detail) {
  <div class="ri-detail">
  <div class="ri-detail-header">
  <button class="ri-back menu_button">\u2190 ${t`Back`}</button>
+ ${buildAbortButton(detail)}
  <button class="ri-export menu_button" data-id="${escapeHtml(detail.id)}">${t`Export JSON`}</button>
  <input type="text" class="ri-detail-search text_pole" placeholder="${t`Search in this request...`}" value="${escapeHtml(currentDetailSearch)}" />
  </div>
@@ -938,10 +1163,78 @@ function buildDetailHtml(detail) {
     return buildChatDetailHtml(detail);
 }
 
-async function openInspectorPanel() {
+async function readAbortError(res) {
+    let message = `HTTP ${res.status}`;
+    try {
+        const body = await res.json();
+        if (body?.error) message = String(body.error);
+    } catch { /* non-JSON error body */ }
+    return message;
+}
+
+async function abortInspectorRequest({ id, jobId, abortKind }) {
+    if (abortKind === 'job') {
+        const res = await fetch(`/api/generation/${encodeURIComponent(jobId)}/abort`, {
+            method: 'POST',
+            headers: getRequestHeaders(),
+            body: JSON.stringify({ source: 'inspector' }),
+        });
+        if (!res.ok) throw new Error(await readAbortError(res));
+        return;
+    }
+    if (abortKind === 'request') {
+        const res = await fetch(`/api/request-inspector/${encodeURIComponent(id)}/abort`, {
+            method: 'POST',
+            headers: getRequestHeaders(),
+        });
+        if (!res.ok) throw new Error(await readAbortError(res));
+        return;
+    }
+    throw new Error('not_abortable');
+}
+
+async function refreshInspectorView(content) {
+    if (cachedDetail?.id) {
+        const detail = await fetchDetail(cachedDetail.id);
+        cachedDetail = detail;
+        content.html(buildDetailHtml(detail));
+        bindLazyImagePreviews(content[0]);
+        return;
+    }
     const items = await fetchList();
-    const content = $('<div class="ri-container"></div>');
     content.html(buildListHtml(items));
+}
+
+/**
+ * 打开请求检查器弹窗；传入 requestId 时直接定位并展示对应请求详情。
+ *
+ * @param {string} [requestId='']
+ */
+export async function openRequestInspector(requestId = '') {
+    return openInspectorPanel(requestId);
+}
+
+async function openInspectorPanel(initialRequestId = '') {
+    const targetId = String(initialRequestId || '').trim();
+    const content = $('<div class="ri-container"></div>');
+    currentDetailSearch = '';
+    cachedDetail = null;
+    if (targetId) {
+        const detail = await fetchDetail(targetId);
+        if (detail) {
+            cachedDetail = detail;
+            content.html(buildDetailHtml(detail));
+            bindLazyImagePreviews(content[0]);
+        } else {
+            cachedDetail = null;
+            const items = await fetchList();
+            content.html(buildListHtml(items));
+            globalThis.toastr?.info?.(t`Request record not found or expired.`, t`Request Inspector`);
+        }
+    } else {
+        const items = await fetchList();
+        content.html(buildListHtml(items));
+    }
 
     content.on('click', '.ri-filter-btn', function () {
         currentFilter = $(this).data('filter');
@@ -953,7 +1246,7 @@ async function openInspectorPanel() {
         content.find('.ri-list-body').html(buildTableHtml(cachedList));
     });
 
-    content.on('click', '.ri-row', async function () {
+    content.on('click', '.ri-row, .ri-jump-entry', async function () {
         const id = $(this).data('id');
         if (!id) return;
         currentDetailSearch = '';
@@ -962,7 +1255,43 @@ async function openInspectorPanel() {
         const detail = await fetchDetail(id);
         cachedDetail = detail;
         content.html(buildDetailHtml(detail));
+        bindLazyImagePreviews(content[0]);
         content.closest('.popup-content').scrollTop(0);
+    });
+
+    content.on('click', '.ri-pt-raw-toggle', function () {
+        const $btn = $(this);
+        const $region = $btn.closest('.ri-pt-call-region');
+        const showingRaw = $btn.attr('data-mode') === 'raw';
+        if (showingRaw) {
+            $region.find('.ri-pt-raw-view').attr('hidden', 'hidden');
+            $region.find('.ri-pt-parsed-view').removeAttr('hidden');
+            $btn.attr('data-mode', 'parsed').text(t`Show Call Raw Text`);
+        } else {
+            $region.find('.ri-pt-parsed-view').attr('hidden', 'hidden');
+            $region.find('.ri-pt-raw-view').removeAttr('hidden');
+            $btn.attr('data-mode', 'raw').text(t`Show Parsed Calls`);
+        }
+    });
+
+    content.on('click', '.ri-abort, .ri-abort-btn', async function (event) {
+        event.stopPropagation();
+        const $btn = $(this);
+        const id = String($btn.attr('data-id') || '');
+        const jobId = String($btn.attr('data-job-id') || '');
+        const abortKind = String($btn.attr('data-abort-kind') || '');
+        if (!abortKind) return;
+        $btn.prop('disabled', true);
+        try {
+            await abortInspectorRequest({ id, jobId, abortKind });
+            toastr.success(t`Request aborted.`, t`Request Inspector`);
+            await refreshInspectorView(content);
+        } catch (err) {
+            console.error(`[${MODULE_NAME}] Failed to abort request:`, err);
+            toastr.error(t`Failed to abort request.`, t`Request Inspector`);
+        } finally {
+            $btn.prop('disabled', false);
+        }
     });
 
     content.on('click', '.ri-back', async function () {
@@ -979,16 +1308,17 @@ async function openInspectorPanel() {
         const detailType = cachedDetail.type || 'chat';
         if (detailType === 'chat') {
             content.find('.ri-detail-body').html(buildChatDetailBody(cachedDetail));
+            bindLazyImagePreviews(content.find('.ri-detail-body')[0]);
         } else if (detailType === 'embedding') {
             content.find('.ri-detail-body').html(buildEmbeddingDetailBody(cachedDetail));
         }
     });
 
     content.on('click', '.ri-export', function () {
-        const id = $(this).data('id');
+        const id = normalizeRequestId($(this).data('id'));
         if (!id) return;
         const a = document.createElement('a');
-        a.href = `/api/request-inspector/${id}/export`;
+        a.href = `/api/request-inspector/${encodeURIComponent(id)}/export`;
         a.download = '';
         document.body.appendChild(a);
         a.click();

@@ -1,8 +1,8 @@
 /**
  * CardApp Loader - handles CSS scoping, JS loading, container management.
  */
+import { escapeHtml } from '../../lib/html-escape.js';
 
-const MODULE_NAME = 'card-app';
 const CONTAINER_ID = 'card-app-container';
 const SCOPED_STYLE_ID = 'card-app-scoped-style';
 const CONTAINER_SELECTOR = `#${CONTAINER_ID}`;
@@ -252,15 +252,4 @@ export function showError(container, error, onExit) {
         </div>
     `;
     container.querySelector('.card-app-exit-btn')?.addEventListener('click', onExit);
-}
-
-/**
- * Escape HTML special characters.
- * @param {string} str
- * @returns {string}
- */
-function escapeHtml(str) {
-    const div = document.createElement('div');
-    div.textContent = str;
-    return div.innerHTML;
 }

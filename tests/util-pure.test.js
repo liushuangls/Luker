@@ -1,6 +1,8 @@
 import { describe, test, expect, jest } from '@jest/globals';
 import {
     keyToEnv,
+    keyToLukerEnv,
+    getConfigEnvKeys,
     getConfigValue,
     getBasicAuthHeader,
     getHexString,
@@ -34,6 +36,9 @@ import {
     getArrayBufferSlice,
     Cache,
     MemoryLimitedMap,
+    getLanAddressCandidates,
+    buildLanBaseUrlCandidates,
+    createDrainingThrottle,
 } from '../src/util';
 
 describe('keyToEnv', () => {
@@ -50,6 +55,36 @@ describe('keyToEnv', () => {
     });
 });
 
+describe('keyToLukerEnv', () => {
+    test('should convert dotted key to LUKER_ env var format', () => {
+        expect(keyToLukerEnv('extensions.models.speechToText')).toBe('LUKER_EXTENSIONS_MODELS_SPEECHTOTEXT');
+    });
+
+    test('should handle simple key without dots', () => {
+        expect(keyToLukerEnv('disableUpdateCheck')).toBe('LUKER_DISABLEUPDATECHECK');
+    });
+});
+
+describe('getConfigEnvKeys', () => {
+    test('should list compact and snake_case spellings for both prefixes', () => {
+        expect(getConfigEnvKeys('disableUpdateCheck')).toEqual([
+            'LUKER_DISABLEUPDATECHECK',
+            'LUKER_DISABLE_UPDATE_CHECK',
+            'SILLYTAVERN_DISABLEUPDATECHECK',
+            'SILLYTAVERN_DISABLE_UPDATE_CHECK',
+        ]);
+    });
+
+    test('should not duplicate names for all-lowercase dotted keys', () => {
+        expect(getConfigEnvKeys('hostWhitelist.enabled')).toEqual([
+            'LUKER_HOSTWHITELIST_ENABLED',
+            'LUKER_HOST_WHITELIST_ENABLED',
+            'SILLYTAVERN_HOSTWHITELIST_ENABLED',
+            'SILLYTAVERN_HOST_WHITELIST_ENABLED',
+        ]);
+    });
+});
+
 describe('getConfigValue', () => {
     test('should parse env var "false" as boolean false with boolean converter', () => {
         const envKey = keyToEnv('hostWhitelist.enabled');
@@ -57,6 +92,42 @@ describe('getConfigValue', () => {
         process.env[envKey] = 'false';
 
         expect(getConfigValue('hostWhitelist.enabled', true, 'boolean')).toBe(false);
+
+        if (originalValue === undefined) {
+            delete process.env[envKey];
+        } else {
+            process.env[envKey] = originalValue;
+        }
+    });
+
+    test('should prefer the LUKER_ prefixed env var over the SILLYTAVERN_ one', () => {
+        const sillyTavernEnvKey = keyToEnv('hostWhitelist.enabled');
+        const lukerEnvKey = keyToLukerEnv('hostWhitelist.enabled');
+        const originalSillyTavernValue = process.env[sillyTavernEnvKey];
+        const originalLukerValue = process.env[lukerEnvKey];
+        process.env[sillyTavernEnvKey] = 'true';
+        process.env[lukerEnvKey] = 'false';
+
+        expect(getConfigValue('hostWhitelist.enabled', true, 'boolean')).toBe(false);
+
+        if (originalSillyTavernValue === undefined) {
+            delete process.env[sillyTavernEnvKey];
+        } else {
+            process.env[sillyTavernEnvKey] = originalSillyTavernValue;
+        }
+        if (originalLukerValue === undefined) {
+            delete process.env[lukerEnvKey];
+        } else {
+            process.env[lukerEnvKey] = originalLukerValue;
+        }
+    });
+
+    test('should accept the snake_case spelling of a camelCase key', () => {
+        const envKey = 'LUKER_DISABLE_UPDATE_CHECK';
+        const originalValue = process.env[envKey];
+        process.env[envKey] = 'true';
+
+        expect(getConfigValue('disableUpdateCheck', false, 'boolean')).toBe(true);
 
         if (originalValue === undefined) {
             delete process.env[envKey];
@@ -746,5 +817,101 @@ describe('modelIdMatchesFamily', () => {
     test('coerces non-string input via String()', () => {
         expect(modelIdMatchesFamily(null, /^kimi-k3/)).toBe(false);
         expect(modelIdMatchesFamily(undefined, /^kimi-k3/)).toBe(false);
+    });
+});
+
+describe('getLanAddressCandidates', () => {
+    test('drops loopback, internal, and link-local addresses', () => {
+        const interfaces = {
+            lo0: [{ address: '127.0.0.1', family: 'IPv4', internal: true }],
+            eth0: [{ address: '192.168.1.20', family: 'IPv4', internal: false }],
+            en0: [{ address: '169.254.10.5', family: 'IPv4', internal: false }],
+        };
+        expect(getLanAddressCandidates(interfaces)).toEqual([{ address: '192.168.1.20', iface: 'eth0' }]);
+    });
+
+    test('accepts numeric family and sorts private ranges ahead of public ones', () => {
+        const interfaces = {
+            rmnet0: [{ address: '10.5.6.7', family: 4, internal: false }],
+            wlan0: [{ address: '192.168.43.1', family: 4, internal: false }],
+            pub0: [{ address: '203.0.113.9', family: 4, internal: false }],
+        };
+        expect(getLanAddressCandidates(interfaces).map(candidate => candidate.address)).toEqual([
+            '10.5.6.7',
+            '192.168.43.1',
+            '203.0.113.9',
+        ]);
+    });
+
+    test('ignores IPv6 and empty interface slots', () => {
+        const interfaces = {
+            lo0: [{ address: '::1', family: 'IPv6', internal: true }],
+            wlan0: [{ address: 'fe80::1', family: 'IPv6', internal: false }],
+            down0: undefined,
+        };
+        expect(getLanAddressCandidates(interfaces)).toEqual([]);
+    });
+});
+
+describe('buildLanBaseUrlCandidates', () => {
+    const interfaces = {
+        wlan0: [{ address: '192.168.43.1', family: 'IPv4', internal: false }],
+        eth0: [{ address: '10.0.0.5', family: 'IPv4', internal: false }],
+    };
+
+    test('returns nothing when the server is loopback-only', () => {
+        expect(buildLanBaseUrlCandidates('http://127.0.0.1:8000', { listen: false }, interfaces)).toEqual([]);
+    });
+
+    test('substitutes each interface address onto the request origin', () => {
+        expect(buildLanBaseUrlCandidates('http://127.0.0.1:8000', { listen: true }, interfaces)).toEqual([
+            'http://10.0.0.5:8000',
+            'http://192.168.43.1:8000',
+        ]);
+    });
+
+    test('uses the pinned listen address when one is configured', () => {
+        expect(buildLanBaseUrlCandidates(
+            'http://127.0.0.1:8000',
+            { listen: true, listenAddressIPv4: '192.168.1.9' },
+            interfaces,
+        )).toEqual(['http://192.168.1.9:8000']);
+    });
+
+    test('enumerates interfaces when the listen address is a wildcard', () => {
+        expect(buildLanBaseUrlCandidates(
+            'http://127.0.0.1:8000',
+            { listen: true, listenAddressIPv4: '0.0.0.0' },
+            interfaces,
+        )).toHaveLength(2);
+    });
+
+    test('returns nothing for an unparsable primary URL', () => {
+        expect(buildLanBaseUrlCandidates('not a url', { listen: true }, interfaces)).toEqual([]);
+    });
+});
+
+describe('createDrainingThrottle', () => {
+    test('clears pending args before invoking callback so re-entrant run and throws behave cleanly', () => {
+        const seen = [];
+        const throttle = createDrainingThrottle((value) => {
+            seen.push(value);
+            if (value === 'first') {
+                throttle.run('reentrant');
+            } else if (value === 'boom') {
+                throw new Error('callback failed');
+            }
+        }, 60_000);
+
+        throttle.run('first');
+        // Leading call ran synchronously and re-entrantly queued 'reentrant';
+        // flush must drain 'reentrant' rather than dropping it.
+        throttle.flush();
+        expect(seen).toEqual(['first', 'reentrant']);
+
+        // A throwing callback must not leave stale pending args that replay on flush.
+        expect(() => throttle.run('boom')).toThrow('callback failed');
+        throttle.flush();
+        expect(seen).toEqual(['first', 'reentrant', 'boom']);
     });
 });

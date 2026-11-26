@@ -44,7 +44,7 @@ import {
     migrateLegacyAnchorsIfNeeded,
     pickLatestValidSnapshot,
 } from './persistence.js';
-import { STATE_ERROR_REASONS, makeStateError } from '../../state-errors.js';
+import { STATE_ERROR_REASONS, makeStateError } from '../../lib/state-errors.js';
 
 const MODULE_NAME = 'orchestrator';
 
@@ -80,7 +80,7 @@ export function clearCacheForChatChange() {
     latestAnchorMap = null;
 }
 
-export function setLatestAnchorMap(chatKey, anchors) {
+function setLatestAnchorMap(chatKey, anchors) {
     const normalizedChatKey = String(chatKey || '').trim();
     if (!normalizedChatKey) {
         latestAnchorMap = null;
@@ -219,7 +219,7 @@ export function canReuseLatestOrchestrationSnapshot(chatKey, anchor) {
  *
  * Returns the freshly-stored active snapshot, or null when the input
  * was incomplete. Callers that need a UI rebuild after the state
- * changes should run their own `ensureUi` step on the result.
+ * changes should refresh their own view of the result.
  */
 export async function storeCompletedOrchestrationSnapshot(context, anchor, capsuleText, stageOutputs) {
     const chatKey = getChatKey(context);

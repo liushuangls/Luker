@@ -33,9 +33,9 @@ new Popup(content: string | HTMLElement | JQuery, type: POPUP_TYPE, inputValue?:
 |------|------|------|
 | `await popup.show()` | `Promise<string \| number \| boolean \| null>` | 追加 + 显示。resolve 时返回结果值 |
 | `await popup.complete(result)` | `Promise<void>` | 程序化关闭。`onClosing` 取消时返回 `undefined` |
-| `popup.completeAffirmative()` | — | OK 的快捷方式 |
-| `popup.completeNegative()` | — | Cancel 的快捷方式 |
-| `popup.completeCancelled()` | — | Esc 的快捷方式 |
+| `popup.completeAffirmative()` | —— | OK 的快捷方式 |
+| `popup.completeNegative()` | —— | Cancel 的快捷方式 |
+| `popup.completeCancelled()` | —— | Esc 的快捷方式 |
 
 `popup.value` 保存 INPUT 类型的输入字符串；`popup.cropData` 保存 CROP 类型的 data URL。
 
@@ -113,6 +113,19 @@ callPopup(text: string, type: string, ...): Promise<any>
 ```
 
 旧版弹窗助手，使用字符串键的类型（`'text'`、`'confirm'`、`'input'` 等）。请迁移到 `callGenericPopup`，使用数字 `POPUP_TYPE` 值。
+
+### openRequestInspector
+
+```ts
+openRequestInspector(requestId?: string): Promise<void>
+```
+
+打开 Luker 的请求检查器弹窗。传入非空 `requestId` 时直接展示对应请求的详情视图；若记录不存在或已过期，则回退到请求列表并给出提示。
+
+```js
+const ctx = Luker.getContext();
+await ctx.openRequestInspector('req_abc123');
+```
 
 ## 加载器
 
@@ -282,7 +295,7 @@ toastr.error('Import failed: ' + error.message);
 
 ## 共享组件
 
-用于常见扩展抽屉 / 弹窗 UI 模式的可复用 HTML 字符串生成器。每个组件均在各层 API 上暴露。
+用于常见扩展面板 / 弹窗 UI 模式的可复用 HTML 字符串生成器。每个组件均在各层 API 上暴露。
 
 ### renderLukerTabs
 
@@ -296,7 +309,7 @@ renderLukerTabs(options: {
 }): string
 ```
 
-为扩展抽屉或弹窗 UI 渲染一个分页面板。返回完整的 HTML 字符串；显隐由模块加载时挂载的委托点击处理器负责切换，调用方只需把返回的标记插入 DOM 即可。分页选择会持久化到 `extension_settings[moduleName].tabState[scope]`——同一个模块下不同的 `scope` 各自保存独立的选择。
+为扩展面板或弹窗 UI 渲染一个分页面板。返回完整的 HTML 字符串；显隐由模块加载时挂载的委托点击处理器负责切换，调用方只需把返回的标记插入 DOM 即可。分页选择会持久化到 `extension_settings[moduleName].tabState[scope]`——同一个模块下不同的 `scope` 各自保存独立的选择。
 
 各层暴露同一个函数：
 
@@ -344,7 +357,7 @@ renderFieldHelpButton(options: {
 }): string
 ```
 
-渲染一个小小的「?」图标按钮，点击后弹出标题 + 正文的弹窗。用于挂在标签或标题旁的通用字段说明。若需要基于预设槽位解析的帮助文本（preset-slot help），请使用 `renderPresetHelpButton`。
+渲染一个小小的「?」图标按钮，点击后弹出标题 + 正文的弹窗。用于挂在标签或标题旁的通用字段说明。
 
 各层暴露同一个函数：
 

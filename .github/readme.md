@@ -15,6 +15,9 @@
 [![License](https://img.shields.io/github/license/funnycups/Luker.svg?style=flat)](../LICENSE)
 [![Docs](https://img.shields.io/badge/docs-luker.cups.moe-orange?style=flat)](https://luker.cups.moe)
 [![Android APK](https://img.shields.io/badge/download-Android%20APK-3ddc84?style=flat&logo=android&logoColor=white)](https://github.com/funnycups/Luker/releases)
+[![HarmonyOS HAP](https://img.shields.io/badge/build-HarmonyOS%20HAP-000000?style=flat)](https://luker.cups.moe/guide/harmonyos)
+[![iOS IPA](https://img.shields.io/badge/download-iOS%20IPA-000000?style=flat&logo=apple&logoColor=white)](https://github.com/funnycups/Luker/releases)
+[![Desktop app](https://img.shields.io/badge/download-Windows%2C%20macOS%20%26%20Linux-0078d4?style=flat)](https://luker.cups.moe/guide/desktop)
 
 </div>
 
@@ -27,13 +30,19 @@ Luker is a next-generation roleplay chat platform.
 - Edit character cards by talking to the AI, with diffs approved item by item
 - Look up fan material and source lore on the web mid-roleplay
 
-## What is Luker
+### What is Luker
 
-Luker is a purpose-built environment for roleplay with large language models. It ships a graph-based long-term memory, a multi-agent scene planner with a reusable skill library, an AI-assisted character-card studio, a preset assistant, native LAN sync, and a real Android app that runs the whole backend on your phone — all in one install, no third-party extensions required.
+Luker is a purpose-built environment for roleplay with large language models. It ships a unified Workbench (`Alt+W`) for prompt diagnostics and AI-assisted editing, a graph-based long-term memory, a multi-agent scene planner with a reusable skill library and live Run Panel, an AI-assisted character-card studio, a preset assistant, native LAN sync, and a real Android app that runs the whole backend on your phone — all in one install, no third-party extensions required.
 
 Luker is built on [SillyTavern](https://github.com/SillyTavern/SillyTavern) and stays **100% data-compatible** with it. Character cards, world info, presets, and chats move both ways with zero migration cost.
 
 ## Highlights
+
+### Workbench — inspect, diagnose, and iterate in one window
+
+Open **Workbench** (`Alt+W`, wand menu, or the bottom-right entry pill) to break down prompt tokens, run zero-AI local health checks, ask a read-only diagnostic assistant why a reply or request behaved the way it did, and edit presets, character cards, world books, memory structures, and orchestration profiles through conversation with diff review and per-change undo.
+
+→ [Workbench documentation](https://luker.cups.moe/features/workbench)
 
 ### Memory Graph — your characters actually remember
 
@@ -55,13 +64,13 @@ A configurable team of agents runs first and hands off to the writer LLM: distil
 
 Reusable knowledge packs an agent reads on demand: writing rules, voice conventions, anti-cliché checklists. The format is compatible with Anthropic's Claude Skills. The orchestrator's default Director profile ships with bundled skills, and skills can be distributed with a character card or a preset.
 
-<img alt="Skill manager with installed and bundled skills" src="https://raw.githubusercontent.com/funnycups/Luker/release/docs/public/_screenshots/skills/manager-installed-tab.png" width="720">
+<img alt="Skill manager with installed and bundled skills" src="https://raw.githubusercontent.com/funnycups/Luker/release/docs/public/images/skills/manager-installed-tab.png" width="720">
 
 → [Skills documentation](https://luker.cups.moe/features/skills/)
 
 ### CardApp Studio & AI Card Editor — edit cards by talking to an AI
 
-A full IDE for character cards with a CodeMirror-6 editor, an AI chat panel, and diff-based approval of changes, item by item. Regular cards get the popup editor; cards with an embedded **CardApp** — a card-hosted mini-application — open in the full Studio with file tree, live preview, and history.
+Edit character cards and world books directly inside **Workbench**, or open **CardApp Studio** — a full IDE for character cards with a CodeMirror-6 editor, an AI chat panel, file tree, live preview, history, and item-by-item diff approval.
 
 ![CardApp Studio demo](https://raw.githubusercontent.com/funnycups/Luker/release/docs/public/images/branding/cardapp-studio-demo.gif)
 
@@ -69,7 +78,7 @@ A full IDE for character cards with a CodeMirror-6 editor, an AI chat panel, and
 
 ### Preset Assistant — build a preset from a description
 
-Tell the assistant what you want a chat-completion preset to do. It iterates on the preset with you, presenting changes as diffs for review, until it matches — reading parameters, editing prompt entries, and comparing against a reference preset. The same workflow covers orchestrator presets.
+Open **Workbench → AI iteration → Preset** (or click the wand icon on the preset toolbar) and tell the assistant what you want a chat-completion preset to do. It iterates on the preset with you, presenting changes as diffs for review, until it matches — reading parameters, editing prompt entries, comparing against a reference preset, and extracting reusable skills.
 
 <img alt="Preset Assistant" src="https://raw.githubusercontent.com/funnycups/Luker/release/docs/public/images/preset-assistant/cpa-overview.png" width="720">
 
@@ -82,6 +91,28 @@ The Luker backend runs *inside* an Android app. Install the APK, open it, and yo
 ![Android APK demo](https://raw.githubusercontent.com/funnycups/Luker/release/docs/public/images/branding/android-apk-demo.gif)
 
 → [Android app guide](https://luker.cups.moe/guide/android)
+
+### Native HarmonyOS app — the full platform on your device
+
+The Luker backend also runs inside a HarmonyOS app. Build the HAP from source with DevEco Studio, sign it with your own Huawei developer account, and install it — the full server and UI run on a single device, with no terminal tools and no manual Node install.
+
+![HarmonyOS demo](https://raw.githubusercontent.com/funnycups/Luker/release/docs/public/images/branding/harmonyos-demo.gif)
+
+→ [HarmonyOS app guide](https://luker.cups.moe/guide/harmonyos)
+
+### Native iOS app — the full platform on your iPhone and iPad
+
+The Luker backend also runs *inside* an iOS app. Install the unsigned IPA, sign it with your own Apple ID through AltStore or SideStore, and the full server and UI run on a single device — no terminal, no manual Node install, no port forwarding.
+
+![iOS demo](https://raw.githubusercontent.com/funnycups/Luker/release/docs/public/images/branding/ios-demo.gif)
+
+→ [iOS app guide](https://luker.cups.moe/guide/ios)
+
+### Native desktop app — Windows, macOS, and Linux
+
+The Luker backend also runs *inside* a packaged desktop app. Download the installer or the archive for your platform from Releases, open it, allow it past the first-launch security prompt on macOS and Windows, and the full server and UI run in a native window — no terminal, no Node install, no port forwarding.
+
+→ [Desktop app guide](https://luker.cups.moe/guide/desktop)
 
 ### Search Tools — characters can search the web
 
@@ -99,7 +130,7 @@ Pair two Luker instances on the same network. Chats, cards, world info, and sett
 
 Split a long chat at any turn or merge chats; branch history stays consistent. Useful when a scene got out of hand and you want to fork off the interesting parts without losing the rest.
 
-<img alt="Chat merge & split" src="https://raw.githubusercontent.com/funnycups/Luker/release/docs/public/screenshots/chat-merge-split/07-split-dialog-three-segments.png" width="720">
+<img alt="Chat merge & split" src="https://raw.githubusercontent.com/funnycups/Luker/release/docs/public/images/chat-merge-split/07-split-dialog-three-segments.png" width="720">
 
 → [Chat management](https://luker.cups.moe/basics/chat-management)
 
@@ -107,7 +138,7 @@ Split a long chat at any turn or merge chats; branch history stays consistent. U
 
 With TTS enabled, quoted lines in a reply can play with their own speaker's voice. A background pass works out who says which quote — NPCs it discovers appear in the voice map automatically, and names you add in advance are recognized from the first playback.
 
-<img alt="Per-quote play buttons in a chat message" src="https://raw.githubusercontent.com/funnycups/Luker/release/docs/public/screenshots/tts-npc-attribution/03-inline-buttons-zoom.png" width="678">
+<img alt="Per-quote play buttons in a chat message" src="https://raw.githubusercontent.com/funnycups/Luker/release/docs/public/images/tts-npc-attribution/03-inline-buttons-zoom.png" width="678">
 
 → [TTS NPC dialogue attribution](https://luker.cups.moe/features/tts-npc-attribution)
 
@@ -123,7 +154,7 @@ Generation runs on the backend, streamed to the UI over WebSocket. Reload the ta
 
 ---
 
-A long tail of smaller conveniences rounds it out — grouping for presets and prompts, per-chat persona locks, undo toasts, a trace of which World Info entries fired and why, model lists fetched live from each provider. All of them are documented on the [docs site](https://luker.cups.moe).
+A long tail of smaller conveniences rounds it out — grouping for presets and prompts, personas carried by Character Cards, undo toasts, a trace of which World Info entries fired and why, model lists fetched live from each provider. All of them are documented on the [docs site](https://luker.cups.moe).
 
 ## Screenshots
 
@@ -141,7 +172,9 @@ A long tail of smaller conveniences rounds it out — grouping for presets and p
 ## Getting Started
 
 - **Desktop (Node.js)** — `git clone https://github.com/funnycups/Luker.git && cd Luker && npm install && node server.js`. Requires Node.js 24 or newer. → [Getting Started](https://luker.cups.moe/guide/getting-started)
+- **Desktop app** — grab the installer or the archive for your platform from the [Releases](https://github.com/funnycups/Luker/releases) page and install. → [Desktop app guide](https://luker.cups.moe/guide/desktop)
 - **Android APK** — grab the latest signed APK from the [Releases](https://github.com/funnycups/Luker/releases) page and install. → [Android app guide](https://luker.cups.moe/guide/android)
+- **HarmonyOS HAP** — build the unsigned HAP from source, sign it with your Huawei developer account, and install it. → [HarmonyOS app guide](https://luker.cups.moe/guide/harmonyos)
 - **Docker** — `docker compose up` using the compose file in the repository root. → [Getting Started](https://luker.cups.moe/guide/getting-started)
 
 ## From SillyTavern?

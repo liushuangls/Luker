@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { WebSocketServer } from 'ws';
+import { getUserDirectories } from './users.js';
+import { closeTransientOwnerSessions, closeTransientSession, createTransientSession } from './transient-sessions.js';
 import {
     getTaskByRequestId,
     subscribeToJob,
@@ -61,6 +63,14 @@ function eventToFrame(requestId, entry) {
         }
         return { type: 'chunk', request_id: requestId, seq: entry.seq, data: payload };
     }
+    if (data.kind === 'meta') {
+        return {
+            type: 'meta',
+            request_id: requestId,
+            seq: entry.seq,
+            meta: (data.data && typeof data.data === 'object') ? data.data : {},
+        };
+    }
     if (data.kind === 'end') {
         return { type: 'end', request_id: requestId, seq: entry.seq };
     }
@@ -86,6 +96,24 @@ export function createDeliveryServer({ httpServer, verifyTicket, path = '/api/ws
     // help cleaning up.
     const activeSubscriptions = new Map();
 
+    async function openMediaSession(ws) {
+        try {
+            const session = await createTransientSession({
+                userHandle: ws.userHandle,
+                directories: getUserDirectories(ws.userHandle),
+                owner: ws,
+            });
+            if (ws.readyState !== ws.OPEN) {
+                await closeTransientSession(session);
+                return;
+            }
+            sendJson(ws, { type: 'session_opened', session_id: session.id });
+        } catch (error) {
+            console.error('Cannot open temporary media session:', error);
+            sendJson(ws, { type: 'session_error', code: error.code || 'TRANSIENT_SESSION_FAILED', message: error.message });
+        }
+    }
+
     function activeSubsKey(userHandle, requestId) {
         return `${userHandle}\u0000${requestId}`;
     }
@@ -102,8 +130,7 @@ export function createDeliveryServer({ httpServer, verifyTicket, path = '/api/ws
             console.warn('[ws-delivery] upgrade socket error:', err?.code || err?.message || err);
         });
         let userInfo;
-        try { userInfo = verifyTicket(extractTicket(req)); }
-        catch (err) {
+        try { userInfo = verifyTicket(extractTicket(req)); } catch (err) {
             socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
             socket.destroy();
             return;
@@ -137,8 +164,7 @@ export function createDeliveryServer({ httpServer, verifyTicket, path = '/api/ws
         });
         ws.on('message', (raw) => {
             let msg;
-            try { msg = JSON.parse(String(raw)); }
-            catch { return; }
+            try { msg = JSON.parse(String(raw)); } catch { return; }
             if (!msg || typeof msg !== 'object') return;
 
             // App-level heartbeat: client echoes back our ping. Bump lastPongAt
@@ -148,12 +174,16 @@ export function createDeliveryServer({ httpServer, verifyTicket, path = '/api/ws
                 return;
             }
 
+            if (msg.type === 'session_open') {
+                void openMediaSession(ws);
+                return;
+            }
+
             if (msg.type === 'subscribe' || msg.type === 'resume') {
                 const requestId = String(msg.request_id || '');
                 if (!requestId) return;
                 let job;
-                try { job = getTaskByRequestId(requestId, ws.userHandle); }
-                catch (err) {
+                try { job = getTaskByRequestId(requestId, ws.userHandle, msg.transient_session_id); } catch (err) {
                     console.warn(`[ws-delivery] subscribe forbidden user=${ws.userHandle} request_id=${requestId}`);
                     sendJson(ws, { type: 'error', request_id: requestId, code: 'forbidden', message: 'access denied' });
                     return;
@@ -203,7 +233,7 @@ export function createDeliveryServer({ httpServer, verifyTicket, path = '/api/ws
         ws.on('close', (code, reason) => {
             console.info(`[ws-delivery] closed user=${ws.userHandle} code=${code} reason="${String(reason || '')}" subs=${ws.subscriptions.size}`);
             for (const [requestId, unsub] of ws.subscriptions.entries()) {
-                try { unsub(); } catch {}
+                try { unsub(); } catch { /* ignore */ }
                 // Only release the active-subscriptions slot if we still own
                 // it — a newer socket may have already evicted us above.
                 const key = activeSubsKey(ws.userHandle, requestId);
@@ -211,6 +241,9 @@ export function createDeliveryServer({ httpServer, verifyTicket, path = '/api/ws
                 if (current && current.ws === ws) activeSubscriptions.delete(key);
             }
             ws.subscriptions.clear();
+            void closeTransientOwnerSessions(ws).catch(error => {
+                console.error('Temporary media cleanup after socket close failed:', error);
+            });
         });
     });
 
@@ -239,7 +272,17 @@ export function createDeliveryServer({ httpServer, verifyTicket, path = '/api/ws
         close() {
             clearInterval(heartbeatTimer);
             httpServer.off('upgrade', onUpgrade);
-            wss.close();
+            const closing = [];
+            for (const client of wss.clients) {
+                if (client.readyState !== client.CLOSED) {
+                    closing.push(new Promise((resolve) => client.once('close', resolve)));
+                    client.terminate();
+                }
+            }
+            return Promise.all([
+                new Promise((resolve) => wss.close(resolve)),
+                ...closing,
+            ]);
         },
     };
 }

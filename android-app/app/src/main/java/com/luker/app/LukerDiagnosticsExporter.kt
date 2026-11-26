@@ -34,7 +34,10 @@ object LukerDiagnosticsExporter {
      * - bootstrap.log (last MAX_BOOTSTRAP_LOG_BYTES bytes if larger)
      * - luker-last-jvm-crash.txt, luker-last-crash-report.txt,
      *   luker-last-webview-crash-report.txt, luker-last-native-tombstone.pb
-     *   from `filesDir/` (whichever exist)
+     *   from `filesDir/` (whichever exist), plus exit-history.txt with every
+     *   ApplicationExitInfo record the system still holds
+     * - debug-trail.txt from the on-disk trail, which survives the run that
+     *   produced the crash
      * - every `report.*.json` and `*.heapsnapshot` Node wrote to the runtime
      *   root (newest first)
      *
@@ -61,12 +64,20 @@ object LukerDiagnosticsExporter {
                 writeFileEntry(zip, "crashes/${file.name}", file)
             }
 
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val exitHistory = runCatching { LukerCrashCapture.collectExitHistory(context) }
+                    .getOrElse { "exit-history: <failed: ${it.message ?: it.javaClass.simpleName}>" }
+                writeEntry(zip, "crashes/exit-history.txt", exitHistory.toByteArray(Charsets.UTF_8))
+            }
+
             for (file in LukerRuntimeManager.listNodeDiagnosticArtifacts(context)) {
                 writeFileEntry(zip, "node/${file.name}", file)
             }
 
-            val trail = runCatching { LukerDebugTrail.dumpAll() }.getOrDefault("")
+            val trail = runCatching { LukerDebugTrail.readPersisted() }.getOrDefault("")
+                .ifEmpty { runCatching { LukerDebugTrail.dumpAll() }.getOrDefault("") }
             writeEntry(zip, "debug-trail.txt", trail.toByteArray(Charsets.UTF_8))
+            LukerDebugTrail.rotatedTrailFile()?.let { writeFileEntry(zip, "debug-trail.old.log", it) }
 
             val currentLogcat = LukerLogcatTail.currentLogFile(context)
             if (currentLogcat.isFile) {
@@ -77,7 +88,7 @@ object LukerDiagnosticsExporter {
                 writeFileEntry(zip, "logcat/last.log", lastLogcat)
             }
 
-            runCatching { addCdpEntries(zip) }
+            runCatching { addCdpEntries(context, zip) }
                 .onFailure {
                     writeEntry(zip, "cdp/error.txt", ("CDP snapshot error: ${it.message ?: it.javaClass.simpleName}").toByteArray(Charsets.UTF_8))
                 }
@@ -159,7 +170,19 @@ object LukerDiagnosticsExporter {
         zip.closeEntry()
     }
 
-    private fun addCdpEntries(zip: ZipOutputStream) {
+    internal fun collectLatestTraceFile(cdpDir: File): File? {
+        if (!cdpDir.isDirectory) return null
+        return cdpDir.listFiles { f ->
+            f.isFile &&
+                f.name.startsWith("luker-trace-") &&
+                f.name.endsWith(".json") &&
+                f.length() > 0L
+        }?.maxWithOrNull(
+            compareBy<File> { it.lastModified() }.thenBy { it.name },
+        )
+    }
+
+    private fun addCdpEntries(context: Context, zip: ZipOutputStream) {
         val (current, bytesLimit) = LukerCdpCollector.snapshotForExport()
         if (current != null && current.isFile && bytesLimit > 0L) {
             zip.putNextEntry(ZipEntry("cdp/current.jsonl"))
@@ -179,6 +202,10 @@ object LukerDiagnosticsExporter {
         val last = LukerCdpCollector.lastRingFile()
         if (last != null && last.isFile) {
             writeFileEntry(zip, "cdp/last.jsonl", last)
+        }
+        val latestTrace = collectLatestTraceFile(File(context.filesDir, LukerCdpCollector.CDP_DIR_NAME))
+        if (latestTrace != null && latestTrace.isFile) {
+            writeFileEntry(zip, "cdp/${latestTrace.name}", latestTrace)
         }
     }
 

@@ -2,7 +2,7 @@
 
 `context.skills.*` is the JavaScript surface for installing, reading, editing, and packaging skills. Extensions reach for it through `Luker.getContext()`; CardApps reach for the same shape on their `ctx.skills`.
 
-Skills are the [knowledge packs](/features/skills/) the orchestrator uses; this API is the read/write transport that backs the skill manager subpanel, the inline editor, and the iter-studio's skill tools.
+Skills are the [knowledge packs](/features/skills/) the orchestrator uses; this API is the read/write transport that backs the skill manager subpanel, the inline editor, and Workbench's AI iteration skill tools.
 
 ::: tip Read the user-facing docs first
 For the conceptual model — scopes, visibility policy, embed lifecycle — start at [Skills overview](/features/skills/). This page is the API reference.
@@ -100,13 +100,13 @@ readFile(opts: {
 }): Promise<{
   content: string,
   totalLines: number,
-  truncated: boolean,
+  sha256: string,
 }>
 ```
 
 - `path` defaults to `SKILL.md`. Pass a sub-path like `references/checklist.md` to read other files.
 - `offset` and `limit` operate on lines (1-based).
-- Server enforces a 50 KB response cap. If the response is capped, `truncated: true` — re-call with `offset` to continue.
+- `sha256` is the hash of the whole file, also when `offset` / `limit` return a slice. Pass it to `writeFile` as `expectedSha256` so the write fails if the file changed after this read.
 
 ### `listFiles(opts)`
 
@@ -166,10 +166,15 @@ writeFile(opts: {
   path: string,
   content: string,
   expectedSha256?: string,  // optimistic concurrency
+  expectAbsent?: boolean,   // create only
 }): Promise<{ sha256: string }>
 ```
 
-If `expectedSha256` is supplied and doesn't match the current file's hash, the write fails with a `409` conflict — useful for editor-style concurrent-edit detection.
+If `expectedSha256` is supplied and doesn't match the current file's hash, the write fails with a `400` error — useful for editor-style concurrent-edit detection.
+
+With `expectAbsent: true` the write fails with a `409` error when the file already exists.
+
+These refusals set `err.body.code` to `sha256_mismatch` or `file_exists`.
 
 The returned `sha256` is the new file's content hash.
 
@@ -250,11 +255,15 @@ If a same-named skill exists in the target scope:
 - Same content (hash matches) → silently no-op.
 - Different content → throws unless `conflictStrategy: 'replace'`. Use `'skip'` to no-op on conflict.
 
-### `delete(scope, name)`
+### `delete(scope, name, opts?)`
 
 ```ts
-delete(scope: SkillScope, name: string): Promise<void>
+delete(scope: SkillScope, name: string, opts?: {
+  expectedInstalledHash?: string,
+}): Promise<void>
 ```
+
+If `expectedInstalledHash` is supplied and doesn't match the hash of the skill's files on disk, the delete fails with a `400` error and `err.body.code` set to `installed_hash_mismatch`; the skill is kept.
 
 Removes the skill directory atomically. Orchestrator profiles that referenced the skill keep their (now-stale) name in `skills.visible` — references soft-fail at dispatch.
 
@@ -307,6 +316,28 @@ listBundledManifest(): Promise<Array<{
   description: string,
 }>>
 ```
+
+## Orchestrator visibility policy
+
+An orchestrator profile carries a `skills` block. The mode-level block sits at the profile root; each agent can override it.
+
+| Mode | Mode-level block | Per-agent override |
+|---|---|---|
+| director | `skills` | `mainAgent.skills`, `subAgents[].skills` |
+| loop | `skills` | `loopAgent.skills` |
+| spec | `skills` | `nodes[].skills` |
+| agenda | `skills` | `planner.skills`, `workers[].skills` |
+| single | `skills` | `node.skills` |
+
+`visible` and `deny` are name lists without scope prefixes. At dispatch, the runtime resolves them:
+
+- No `visible`, or an empty list: the agent inherits the mode-level `visible`.
+- `visible` starts with `"+"`: the mode-level list plus the remaining entries.
+- Otherwise: the agent's list replaces the mode-level list.
+- `deny` is the union of both levels and takes precedence over `visible`.
+- `"*"` in `visible` means every installed skill.
+
+Names are matched across physical scopes with the usual precedence: character > preset > global.
 
 ## Transport
 

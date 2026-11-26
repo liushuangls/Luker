@@ -1,6 +1,6 @@
 # 聊天与状态
 
-读取聊天数据、发送和编辑消息、持久化聊天元数据、按聊天 / 按角色存储状态的相关 API。
+读取聊天数据、发送和编辑消息、持久化聊天元数据、按聊天 / 按角色 / 按用户全局存储状态的相关 API。
 
 ## 聊天数据（只读）
 
@@ -23,7 +23,7 @@
 自行驱动 LLM 请求的插件（多智能体编排、记忆图整理、迭代重建等）需要把聊天历史变成 prompt 消息。不要自行遍历 `context.chat`：
 
 - **深度计算很容易出错。** 带 `minDepth` / `maxDepth` 的正则脚本期望的深度是从可用聊天的末尾起算（跳过系统楼层）。自行编写的遍历通常用数组位置当深度——那是另一个数字。
-- **裸 `.mes` 会漏掉正则。** 主生成管线在文本进入模型前会把每个楼层均过一遍用户的正则脚本。自行编写的遍历会把原始文本提供给 agent，而主聊天里看到的是改写后的文本。
+- **裸 `.mes` 会漏掉正则。** 主聊天在文本进入模型前会把每个楼层均过一遍用户的正则脚本。自行编写的遍历会把原始文本提供给 agent，而界面上看到的是改写后的文本。
 
 ### readPluginFloors
 
@@ -37,9 +37,9 @@ context.readPluginFloors(options?: {
 }): FloorRecord[]
 ```
 
-把当前聊天读成可直接进 prompt 的楼层记录。只遍历 `context.chat` 一次，每个楼层均携带真实的「距末尾深度」经过一次插件正则通道——脚本上的 `maxDepth` 在这里和在主管线里含义一致。
+把当前聊天读成可直接进 prompt 的楼层记录。只遍历 `context.chat` 一次，每个楼层均携带真实的「距末尾深度」经过一次插件正则处理——脚本上的 `maxDepth` 在这里和在主聊天里含义一致。
 
-过滤器决定返回哪些记录；返回的每条记录始终带有下面表格里的全部字段。默认角色白名单会排除系统楼层，与主管线对它们的处理一致。传 `roles: ['user', 'assistant', 'system']` 可以把它们加回来——这类记录的 `depth` 为 `undefined`，因为系统楼层不在深度编号之内。
+过滤器决定返回哪些记录；返回的每条记录始终带有下面表格里的全部字段。默认角色白名单会排除系统楼层，与主聊天对它们的处理一致。传 `roles: ['user', 'assistant', 'system']` 可以把它们加回来——这类记录的 `depth` 为 `undefined`，因为系统楼层不在深度编号之内。
 
 | 字段 | 类型 | 说明 |
 |------|------|------|
@@ -49,7 +49,7 @@ context.readPluginFloors(options?: {
 | `is_user` | `boolean` | 是否由用户写入 |
 | `is_system` | `boolean` | 是否为系统消息 |
 | `mesRaw` | `string` | 原始 `.mes` 文本，未做任何处理 |
-| `mesCooked` | `string` | 经过插件正则通道后的文本 |
+| `mesCooked` | `string` | 经过插件正则处理后的文本 |
 
 绝大多数场景应使用 `mesCooked`：注入定位跟随作者身份（`is_user` → 用户输入规则，否则 AI 输出规则），插件作用域的正则脚本会在读取时按该楼层的真实聊天深度套用。
 
@@ -93,16 +93,28 @@ const result = await ctx.generateTask({ taskMessages });
 
 派发层的正则 pass 只处理 `role: 'user'` 或 `'assistant'` 且 content 为字符串的消息。工具流量（`tool_result` 等）一律不动。因此嵌入 tool JSON 的楼层文本保持 `readPluginFloors` 读取时完成正则处理后的样子——不会被二次套用，历史经工具重放时也不会有重复处理的风险。
 
-响应方向同样无需任何操作：子代理输出经工具信封重新进入 LLM 上下文（例如父 agent 消费子代理的报告）时，核心会在送达前自动完成正则处理。插件侧代码永远不需要自行套用正则。
+响应方向同样无需任何操作：插件请求返回的助手正文由核心在 `generateTask` 内完成正则处理后才会 resolve，子代理输出经工具结果重新进入 LLM 上下文时也走同一套处理。插件侧代码永远不需要自行套用正则。
 
-### 哪些正则规则在哪条通道生效
+### 哪些正则规则应用在哪些位置
 
-规则的生效范围在不同通道之间划分得很干净：
+规则的消息目标与短暂视图互相独立。
 
-- `promptOnly` 规则绝不会出现在插件请求中——它们只在主生成管线内生效
-- `pluginOnly` 规则**只**出现在插件请求中——主管线看不到它们
+**消息目标**
 
-标记均未勾选的规则对哪条通道均不生效——它改写的是存储的聊天历史本身，在消息编辑或保存时套用。
+- `placement` 收窄规则处理的消息类型。没有 placement 的规则只在带插件回复应用点时执行。
+- `pluginLanes: ['request']` 规则作用于进入插件请求的文本：楼层文本、插件拼写的消息、世界信息；至少需要一个 `placement`。
+- `pluginLanes: ['reply']` 规则作用于插件请求返回的助手正文，`placement` 不参与这个位置。
+- 两个插件应用点各为独立文本，规则在两者上各执行一次。
+
+**短暂**
+
+- `promptOnly` 规则作用于主聊天发送给模型的提示词。
+- `markdownOnly` 规则作用于聊天显示。
+- 至少有一个 placement、未勾选短暂选项且不带插件应用点的规则会改写存储的聊天历史本身，在消息编辑或保存时套用。只带插件应用点的规则不会。
+
+插件应用点、`promptOnly` 与 `markdownOnly` 互相独立，每个已选择的选项仅增加自己对应的处理。
+
+面向用户的说明见[正则规则作用范围](/zh-CN/features/regex-scope)。
 
 ## 消息 API
 
@@ -382,7 +394,7 @@ createFloorState(options: { namespace: string }): Promise<FloorStateInstance>
 
 在插件或 CardApp 里使用 `getContext().createFloorState({ namespace })`。每个实例绑定一个命名空间；如果业务状态分多块，请创建多个实例。
 
-所有执行写入的实例方法（`update`、`patch`、`reset`、`destroy({ purge: true })`）和读取方法（`get`）均返回一个 envelope —— 它们永不抛出。检查 `result.ok` 并根据 `result.reason` 切换处理失败模式，见[错误原因](#错误原因-1)。
+所有执行写入的实例方法（`update`、`patch`、`reset`、`destroy({ purge: true })`）和读取方法（`get`）均返回一个结果对象 —— 它们永不抛出。检查 `result.ok` 并根据 `result.reason` 切换处理失败模式，见[错误原因](#错误原因-1)。
 
 ```js
 const ctx = SillyTavern.getContext();
@@ -421,6 +433,28 @@ reducer 必须返回普通对象。返回数组、基础类型、`null`、`undef
 ::: warning 行为变更（2026-06-28）
 `fs.update` reducer 内部抛出的异常现在会被捕获并以 `{ok: false, reason: 'VALIDATION_ARGS', hint: 'reducer threw: ...'}` 形式返回，而不再向上冒泡。原本依赖异常抛出的插件代码需要改为检查 `result.ok` 与 `result.hint`。
 :::
+
+### readFloorStateSnapshot
+
+```ts
+readFloorStateSnapshot(options: { namespace: string }): Promise<
+    | { ok: true, state: object | null }
+    | { ok: false, state: null, reason: string, hint?: string }
+>
+```
+
+获取当前聊天指定楼层状态命名空间的纯只读快照。该函数读取 `<namespace>__floor_log` 并在内存中按当前聊天的活动 swipe 重放幸存提交，不会注册楼层状态实例、不会触发历史数据迁移、不会写入孤儿备份，也不会修改任何持久化聊天状态。
+
+- 提交日志为空时返回 `{ ok: true, state: null }`。
+- 失败时返回 `{ ok: false, state: null, reason, hint? }`，`reason` 取值来自 `STATE_ERROR_REASONS`（包括 `VALIDATION_ARGS`、无活动聊天时的 `VALIDATION_TARGET`、`REPLAY_BROKEN`、`TRANSPORT_ERROR`、`HTTP_ERROR`）。
+
+```js
+const ctx = Luker.getContext();
+const snap = await ctx.readFloorStateSnapshot({ namespace: 'my-plugin' });
+if (snap.ok) {
+    console.log('Current floor state:', snap.state);
+}
+```
 
 ### 整盘替换日志（导入 / 重建）
 
@@ -503,7 +537,7 @@ context.buildObjectPatchOperationsAsync(
 - `instance.reset(commits): Promise<{ok: true} | {ok: false, reason, hint}>`——原子性整盘替换日志为给定提交列表。用于导入 / 重建 / 重置类工作流。每条提交均会被校验，任意一条结构非法或 `floor` 越界，整批拒绝。
 - `instance.get(): Promise<{ok: true, state} | {ok: false, state: null, reason, hint}>`——读取当前 materialized 状态。按需对日志做重放（以当前 swipe map 为准），不读独立的 data 命名空间。
 - `instance.ready(): Promise<void>`——所有在飞写入完成时解决。
-- `instance.destroy(options?): Promise<{ok: true} | {ok: false, reason, hint}>`——从注册表移除实例。传 `{ purge: true }` 时同时把该命名空间的状态从磁盘抹除（用于永久重置 / 抹除场景）。不带 `purge` 调用时，同步的注销路径也返回 envelope 以保持一致。
+- `instance.destroy(options?): Promise<{ok: true} | {ok: false, reason, hint}>`——从注册表移除实例。传 `{ purge: true }` 时同时把该命名空间的状态从磁盘抹除（用于永久重置 / 抹除场景）。不带 `purge` 调用时，同步的注销路径也返回结果对象以保持一致。
 
 ### 错误原因
 
@@ -564,7 +598,7 @@ context.resolveChatStateTarget(target?: { chatId?: string, characterId?: number 
 角色状态是绑定到角色卡本身的持久化存储，在该角色的所有聊天之间共享。与聊天状态（仅在单个聊天内有效）不同，角色状态适合存储跨聊天的角色级别配置。
 
 ::: warning 行为变更（2026-06-28）
-角色状态 API 在 HTTP 失败时不再抛出异常，改为返回 `{ok, state, reason, hint}` envelope（与聊天状态一致）。如果你的插件原本写了 `try { await ctx.getCharacterState(...) } catch (e) { ... }`，请改用 `if (!result.ok) { ... }`。
+角色状态 API 在 HTTP 失败时不再抛出异常，改为返回 `{ok, state, reason, hint}` 结果对象（与聊天状态一致）。如果你的插件原本写了 `try { await ctx.getCharacterState(...) } catch (e) { ... }`，请改用 `if (!result.ok) { ... }`。
 :::
 
 ### getCharacterState
@@ -715,6 +749,177 @@ if (!result.ok) {
 | API | `getCharacterState` / `getCharacterStateBatch` / `setCharacterState` / `updateCharacterState` / `deleteCharacterState` | `getChatState` / `getChatStateBatch` / `updateChatState` / `deleteChatState` |
 | 存储位置 | 卡片旁边的状态文件 | 聊天元数据 |
 
+## 全局状态
+
+全局状态按当前已认证用户账号隔离持久化存储，独立于 `settings.json` 保存，在当前用户的全部角色与聊天之间共享，适合存放插件全局配置、跨角色索引、工作台布局与结构化文档。
+
+以下客户端辅助函数均在 Layer 1 的 `public/scripts/extensions.js`、Layer 2 的 `globalThis.lukerContext` 与 Layer 3 的 `Luker.getContext()` 一致暴露。
+
+### 命名空间规则
+
+全局状态的命名空间为保留大小写、去除首尾空白后的非空字符串。校验分为客户端与服务端两层：
+
+- **客户端校验，失败返回 `reason: 'VALIDATION_ARGS'`：** 拒绝非字符串值、`.trim()` 后为空的字符串，以及包含 `/`、`\`、`..`、`\0`、以 `.` 开头或含 ASCII 控制字符 `\x00-\x1f`、`\x7f` 的命名空间。
+- **服务端校验，返回 HTTP 400，客户端映射为 `reason: 'HTTP_ERROR'`：** 在上述检查之外，通过 `assertSafeRepoNameShape` 额外拒绝以 `.json` 或 `.jsonl` 结尾以及包含文件名不安全字符如 `<`、`>`、`:`、`"`、`|`、`?`、`*` 的命名空间；写入路由 `/api/state/set` 与 `/api/state/patch` 还通过 `assertSafeRepoName` 限制 UTF-8 编码长度不超过 128 字节，读取与删除路由仍允许访问超过该长度的既有命名空间。
+
+### getGlobalState
+
+```ts
+getGlobalState(
+  namespace: string,
+): Promise<
+  | { ok: true, state: object | null }
+  | { ok: false, state: null, reason: string, hint: string }
+>
+```
+
+经由浏览器 HTTP 资源缓存与 `GET /api/state/get` 读取指定命名空间的全局状态。成功时返回 `{ok: true, state}`，其中 `state` 为已存储的对象，命名空间无数据时为 `null`。失败时返回 `{ok: false, state: null, reason, hint}` —— 见下方[错误原因](#错误原因-3)。
+
+| 参数 | 说明 |
+|------|------|
+| `namespace` | 保留大小写的存储命名空间，通常使用插件标识符，如 `'my-extension'` |
+
+### getGlobalStateBatch
+
+```ts
+getGlobalStateBatch(
+  namespaces: string[],
+): Promise<
+  | { ok: true, results: Map<string, { ok: true, state: object | null }> }
+  | { ok: false, results: Map<string, never>, reason: string, hint: string }
+>
+```
+
+经由已缓存的 `GET /api/state/get` 路径并发读取多个去重后的全局状态命名空间。传入的命名空间会去除首尾空白并去重；空数组会在本地直接返回 `{ok: true, results: new Map()}` 而不发起 HTTP 请求，而 `POST /api/state/get-batch` 端点则要求非空数组。若列表中存在未通过客户端校验的命名空间，调用会立即以 `reason: 'VALIDATION_ARGS'` 返回失败。成功时返回 `{ok: true, results}`，其中 `results` 是以命名空间为键的 `Map`，每条结果本身为 `{ok: true, state}`，缺失的命名空间对应 `{ok: true, state: null}`。失败时返回 `{ok: false, results: <空 Map>, reason, hint}`。
+
+### setGlobalState
+
+```ts
+setGlobalState(
+  namespace: string,
+  data: object,
+): Promise<
+  | { ok: true, state: object }
+  | { ok: false, reason: string, hint: string }
+>
+```
+
+通过 `POST /api/state/set` 以整份文档覆盖的方式写入指定命名空间的全局状态，并使该命名空间的读取缓存失效。`data` 必须是可 JSON 序列化的普通对象；`/api/state/set` 不接受 `null`，删除条目请使用 `deleteGlobalState()`。非平凡负载建议优先使用 `updateGlobalState()`，`setGlobalState()` 每次均会传输整份文档。成功时返回 `{ok: true, state}` 回显写入的 `data`；失败时返回 `{ok: false, reason, hint}`。
+
+| 参数 | 说明 |
+|------|------|
+| `namespace` | 存储命名空间 |
+| `data` | 要存储的普通对象 |
+
+### patchGlobalState
+
+```ts
+patchGlobalState(
+  namespace: string,
+  operations: RFC6902Operation[],
+): Promise<
+  | { ok: true, applied: number, created: boolean }
+  | { ok: false, reason: string, hint: string }
+>
+```
+
+通过 `POST /api/state/patch` 原子性应用非空的 RFC 6902 JSON Patch 操作数组，并使该命名空间的读取缓存失效。若状态尚不存在，服务端会以 `{}` 为基线初始化并返回 `created: true`。成功时返回 `{ok: true, applied, created}`；遇到 HTTP 409 的 `test` 操作失败或父路径缺失时返回 `{ok: false, reason: 'CONFLICT', hint}`；校验、HTTP 或传输失败返回 `{ok: false, reason, hint}`。绝大多数场景建议使用 `updateGlobalState()`，无需手动构造 patch 操作。
+
+| 参数 | 说明 |
+|------|------|
+| `namespace` | 存储命名空间 |
+| `operations` | 非空的 RFC 6902 patch 操作数组 |
+
+### updateGlobalState
+
+```ts
+updateGlobalState(
+  namespace: string,
+  updater: (currentState: object, meta: { attempt: number, namespace: string })
+    => object | null | undefined | Promise<object | null | undefined>,
+  options?: { maxOperations?: number, maxRetries?: number, asyncDiff?: boolean },
+): Promise<
+  | { ok: true, state: object | null, updated: boolean, created?: boolean }
+  | { ok: false, reason: string, hint: string }
+>
+```
+
+**推荐的读—改—写接口。** 先使读取缓存失效并拉取最新状态，再将深拷贝传入 `updater`，状态不存在时传入 `{}`。系统在内部通过 `buildObjectPatchOperationsAsync()` 生成最小 RFC 6902 差异，并在 `options.asyncDiff === false` 时改走同步计算，仅通过 `patchGlobalState()` 传输变更切片。`updater` 返回 `null`、`undefined` 或未产生差异的对象时，不发起写入并直接返回 `{ok: true, state, updated: false}`。遇到 409 并发冲突时会自动重试，重试次数由 `options.maxRetries` 控制，默认为 `1`；`options.maxOperations` 默认为 `2000`。该函数永不抛出异常，reducer 抛错或返回非普通对象均会以 `reason: 'VALIDATION_ARGS'` 上报。
+
+```js
+await context.updateGlobalState('my-plugin', (current = {}) => ({
+  ...current,
+  counter: (current.counter || 0) + 1,
+  lastUpdated: Date.now(),
+}));
+```
+
+### deleteGlobalState
+
+```ts
+deleteGlobalState(
+  namespace: string,
+): Promise<{ ok: true } | { ok: false, reason: string, hint: string }>
+```
+
+通过 `POST /api/state/delete` 删除指定命名空间的全局状态，并使读取缓存失效。该操作具有幂等性，状态不存在时同样返回成功。成功时返回 `{ok: true}`；失败时返回 `{ok: false, reason, hint}`。
+
+### 最佳实践
+
+- 优先使用 `updateGlobalState()` 进行读—改—写，不要手动串联 `getGlobalState()` 与 `setGlobalState()` 或 `patchGlobalState()`。
+- `setGlobalState()` 仅用于初次写入或有意整份替换文档；移除命名空间请使用 `deleteGlobalState()`。
+- 负载保持为可 JSON 序列化的普通对象，不支持顶层数组或基本类型。
+- 检查 `result.ok` 并按 `result.reason` 分支处理，不要直接翻译 `hint`。
+
+### 错误原因
+
+每次调用失败均会返回 `{ok: false, reason, hint}`。可能的 `reason` 值：
+
+| Reason | 触发时机 | 建议处理 |
+|---|---|---|
+| `VALIDATION_ARGS` | 未通过客户端命名空间校验、`operations` 为空、`updater` 非函数、reducer 抛错或返回值非普通对象 | 修正调用方参数或 reducer 实现 |
+| `CONFLICT` | `patchGlobalState()` 返回 HTTP 409，或 `updateGlobalState()` 用尽 `maxRetries` | 重新读取当前状态后再试 |
+| `HTTP_ERROR` | 其他非 2xx HTTP 响应，包括服务端命名空间或负载校验返回的 HTTP 400 | 检查 `hint` 中的状态码并向用户提示错误 |
+| `TRANSPORT_ERROR` | `fetch` 抛出异常：网络错误、CORS 或请求中止 | 重试或向用户提示网络错误 |
+
+`hint` 字段为英文、不超过 120 字符的可操作诊断信息。面向用户的本地化文案请根据 `reason` 切换，不要直接翻译 `hint`。
+
+示例：
+
+```js
+const result = await context.updateGlobalState('my-ext', (cur) => ({ ...cur, x: 1 }));
+if (!result.ok) {
+    switch (result.reason) {
+        case 'CONFLICT':
+            toastr.warning(t('保存时与其他写入冲突，请重试。'));
+            break;
+        case 'HTTP_ERROR':
+        case 'TRANSPORT_ERROR':
+            toastr.error(t('无法连接服务器，更改未保存。'));
+            break;
+        case 'VALIDATION_ARGS':
+            console.error('[my-ext] 参数错误：', result.hint);
+            break;
+        default:
+            console.warn('[my-ext] 保存失败：', result.reason, result.hint);
+    }
+    return;
+}
+```
+
+### HTTP 端点 `/api/state/*`
+
+全局状态按用户存储在 `globalStates` 仓库桶中，文件系统后端位于 `states/` 目录，SQLite / Postgres / MySQL 后端位于 `named_docs` 表。`/api/state` 路由如下：
+
+| 方法 | 路径 | 请求 | 响应 |
+|------|------|------|------|
+| `GET` | `/api/state/get` | 查询参数：`namespace`、`account` | `{ ok: true, data: object \| null }`，附带 `ETag` 与 `Cache-Control: private, no-cache, max-age=1`；缓存命中返回 `304`，错误返回 `400` / `403` / `500` `{ code, resource, detail }` |
+| `POST` | `/api/state/get` | 请求体：`{ namespace }` | `{ ok: true, data: object \| null }` |
+| `POST` | `/api/state/get-batch` | 请求体：`{ namespaces: string[] }` | `{ ok: true, data: Record<string, object \| null> }`，要求非空数组并在服务端去重 |
+| `POST` | `/api/state/set` | 请求体：`{ namespace, data }` | `{ ok: true }`，`data` 必须为普通对象 |
+| `POST` | `/api/state/patch` | 请求体：`{ namespace, operations }` 或 `{ namespace, operation }` | `{ ok: true, applied: number, created: boolean }`，冲突返回 `409` `{ error, code }`，非法操作返回 `400` |
+| `POST` | `/api/state/delete` | 请求体：`{ namespace }` | `{ ok: true, deleted: boolean }`，幂等 |
+
 ## 聊天生命周期
 
 ### getCurrentChatId
@@ -763,7 +968,7 @@ closeCurrentChat(): Promise<boolean>
 doNewChat(options?: { deleteCurrentChat?: boolean }): Promise<void>
 ```
 
-为当前角色创建一个全新的聊天。当 `deleteCurrentChat: true` 时会删除之前活跃的聊天文件 — 谨慎使用，这是破坏性操作。
+为当前角色创建一个全新的聊天。当 `deleteCurrentChat: true` 时会删除之前活跃的聊天文件 —— 谨慎使用，这是破坏性操作。
 
 ### getPastCharacterChats
 
@@ -777,7 +982,7 @@ getPastCharacterChats(characterId?: number): Promise<Array<{
 }>>
 ```
 
-列出某个角色已有的全部聊天。`characterId` 省略时默认为当前角色（`this_chid`）。`file_id` 字段是应用层 chat 标识符 — 把它传回 `openCharacterChat` / `deleteCharacterChat` / `renameChat`（这些函数期望不带 `.jsonl` 后缀的名字）。
+列出某个角色已有的全部聊天。`characterId` 省略时默认为当前角色（`this_chid`）。`file_id` 字段是应用层 chat 标识符 —— 把它传回 `openCharacterChat` / `deleteCharacterChat` / `renameChat`（这些函数期望不带 `.jsonl` 后缀的名字）。
 
 ### deleteCharacterChat
 

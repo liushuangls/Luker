@@ -14,26 +14,20 @@
 // the orchestrator would pick for that engine kind, and verifies via the
 // destination engine's repository APIs.
 //
-// The `fs` engine has no materialize/dematerialize of its own — the
-// orchestrator skips both calls and the live filesystem tree IS the
-// workdir format. To exercise fs as a src/dst in this matrix without
-// inventing fake APIs, the helper copies the engine's live tree to/from
-// the workdir, matching exactly what `snapshotLiveToShadow` + reconcile
-// do at the file-system level. SQL engines route through the real
-// materialize/dematerialize calls.
+// This ordinary-key storage matrix copies the filesystem tree directly.
+// Typed preset identities and production snapshot/receiving behavior have
+// dedicated filesystem-to-SQL-to-filesystem cases in materialize-records.
 //
-// MySQL/Postgres harnesses are gated on LUKER_DISABLE_MYSQL_TESTS /
-// LUKER_DISABLE_POSTGRES_TESTS the same way CONTRACT_HARNESSES gates
-// them — when the local dev container isn't running, the gated rows of
-// the matrix are absent rather than failing. The full matrix is exercised
-// in any environment with both DBs available (developer machine, CI).
+// Sync acceptance requires every named engine. Disabled or unavailable
+// fixtures fail this gate instead of omitting matrix rows.
 
 import { describe, test, expect } from '@jest/globals';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { CONTRACT_HARNESSES } from '../storage/harness/contract-harness.js';
+import { CONTRACT_HARNESSES } from './_lib/required-engines.js';
+import { withNestedDirs } from './_lib/nested-dirs.js';
 import { ChatRepo } from '../../src/storage/repositories/chat-repo.js';
 import { GroupRepo } from '../../src/storage/repositories/group-repo.js';
 import { NamedDocRepo } from '../../src/storage/repositories/named-doc-repo.js';
@@ -52,97 +46,12 @@ const SQL_OWNED_CATEGORIES = [
     'chats', 'worlds',
     'openai-presets', 'novelai-presets', 'koboldai-presets', 'textgen-presets',
     'instruct', 'context', 'sysprompt', 'reasoning',
-    'themes', 'movingUI', 'quickreplies',
+    'themes', 'movingUI', 'quickreplies', 'global-states',
     'settings', 'stats',
 ];
 
-// Display names for user directories must match production exactly:
-// SQL engines store records in DB tables, so their contract harnesses use
-// the JS key name as the on-disk path (it's never read). But the materializer
-// uses `directories[bucketKey]` to compute the workdir-relative path, and
-// the fs engine's repo reads/writes those same path values. Production
-// `getUserDirectories(handle)` maps both to the human-readable name from
-// USER_DIRECTORY_TEMPLATE. Mirror that mapping here so the matrix sees
-// the same layout regardless of which engine produced the workdir.
-const USER_DIR_DISPLAY = Object.freeze({
-    root: '',
-    thumbnails: 'thumbnails',
-    thumbnailsBg: 'thumbnails/bg',
-    thumbnailsAvatar: 'thumbnails/avatar',
-    thumbnailsPersona: 'thumbnails/persona',
-    worlds: 'worlds',
-    user: 'user',
-    avatars: 'User Avatars',
-    userImages: 'user/images',
-    groups: 'groups',
-    groupChats: 'group chats',
-    chats: 'chats',
-    characters: 'characters',
-    backgrounds: 'backgrounds',
-    novelAI_Settings: 'NovelAI Settings',
-    koboldAI_Settings: 'KoboldAI Settings',
-    openAI_Settings: 'OpenAI Settings',
-    textGen_Settings: 'TextGen Settings',
-    themes: 'themes',
-    movingUI: 'movingUI',
-    extensions: 'extensions',
-    instruct: 'instruct',
-    context: 'context',
-    quickreplies: 'QuickReplies',
-    assets: 'assets',
-    comfyWorkflows: 'user/workflows',
-    files: 'user/files',
-    vectors: 'vectors',
-    backups: 'backups',
-    sysprompt: 'sysprompt',
-    reasoning: 'reasoning',
-    cardApps: 'card-apps',
-});
-
 function mkTmpWorkdir() {
     return fs.mkdtempSync(path.join(os.tmpdir(), 'luker-cross-engine-'));
-}
-
-// The MySQL/Postgres contract harnesses flatten every USER_DIRS key as a
-// sibling under a single stub root because the engine itself never reads
-// those paths — the records live in DB tables. The materializer DOES read
-// `directories.root` and the per-bucket dirs together: `relUnder(root, bucket)`
-// must yield a path UNDER root for `path.join(workdir, rel)` to land inside
-// the workdir. So this helper rebuilds `dirs` with the production shape
-// (each bucket nested as a child of `root`, using the production display
-// names) on a fresh temp tree, leaves the engine untouched, and patches
-// `cleanup` to remove both. Sqlite/fs harnesses already use the nested
-// production-shape layout; for them this is a no-op pass-through.
-function withNestedDirs(harness) {
-    const flat = harness.dirs;
-    const flatRoot = flat.root;
-    const nested = Object.entries(flat).every(([key, abs]) =>
-        key === 'root' || (typeof abs === 'string' && abs.startsWith(flatRoot + path.sep)));
-    if (nested) return harness;
-
-    const newDataRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'luker-nested-dirs-'));
-    const userDir = path.join(newDataRoot, harness.handle || 'u');
-    const dirsOut = { root: userDir };
-    for (const key of Object.keys(flat)) {
-        if (key === 'root') continue;
-        const rel = USER_DIR_DISPLAY[key];
-        if (typeof rel !== 'string') {
-            // Pass-through anything not in the production template.
-            dirsOut[key] = flat[key];
-            continue;
-        }
-        dirsOut[key] = path.join(userDir, rel);
-    }
-    fs.mkdirSync(userDir, { recursive: true });
-    const innerCleanup = harness.cleanup;
-    return {
-        ...harness,
-        dirs: dirsOut,
-        cleanup: async () => {
-            await innerCleanup();
-            fs.rmSync(newDataRoot, { recursive: true, force: true });
-        },
-    };
 }
 
 /**
@@ -154,7 +63,7 @@ function withNestedDirs(harness) {
  */
 async function seedPayload(harness) {
     const { engine, handle, dirs } = harness;
-    for (const k of ['worlds', 'groups', 'groupChats', 'themes', 'movingUI', 'quickreplies']) {
+    for (const k of ['worlds', 'groups', 'groupChats', 'themes', 'movingUI', 'quickreplies', 'states']) {
         fs.mkdirSync(dirs[k], { recursive: true });
     }
 
@@ -245,9 +154,11 @@ async function seedPayload(harness) {
     const themeDoc = { name: 'midnight', vars: { '--bg': '#000', '--fg': '#fff' } };
     const movingDoc = { left: 10, top: 20, width: 400 };
     const qrDoc = { sets: [{ name: 'greetings', items: ['hi', 'hello'] }] };
+    const globalStateDoc = { activeLens: 'memory', splitRatio: 0.4 };
     await named.save(handle, 'themes', 'midnight', themeDoc);
     await named.save(handle, 'movingUI', 'panel', movingDoc);
     await named.save(handle, 'quickReplies', 'qrset', qrDoc);
+    await named.save(handle, 'globalStates', 'workbench_ui', globalStateDoc);
 
     const statsDoc = {
         'alice.png': { user_msg_count: 7, total_tokens: 1234 },
@@ -270,6 +181,7 @@ async function seedPayload(harness) {
         themes: { midnight: themeDoc },
         moving: { panel: movingDoc },
         quickReplies: { qrset: qrDoc },
+        globalStates: { workbench_ui: globalStateDoc },
         stats: statsDoc,
     };
 }
@@ -354,6 +266,7 @@ async function assertReadback(dst, expected) {
     expect(await dstNamed.get(dst.handle, 'themes', 'midnight')).toEqual(expected.themes.midnight);
     expect(await dstNamed.get(dst.handle, 'movingUI', 'panel')).toEqual(expected.moving.panel);
     expect(await dstNamed.get(dst.handle, 'quickReplies', 'qrset')).toEqual(expected.quickReplies.qrset);
+    expect(await dstNamed.get(dst.handle, 'globalStates', 'workbench_ui')).toEqual(expected.globalStates.workbench_ui);
 
     const aliceC1 = await dstChat.get(dst.handle, 'Alice', 'c1');
     expect(recordsEqual('chat', aliceC1, expected.chatAliceC1)).toBe(true);

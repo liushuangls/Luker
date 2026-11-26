@@ -48,136 +48,100 @@ AGENT: "Pre-request agent mode" {
 
 ### Tool Mode
 
-Search functionality is registered as a callable tool for the creative LLM in the [Function Call Runtime](/improvements/function-call-runtime). When the AI determines it needs to search for information, it proactively initiates a tool call.
-
-- Enabled via the `enabled` configuration option
-- Registers `luker_web_search` and `luker_web_visit` as function tools
-- AI autonomously decides when to search and what to search for
-- Search results are injected into the conversation context as tool call return values
+Search functionality is registered as callable tools for the creative LLM in the [Function Call Runtime](/improvements/function-call-runtime), covering web search, page reading, image search, and webpage image extraction. When the AI determines it needs external information or visual references, it initiates a tool call and receives the results directly in context.
 
 ### Pre-request Agent Mode
 
 Before the creative LLM generates a response, an independent search Agent runs automatically. The Agent analyzes the current conversation content, determines whether a search is needed, and writes search results into World Info entries.
 
-- Enabled via the `preRequestEnabled` configuration option
-- The Agent uses independent LLM presets (`agentPresetName`) and API presets (`agentApiPresetName`), which can use different models from the creative LLM
-- Agent maximum execution rounds are controlled by `agentMaxRounds`
-- Search results are automatically created as World Info entries that the creative LLM can directly read during generation
-- Supports stopping Agent execution via the Stop button on toast notifications
+- Enabled via **Run pre-request search agent**
+- Uses its own prompt preset and API connection, separate from the creative model
+- Runs a tool-call loop until it replies with plain text and no tool calls
+- Reads back, updates, and deletes the entries it created so existing notes are revised cleanly
+- Writes search results as World Info entries for the creative LLM to read during generation
+- Streams live progress into the shared **Run panel** dock (opened automatically by default, or toggled in the dock menu with **Open automatically on run**)
+
+![Pre-request search agent run in the run panel](/images/search-tools/run-panel.png)
 
 ::: tip Choosing Between Modes
-**Tool Mode** is suitable for scenarios where the model needs to autonomously decide when to search during conversation — for example, when a user asks "What's in the news lately?" the model will automatically call the search tool to get information. Search behavior is autonomously triggered by the model based on conversation content.
+**Tool Mode** fits scenarios where the model decides on its own when to search during conversation—for example, when a user asks about recent news.
 
-**Pre-request Agent Mode** automatically executes searches before an AI generation, with the search process completely separated from the main conversation. Suitable for scenarios where you want responses backed by the latest information.
+**Pre-request Agent Mode** searches automatically before AI generation, keeping the search pass separate from the main conversation.
 :::
 
 ## Settings Panel
 
-All search plugin configuration lives under the "Search Tools" subsection of the extensions panel:
+Search Tools configuration lives under **Extensions → Search Tools**:
 
 ![Search Tools settings panel](/images/search-tools/search-tools-settings.png)
 
-The top toggles map to the modes above ("Expose tools to main model" = Tool Mode, "Run search agent before requests" = Pre-request Agent Mode); they can be enabled independently or together. Below them are engine selection, agent-only presets, and World Info entry injection parameters.
+The top toggles map to the two modes (**Expose tools to main model** = Tool Mode, **Run pre-request search agent** = Pre-request Agent Mode); they can be enabled independently or together. Below them are engine selection, agent presets, and World Info entry injection parameters. Click **Show search run panel** to open the shared Run panel dock on demand.
 
 ## Supported Search Engines
 
 | Search Engine | Description | Configuration Requirements |
 |---------------|-------------|----------------------------|
 | **DuckDuckGo** | Default search engine, no API key required | Works out of the box |
-| **SearXNG** | Self-hosted meta search engine, privacy-friendly | Requires self-hosted instance URL |
+| **SearXNG** | Self-hosted meta search engine | Requires self-hosted instance URL |
 | **Brave Search** | Search API provided by Brave | Requires API key |
+| **Tavily** | LLM-oriented search API | Requires API key |
+| **Exa** | Neural / semantic search API | Requires API key |
+| **Serper** | Google results via serper.dev | Requires API key |
+| **SerpApi** | Google results via SerpApi | Requires API key |
+| **Z.AI** | Z.AI web search | Requires API key |
+| **DeepSeek** | DeepSeek native web search | Requires DeepSeek API key |
 
-The search engine is selected via the `provider` configuration option, with each engine's independent configuration stored in `providerSettings`. You can also configure the safe search level via `safeSearch`.
+Safe search is available for DuckDuckGo, SearXNG, Brave Search, Tavily, Exa, and SerpApi.
+
+## Image Search and Webpage Image Extraction
+
+DuckDuckGo, SearXNG, Brave Search, Tavily, Serper, and SerpApi support structured image search returning full-size image URLs, thumbnails, titles, source page URLs, and dimensions. Text-only engines such as Exa, Z.AI, and DeepSeek return an explicit unsupported error when image search is requested.
+
+Webpage image extraction parses `og:image`, `twitter:image`, and content `<img>` candidates from a public URL while filtering tracking pixels and tiny icons.
 
 ## World Info Entry Management
 
-In Pre-request Agent Mode, search results are automatically created as World Info entries. The behavior of these entries can be controlled through the following configuration options:
+In Pre-request Agent Mode, search results are created as World Info entries. You can configure **Injection position**, **Injection depth**, **Injection role**, and **Injection order** directly in the Search Tools panel, and inspect or clear stored entries via **Manage stored search entries**.
 
-| Setting | Description |
-|---------|-------------|
-| `lorebookDepth` | Injection depth of entries in the prompt |
-| `lorebookRole` | Role marker for entries (e.g., system, assistant) |
-| `lorebookEntryOrder` | Sort weight of entries |
-| `lorebookPosition` | Injection position of entries |
+## Use from other features
 
-Search result entries can be set to `constant` (always active) or activated through keyword matching, depending on the Agent's judgment and configuration.
-
-## Global API
-
-The search plugin provides a global API for integration by other plugins. For example, the [Character Card Editor Assistant](/features/card-editor/)'s [popup](/features/card-editor/popup) and [CardApp Studio](/features/card-editor/studio) both integrate the search capability, enabling web searches for reference materials during card / CardApp editing.
-
-### Properties
-
-| Property | Type | Description |
-|----------|------|-------------|
-| `toolNames` | `Object` | Tool name constants object, containing `SEARCH` and `VISIT` |
-
-### Methods
-
-| Method | Return Value | Description |
-|--------|-------------|-------------|
-| `getToolDefs()` | `Array` | Returns the search tool definition array, including tool names, parameter schemas, etc. |
-| `isToolName(name)` | `boolean` | Determines whether a given name is a tool name registered by the search plugin |
-| `invoke(call, options)` | `Promise` | Invokes a search tool; `call` contains the tool name and parameters |
-| `search(args)` | `Promise` | Directly executes a search and returns results |
-| `visit(args)` | `Promise` | Directly visits a specified web page and returns page content |
-| `getSettings()` | `Object` | Returns a snapshot of current search plugin settings |
-
-### Usage Example
-
-```javascript
-const api = Luker.searchTools;
-if (api) {
-  // Check if it's a search tool
-  api.isToolName('luker_web_search'); // true
-
-  // Get tool definitions
-  const defs = api.getToolDefs();
-
-  // Directly call search
-  const results = await api.search({ query: '...', maxResults: 5 });
-
-  // Visit a web page
-  const page = await api.visit({ url: 'https://...', maxChars: 10000 });
-}
-```
+Search is also available to Image Generation character exploration, Workbench AI iteration, CardApp Studio, and the Character Editor Assistant popup, allowing agents to look up text and reference images online. The developer interface is documented in the [Extension API](/development/extension-api/).
 
 ## Result Reuse
 
-The search plugin implements a fine-grained result reuse mechanism to avoid redundant searches in unnecessary scenarios.
+Search Tools reuses the previous search Agent result when all of the following match:
 
-The system automatically determines whether the previous search Agent's results can be reused. Reuse requires all of the following conditions to be met:
+1. The current chat matches the previous snapshot's chat
+2. The last user message matches the previous snapshot
+3. The current generation type supports reuse (such as regenerate or continue)
 
-1. The current chat key matches the previous snapshot's chat key
-2. The user anchor (characteristics of the last user message) matches the previous snapshot
-3. The current generation type belongs to a reusable type (e.g., regeneration, continue generation scenarios)
-
-When results are reused, the UI displays a `(reused)` marker, indicating that cached search results were used for this generation.
+When results are reused, the Run panel marks the run as reused.
 
 ## Impact of Message Operations
 
-The search plugin monitors message deletion and editing events, automatically maintaining internal state consistency:
+The plugin keeps the shared lorebook aligned with stored search results as the chat changes:
 
-- **Message deletion** — Updates search state based on the range of deleted messages, ensuring no references to search results from deleted messages
-- **Message editing** — Updates search state based on the edited message position, potentially invalidating cached search results
+- **Deleting a message** — search results for the deleted turn and every later turn are dropped
+- **Swiping a message** — search results for the swiped turn are dropped
+- **Editing a message** — stored results stay; editing the turn a search ran for triggers a fresh search on the next generation
 
 ## Configuration Reference
 
 | Setting | Description |
 |---------|-------------|
-| Enable Search Tools | Enable Tool Mode, allowing the model to autonomously call search during conversation |
-| Enable Pre-request Agent | Enable Pre-request Agent Mode, automatically searching before generation |
-| Search Engine | Select search engine (DuckDuckGo / SearXNG / Brave Search) |
-| Search Result Count | Number of results returned by a search |
-| Page Extract Characters | Maximum text length extracted when visiting web pages |
-| Safe Search | Safety filtering level for search results |
-| Agent API Preset | API connection preset for the pre-request Agent (empty uses main connection) |
-| Agent Preset | Preset for the pre-request Agent (empty uses main preset) |
-| Agent Max Rounds | Maximum search rounds for the pre-request Agent |
+| **Expose tools to main model** | Enable Tool Mode, allowing the model to call web search during conversation |
+| **Run pre-request search agent** | Enable Pre-request Agent Mode, searching automatically before generation |
+| **Search provider** | Select the search engine |
+| **Default max search results** | Number of results returned per search |
+| **Default page excerpt max chars** | Maximum text length extracted when visiting web pages (`0` = full extract) |
+| **Safe Search** | Safety filtering level for search results |
+| **Agent API preset** | API connection preset for the pre-request Agent (empty uses main connection) |
+| **Agent preset** | Generation preset for the pre-request Agent, empty uses the main preset. The actions below the dropdown import the bundled `plugin-only` example, or open the preset workspace to derive from an existing preset |
 
 ::: info Related Pages
-- [Character Card Editor Assistant](/features/card-editor/) — Editor assistant overview (shared capabilities and entry points)
-- [Popup Mode](/features/card-editor/popup) — Web search inside the popup
-- [CardApp Studio](/features/card-editor/studio) — Web search inside Studio
-- [CardApp](/features/cardapp) — Character card application concept
+- [Image Generation & AI Illustration](/features/image-generation) — character visual exploration with image search
+- [Workbench](/features/workbench) — AI editing with web search access
+- [Character Card Editor Assistant](/features/card-editor/) — editor assistant overview
+- [CardApp Studio](/features/card-editor/studio) — web search inside Studio
+- [Run Panel API](/development/extension-api/run-panel) — shared Run Dock developer reference
 :::

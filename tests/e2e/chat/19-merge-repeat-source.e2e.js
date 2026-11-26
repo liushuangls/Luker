@@ -16,10 +16,10 @@
 // de-duplicated by source name, we'd see 2 messages (one trim) instead
 // of 4 (both trims).
 
-import { test, expect } from '@playwright/test';
+import { test, expect } from '../../harness/playwright.js';
 import { resolve } from 'node:path';
 import { readFileSync } from 'node:fs';
-import { startServer, tearDownServer } from '../_lib/server.js';
+import { startServer } from '../../harness/server.js';
 import { startMockLLM } from '../_lib/mockLLM.js';
 import { markOnboarded, bootstrapCustomBackend, appendConnectionProfile } from '../_lib/fixtures.js';
 import {
@@ -36,16 +36,17 @@ import {
 
 let server, mock;
 
-test.beforeAll(async () => {
+test.beforeAll(async ({ workerResources }, testInfo) => {
+    const scope = await workerResources.scenario(testInfo.file);
     mock = await startMockLLM({ scriptedReplies: ['r0', 'r1', 'r2'] });
-    server = await startServer({ batchKey: 'chat', scenarioId: 'merge-repeat-source' });
+    server = await startServer({ scope, batchKey: 'chat', scenarioId: 'merge-repeat-source' });
     markOnboarded({ dataRoot: server.dataRoot });
     bootstrapCustomBackend({ dataRoot: server.dataRoot, baseURL: mock.baseURL });
     appendConnectionProfile({ dataRoot: server.dataRoot, baseURL: mock.baseURL });
 });
 
 test.afterAll(async () => {
-    await tearDownServer(server);
+
     await mock?.stop();
 });
 
@@ -98,9 +99,9 @@ test.describe('#19 — same source added twice keeps both slices', () => {
         });
         const mergedPath = resolve(server.dataRoot, 'default-user', 'chats', avatarFolder, `${mergedName}.jsonl`);
         const lines = readFileSync(mergedPath, 'utf-8').trim().split('\n');
-        expect(lines.length, `expected 1 header + 4 messages; got ${lines.length}`).toBe(5);
+        expect(lines, `expected 1 header + 4 messages; got ${lines.length}`).toHaveLength(5);
         const bodyMesgs = lines.slice(1).map(l => JSON.parse(l).mes);
-        expect(bodyMesgs.length).toBe(4);
+        expect(bodyMesgs).toHaveLength(4);
         expect(bodyMesgs[0]).toBe('m0');
         expect(bodyMesgs[1]).toBe('r0');
         expect(bodyMesgs[2]).toBe('m2');

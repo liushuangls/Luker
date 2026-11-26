@@ -33,9 +33,9 @@ new Popup(content: string | HTMLElement | JQuery, type: POPUP_TYPE, inputValue?:
 |------|------|------|
 | `await popup.show()` | `Promise<string \| number \| boolean \| null>` | 加入 + 顯示。以結果值解析 |
 | `await popup.complete(result)` | `Promise<void>` | 程式化關閉。`onClosing` 取消時回傳 `undefined` |
-| `popup.completeAffirmative()` | — | OK 的捷徑 |
-| `popup.completeNegative()` | — | Cancel 的捷徑 |
-| `popup.completeCancelled()` | — | Esc 的捷徑 |
+| `popup.completeAffirmative()` | —— | OK 的捷徑 |
+| `popup.completeNegative()` | —— | Cancel 的捷徑 |
+| `popup.completeCancelled()` | —— | Esc 的捷徑 |
 
 `popup.value` 在 INPUT 類型下持有輸入字串；`popup.cropData` 在 CROP 類型下持有資料 URL。
 
@@ -113,6 +113,19 @@ callPopup(text: string, type: string, ...): Promise<any>
 ```
 
 使用字串鍵類型（`'text'`、`'confirm'`、`'input'` 等）的傳統彈窗輔助函式。請遷移到 `callGenericPopup` 並使用數字 `POPUP_TYPE` 值。
+
+### openRequestInspector
+
+```ts
+openRequestInspector(requestId?: string): Promise<void>
+```
+
+開啟 Luker 的請求檢查器彈窗。傳入非空 `requestId` 時直接顯示對應請求的詳情檢視；若記錄不存在或已過期，則退回請求清單並顯示提示。
+
+```js
+const ctx = Luker.getContext();
+await ctx.openRequestInspector('req_abc123');
+```
 
 ## 載入器
 
@@ -282,7 +295,7 @@ toastr.error('Import failed: ' + error.message);
 
 ## 共享元件
 
-用於常見擴充抽屜 / 彈窗 UI 模式的可重用 HTML 字串產生器。每個元件均在各層 API 上暴露。
+用於常見擴充面板 / 彈窗 UI 模式的可重用 HTML 字串產生器。每個元件均在各層 API 上暴露。
 
 ### renderLukerTabs
 
@@ -296,7 +309,7 @@ renderLukerTabs(options: {
 }): string
 ```
 
-為擴充抽屜或彈窗 UI 渲染一個分頁面板。回傳完整的 HTML 字串；顯隱由模組載入時掛載的委派點擊處理器負責切換，呼叫方只需把回傳的標記插入 DOM 即可。分頁選擇會持久化到 `extension_settings[moduleName].tabState[scope]`——同一個模組下不同的 `scope` 各自保存獨立的選擇。
+為擴充面板或彈窗 UI 渲染一個分頁面板。回傳完整的 HTML 字串；顯隱由模組載入時掛載的委派點擊處理器負責切換，呼叫方只需把回傳的標記插入 DOM 即可。分頁選擇會持久化到 `extension_settings[moduleName].tabState[scope]`——同一個模組下不同的 `scope` 各自保存獨立的選擇。
 
 各層暴露同一個函式：
 
@@ -344,7 +357,7 @@ renderFieldHelpButton(options: {
 }): string
 ```
 
-渲染一個小小的「?」圖示按鈕，點擊後彈出標題 + 內文的彈窗。用於掛在標籤或標題旁的通用欄位說明。若需要根據預設槽位解析的說明文字（preset-slot help），請改用 `renderPresetHelpButton`。
+渲染一個小小的「?」圖示按鈕，點擊後彈出標題 + 內文的彈窗。用於掛在標籤或標題旁的通用欄位說明。
 
 各層暴露同一個函式：
 

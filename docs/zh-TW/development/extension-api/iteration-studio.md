@@ -1,257 +1,312 @@
-# 迭代工作台框架
+# 迭代工具函式庫（Iteration Library）
 
-一個共享的彈窗外殼，用於 **AI 驅動地迭代式編輯由適配器提供的工件**。外殼負責對話、工具分發、感知漂移的應用、歷史列表和批准 / 拒絕 UI；插件透過適配器提供「編輯什麼、哪些工具能提出變更、會話存儲在哪」。
+`context.iterationLibrary` 為 AI 驅動的迭代式編輯介面提供共享基礎設施：LLM 工具呼叫 runner、訊息與 diff 渲染、全螢幕對比浮層、用於審閱修改提案的 ProposalBus，以及與具體外掛解耦的世界書、技能、預設和上下文檢索工具集。
 
-倉庫內有參考適配器：
+如需將可迭代編輯的目標直接接入 Luker 統一的**工作台 → AI 迭代**分頁，請透過 [`context.workbench.registerIterateTarget`](/zh-TW/development/extension-api/workbench#註冊-ai-迭代目標) 註冊 `IterateTarget`。外掛自行管理獨立彈窗或全螢幕開發環境如 CardApp Studio 時，直接呼叫 `context.iterationLibrary`。
 
-- `public/scripts/extensions/orchestrator/iteration-adapter.js` —— 編輯編排器 profile（spec / agenda / loop）
-- `public/scripts/extensions/memory-graph/schema-adapter.js` —— 編輯記憶圖節點類型 schema
-
-本頁是契約和構建自己適配器的 walkthrough。
-
-## 它是什麼
-
-一個迭代工作台會話，是用戶與 LLM 之間的彈窗對話，LLM 輸出**描述編輯動作的工具呼叫**。每一輪：
-
-1. 用戶輸入請求並點擊發送。
-2. 外殼帶著適配器的工具集（外加適配器自己宣告的任何控制工具）請求 LLM。
-3. 對每個返回的工具呼叫，適配器將其歸一化為一組 op 類型化的 `Edit`（見 [edits-lib](./edits-lib.md)）。
-4. 外殼透過 edits 庫把編輯應用到 `adapter.live()`，在應用時逐條做漂移檢測。
-5. 批准的變更透過 `adapter.commit(newLive)` 提交回去。
-6. 只要這一輪發出過任何工具呼叫，外殼就會自動續到下一輪（程式按工具呼叫是否存在判定）。一旦 AI 改回純文字、不再發工具，迭代就結束，控制權回到用戶。
-
-外殼不持有工件的工作副本。`adapter.live()` 是唯一權威源，外殼每次需要當前值時均重新呼叫它。
-
-**迭代工作台不合適的時候：** 如果你的介面需要 viewport 所有權（全屏 IDE、行動端接管），或者已經有一套成熟的獨立 UI 想保留，直接用 [edits-lib](./edits-lib.md) —— 從 `/scripts/lib/edits/index.js` import `applyEdits` / `inverseEdit` / `showConflictResolution`，自己控制 UI。CardApp Studio（`extensions/character-editor-assistant/studio/`）是倉庫內的參考實作。
-
-## 快速上手：最小適配器
+## 接入方式
 
 ```js
-import { defineAdapter, openIterationStudio } from '/scripts/iteration-studio/index.js';
+// Layer 1 — ESM 匯入
+import { runner, ui, proposalBus } from '/scripts/iteration-library/index.js';
 
-const TOOL_SET = 'mything_set_value';
+// Layer 2 — lukerContext
+const { runner, ui, proposalBus } = lukerContext.iterationLibrary;
 
-export function createMyThingAdapter({ readValue, writeValue, listMetas, loadMeta, saveMeta, deleteMeta }) {
-    return defineAdapter({
-        id: 'mything',
-        title: 'My Thing Studio',
-        mode: 'mything',
-        layout: 'popup',
-        i18n: (s) => s,
-        i18nFormat: (s, ...args) => args.reduce((out, v, i) => out.split('${' + i + '}').join(String(v)), s),
-
-        live: () => readValue(),
-        commit: async (newLive) => { await writeValue(newLive); },
-        sessionScope: () => 'global',
-
-        listSessions: async () => listMetas(),
-        loadSession: async (_scope, id) => loadMeta(id),
-        saveSession: async (_scope, session) => saveMeta(session),
-        deleteSession: async (_scope, id) => deleteMeta(id),
-
-        buildSystemPrompt: () => 'You edit a single string. Call mything_set_value with the new value.',
-        buildUserPrompt: (session, userText) => `[Current]\n${readValue()}\n\n[Request]\n${userText}`,
-
-        buildToolCatalog: () => [{
-            type: 'function',
-            function: {
-                name: TOOL_SET,
-                description: 'Set the value.',
-                parameters: {
-                    type: 'object',
-                    properties: { next: { type: 'string' } },
-                    required: ['next'],
-                    additionalProperties: false,
-                },
-            },
-        }],
-        normalizeToolCallToEdit: (call) => {
-            if (call?.name !== TOOL_SET) return null;
-            const next = String(call?.args?.next ?? '');
-            return [{ op: 'set', path: '', oldValue: readValue(), newValue: next }];
-        },
-
-        renderMessageCard: (message) => `<div>${message.role}: ${message.content}</div>`,
-        renderHistoryItem: (meta) => `<div>${meta.title}</div>`,
-    });
-}
-
-await openIterationStudio(adapter, SillyTavern.getContext(), settings, document.body);
+// Layer 3 — getContext()
+const { runner, ui, proposalBus } = Luker.getContext().iterationLibrary;
 ```
 
-這就是完整適配器。外殼負責彈窗外觀、對話渲染、歷史列表、自動續寫、abort 接線、LLM 重試 / 超時、感知漂移的應用、衝突 UI 和回滾。
+`iterationLibrary` 是凍結物件，Layer 2 與 Layer 3 回傳同一物件。
 
-## 權威模型
+| 成員 | 類型 | 用途 |
+| --- | --- | --- |
+| `applyEdits`、`inverseEdit`、`registerOp`、`BUILT_IN_OPS`、`showConflictResolution` | 函式 / 陣列 | [Edits 函式庫](./edits-lib.md) |
+| `render` | 命名空間 | 渲染訊息正文的 Markdown |
+| `runner` | 命名空間 | 工具呼叫請求驅動、持久化工具呼叫訊息、中止輔助函式 |
+| `textDiff` | 命名空間 | 並排文字 diff |
+| `zoomOverlay` | 命名空間 | 文字 diff 的全螢幕檢視與分欄拖曳 |
+| `ui` | 命名空間 | 訊息卡片、diff 卡片、共用樣式表 |
+| `tools` | 命名空間 | 共用工具目錄與執行器 |
+| `proposalBus` | 命名空間 | ProposalBus 工廠與 kind 描述符 |
+| `bindIterWorkspaceResizer` | 函式 | 雙欄工作區的拖曳分隔條 |
 
-`adapter.live()` 是唯一可信來源。
+ESM 入口另外匯出 `createRenderScheduler`。匯入 `/scripts/iteration-library/index.js` 會載入全部命名空間；只需個別輔助函式的模組直接匯入該函式所在檔案，例如 `/scripts/iteration-library/text-diff.js`。
 
-- 外殼不快取工作 profile。每次渲染和每次應用均重新呼叫 `live()`。
-- `adapter.commit(newLive)` 是唯一寫入路徑。適配器決定寫到哪裡（擴展設置、角色狀態、IndexedDB、遠端 API 均可）。
-- 漂移檢測**在應用時逐條**透過 edits 庫進行。若用戶在 LLM 提案與點擊批准之間從外部修改了工件，衝突會透過 `edits-lib` 標準衝突 UI 暴露出來。
-- 回滾把訊息上 `appliedEdits` 陣列逆序送入 `inverseEdit(edit)`，再重新提交。
+以 `_` 開頭的成員用於單元測試重設模組快取，不屬於執行期契約。
 
-這意味著工件隨時可以在工作台之外被編輯。工作台只是眾多編輯器中的一個。
+## Edits
 
-## 工具分發
+`applyEdits(edits, live)`、`inverseEdit(edit)`、`registerOp(name, handler)`、`BUILT_IN_OPS` 與 `showConflictResolution(conflicts, opts)` 即 [Edits 函式庫](./edits-lib.md) 的函式，在此重新匯出，工作台透過同一物件即可取得全部能力。
 
-`buildToolCatalog(session)` 返回適配器自己的可編輯工具加上自定義控制工具。外殼不再注入 continue / finalize 控制工具——多輪自動續輪由程式判定：這一輪發出過任意工具呼叫就續到下一輪，只回純文字不呼叫工具就停下來。如果你的適配器需要 popup 側控制工具（比如重置狀態、切模式），自行在 catalog 裡宣告，透過 `classifyToolCall` / `executeControlToolCall` 走和普通適配器特定控制工具一樣的路徑。
+## render
 
-每個 LLM 工具呼叫先經過 `classifyToolCall(call)`（預設：不匹配適配器宣告的控制名的均為可編輯）。可編輯呼叫進入：
+| 成員 | 簽名 | 行為 |
+| --- | --- | --- |
+| `ensureMarkdownDeps` | `() => Promise<boolean>` | 載入 Markdown 轉換器與 HTML 淨化器，重複呼叫不重複載入。兩者就緒時解析為 `true`，載入失敗時解析為 `false`。 |
+| `renderMessageMarkdown` | `(text) => string` | 回傳淨化後的 HTML。`ensureMarkdownDeps` 解析前回傳跳脫後的文字，並開始載入。 |
 
-```ts
-normalizeToolCallToEdit(call, { session, live }): Edit[] | null | Promise<Edit[] | null>
-```
+## runner
 
-返回 op 類型化編輯（op 形態見 [edits-lib](./edits-lib.md)）。返回 `null` 跳過此呼叫。
+### `requestToolCallsWithRetry(context, settings, options)`
 
-**sandbox-diff 模式** —— 當你已經有一個原地變更器時，這是快速 bootstrap 的方式：
+透過 `context.generateTask` 傳送請求；`context.isStreamingPresetEnabled(llmPresetName)` 為真時改用 `context.generateTaskStream`。隨後依工具 schema 驗證回傳的工具呼叫，失敗的嘗試依設定重試。
 
-1. 把 `live` 克隆成一個 sandbox profile。
-2. 在 sandbox 上跑現有變更器。
-3. 發射一條粗粒度的 `{ op: 'set', path: '', oldValue: live, newValue: sandbox }` 編輯。
+- `context` —— `Luker.getContext()` 回傳的物件。
+- `settings` —— 讀取 `toolCallRetryMax` 作為重試次數，讀取 `rpmLimit` 作為 RPM 上限。缺少 `toolCallRetryMax` 時不重試，重試次數沒有上限；`rpmLimit: 0` 表示不限制。
 
-參考適配器均用此模式。它足夠上線，但產出 profile 級衝突（任何併發變更均會與整批衝突）。要做生產級衝突解決，應當把每個工具呼叫歸一化成逐欄位 op（`set` / `str_replace` / `list_insert` 等）。
+| 選項 | 預設值 | 用途 |
+| --- | --- | --- |
+| `tools` | — | 必填，非空的 OpenAI 風格函式定義陣列 |
+| `taskMessages` | `[]` | 作為任務傳送的聊天補全訊息 |
+| `apiPresetName` | `''` | 連線設定檔；留空使用目前連線 |
+| `llmPresetName` | `''` | 聊天補全預設；留空使用目前預設 |
+| `runtimeWorldInfo` | `null` | 傳給 `generateTask` 的預解析世界書 |
+| `allowedNames` | `null` | 陣列或 `Set`；非空時捨棄名稱不在其中的呼叫 |
+| `retriesOverride` | `null` | 取代 `settings.toolCallRetryMax` |
+| `abortSignal` | `null` | 中止請求；已中止的嘗試直接拒絕，不重試 |
+| `includeAssistantText` | `false` | 解析為下文所述的物件形式 |
+| `allowNoToolCalls` | `false` | 接受只有文字、沒有相符工具呼叫的回覆 |
+| `allowEmptyResponse` | `false` | 接受任何沒有相符工具呼叫的回覆，無論是否帶有文字 |
+| `substituteMacros` | `false` | 替換任務訊息中的巨集；編輯含巨集原始文字的工作台保持關閉 |
+| `toolChoice` | `'auto'` | 傳送給服務商的工具選擇 |
+| `requiredFunctionName` | `''` | 要求服務商呼叫的函式 |
+| `reservedToolCallIds` | `null` | 會話已占用的工具呼叫 id 集合。設定後，回傳呼叫的 id 若已被占用、已出現在 `taskMessages` 中或在同一回覆內重複，則替換為新 id。 |
+| `rpmBucket` | `'default'` | RPM 計數視窗；傳入相同鍵的呼叫方共用同一視窗 |
+| `logLabel` | `'orchestrator'` | 重試警告的前綴 |
+| `isControlCall` | `null` | `(call) => boolean`；相符的呼叫交給 `onControlCall` |
+| `onToolCall` | `null` | `(call)`，依序逐一接收非控制呼叫 |
+| `onControlCall` | `null` | `(call)`，逐一接收控制呼叫 |
+| `onAssistantText` | `null` | `(text)`，在成功且文字非空的嘗試後呼叫 |
+| `onUsage` | `null` | `(usage)`，傳入服務商回傳的 token 用量 |
+| `onFirstChunk` | `null` | `()`，在嘗試收到首個串流片段時呼叫 |
 
-適配器宣告的控制工具（重置、切模式等）透過 runner 的 `isControlCall` 謂詞路由到你的 `onControlCall` 處理函式，不走 normalize-to-edit 路徑。外殼把它們也算成「這一輪有工具呼叫」——任意控制工具發射均會觸發下一輪。
+回呼在驗證之後、Promise 解析之前執行。回呼拋出的例外只記錄日誌，不會導致請求失敗。
 
-## Runner 設定
+Promise 解析為 `{ name, args, id, raw }` 陣列；傳入 `includeAssistantText: true` 時解析為 `{ toolCalls, assistantText, rawAssistantText, reasoning, reasoningBlocks, reasoningDetails }`。`tools` 為空、缺少 `context.generateTask`、回覆沒有相符的工具呼叫且 `allowNoToolCalls` 與 `allowEmptyResponse` 均不接受，或末次重試仍未通過驗證時，Promise 拒絕。
 
-Runner 有以下影響 LLM 往返的旋鈕——重試次數、每分鐘請求數上限、串流傳輸。適配器透過 `getRunnerSettings` 接入：
+### 持久化工具呼叫訊息
 
-```ts
-getRunnerSettings(settings): RunnerSettings | null
-```
+工作台會話以 OpenAI 格式的 `tool_calls` 與 `tool_results` 儲存 assistant 輪次，後續輪次據此回放聊天補全歷史。
 
-`settings` 是你傳給 `openIterationStudio` 的那個物件。回傳形狀：
+| 成員 | 行為 |
+| --- | --- |
+| `buildPersistentToolCallsFromRawCalls(rawCalls = [])` | 將 runner 呼叫 `{ name, args, id }` 轉為 `{ id, type: 'function', function: { name, arguments } }`。工具名稱中的點號替換為底線，缺少的 id 自動產生，捨棄缺少名稱的呼叫。 |
+| `buildExecutionToolCalls(rawCalls = [])` | 執行同樣的轉換，回傳帶已解析參數的 `{ id, name, args }`。 |
+| `buildPendingToolResults(toolCalls = [], summaryText = '')` | 為各呼叫回傳 `{ tool_call_id, content }`；`content` 為 `{ ok: true, pending: true, summary }` 的 JSON，`summary` 預設為 `Pending review.` |
+| `createPersistentToolTurnMessage({ messageId, assistantText, toolCalls, toolResults, toolSummary, toolState, auto, at, extra })` | 建立儲存用的 assistant 訊息 `{ id, role, content, auto, at, tool_calls, tool_results }`，`toolSummary` 與 `toolState` 非空時一併寫入，並合併 `extra` 的欄位。`toolCalls` 採用儲存格式；捨棄 `tool_call_id` 無對應呼叫的結果。 |
+| `buildPersistentToolHistoryMessages(messages = [])` | 將同時帶呼叫與結果的儲存訊息展開為歷史：先是帶 `tool_calls` 的 assistant 訊息，再是各結果對應的 `tool` 訊息。 |
+| `collectIterToolCallIds(messages = [])` | 回傳訊息中全部工具呼叫 id 的 `Set`，讀取 `toolCalls`、`tool_calls`、`toolResults` 與 `tool_call_id`。回傳值用作 `reservedToolCallIds`。 |
+| `makeAiIterationMessageId(prefix = 'orch_msg')` | 回傳 `<prefix>_<time>_<random>`。 |
 
-```ts
-type RunnerSettings = {
-    toolCallRetryMax?: number;       // 預設 0——工具呼叫畸形/缺失時的重試次數
-    rpmLimit?: number;               // 預設 0——iteration-studio 共享的 RPM 上限（0 表示不限）
-};
-```
+Layer 1 模組 `/scripts/lib/iter-tool-calling.js` 另外匯出：
 
-回傳 `null` / `undefined` / `{}` 即採用全部預設值。外殼不會直接讀取你的 settings 欄位——只走這一個 hook。這樣每個適配器可以自由暴露自己的設定 UI（CPA 全部暴露；CardApp Studio 均不暴露），外殼不需要知道你的儲存路徑。底層傳輸（SSE / 一次性 POST）由 `generateTask` 依解析後預設的 `stream_openai` 決定，適配器不需要再暴露相應開關。
+| 成員 | 行為 |
+| --- | --- |
+| `normalizeToolCallRetryMax(value, fallback)` | `null`、`undefined` 與空白字串回傳 `fallback`，其餘值取整並限制為不小於 `0`；非數值回傳 `fallback` |
+| `serializeToolResultContentPreferText(result)` | `result.toolResultText` 為非空字串時原樣回傳，否則將 `result` 轉為字串或縮排格式的 JSON |
 
-## 會話存儲
+### `runner.abortUtils`
 
-適配器擁有會話持久化。四個鉤子：
+| 成員 | 行為 |
+| --- | --- |
+| `isAbortSignalLike(value)` | 物件帶 `aborted` 屬性時為 `true` |
+| `isAbortError(error, abortSignal = null)` | 訊號已中止、錯誤名稱為 `AbortError` 或錯誤訊息提及 abort 時為 `true` |
+| `isStrictAbortError(error, signal = null)` | 錯誤名稱為 `AbortError` 或訊號已中止時為 `true`，不檢查錯誤訊息 |
+| `createAbortError(message = 'Operation aborted.')` | 回傳名為 `AbortError` 的 `DOMException`；環境缺少 `DOMException` 時回傳同名 `Error` |
+| `throwIfAborted(abortSignal, message = 'Operation aborted.')` | 訊號已中止時拋出 `createAbortError(message)` |
+| `linkAbortSignals(...signals)` | 回傳 `{ signal, cleanup }`。任一輸入中止時 `signal` 隨之中止，`cleanup()` 移除監聽。沒有有效輸入時 `signal` 為 `null`，僅有唯一輸入時即為該訊號。 |
+| `raceAbortSignal(promise, signal)` | 隨 `promise` 落定；`signal` 一旦中止即以中止錯誤拒絕。原 Promise 繼續執行。 |
 
-```ts
-listSessions(scope): Promise<SessionMeta[]>           // 最新在前
-loadSession(scope, id): Promise<Session | null>
-saveSession(scope, session): Promise<void>
-deleteSession(scope, id): Promise<void>
-```
+## textDiff
 
-`scope` 即 `sessionScope()` 的返回值。常見樣式：`'global'`、`'character_<avatar>'`、`'chat_<chatId>'`。
+| 成員 | 行為 |
+| --- | --- |
+| `renderInlineTextDiffHtml(beforeValue, afterValue, options = {})` | 回傳包含逐行逐詞並排 diff 的 `<details>` 區塊，全部文字均經 HTML 跳脫。選項：`fileLabel` 為全螢幕檢視的標題；`i18n` 為翻譯函式；`expandAffordance: false` 隱藏展開按鈕；`forceOpen: true` 預設展開。末位參數為字串時視作 `fileLabel`。呼叫時注入樣式表。 |
+| `renderInlineTextDiffElement(beforeValue, afterValue, options = {})` | 將 `renderInlineTextDiffHtml` 生成的 `<details>` 區塊解析為 DOM 元素並回傳，參數與選項完全一致。 |
+| `ensureStylesheetInjected()` | 注入 diff 樣式表 `<link>`，重複呼叫不重複注入 |
+| `STYLESHEET_ID`、`STYLESHEET_HREF` | 該 `<link>` 的 id 與位址 |
+| `sanitizeDiffPlaceholderValue(value)` | 空文字與英文、簡體中文、繁體中文的 `Not set` 預留位置回傳 `''`，其餘文字原樣回傳 |
+| `formatDiffValue(value)` | 與 `sanitizeDiffPlaceholderValue` 相同 |
 
-會話存到哪完全由你決定。典型模式：
+## zoomOverlay
 
-- 全域 → 擴展設置桶：`extension_settings.my_extension.iterStudioSessions`
-- 按角色 → `context.getCharacterState(avatar, 'my_ext_iter_sessions')`
-- 按聊天 → chat metadata
+| 成員 | 行為 |
+| --- | --- |
+| `attachZoomOverlay(popupRoot, options = {})` | 在 `popupRoot` 下綁定委派事件，`popupRoot` 可為元素、jQuery 物件或選擇器；沒有 id 的元素會被指派 id。點擊 `[data-luker-lib-action="expand-line-diff"]` 全螢幕開啟 diff；關閉按鈕、背景遮罩與 Esc 關閉全螢幕；拖曳 `.luker_lib_diff_splitter` 調整分欄。`options.namespace` 為 jQuery 事件命名空間，預設值 `.luker_lib_diff`；以相同命名空間再次綁定會取代先前的綁定，各彈窗應傳入各自的命名空間。`options.i18n` 翻譯全螢幕介面的文字。回傳解除綁定函式。 |
+| `openExpandedDiff(rootElement, triggerElement, options = {})` | 在 `rootElement` 內全螢幕開啟包含 `triggerElement` 的 diff |
 
-會話形狀由外殼定義（見 `public/scripts/iteration-studio/adapter.js` 的 JSDoc typedef）。適配器可以把任意 blob 資料塞到 `session.surfaceState`。
+## ui
 
-## 佈局選擇
+### `ui.message`
 
-`layout: 'popup' | 'split'`。
+`renderMessageCard(message, opts = {})` 回傳單則對話訊息的 HTML。訊息欄位：`id`、`role`，取值 `'user'`、`'assistant'` 或 `'system'`，以及 `content`、`toolCalls`、形如 `{ tool_call_id, content, status }` 的 `toolResults`、`edits`、`appliedAt`、`appliedTarget`、`rolledBackAt`、`auto` 和推理欄位 `reasoning`、`reasoningBlocks`、`reasoningDetails`。
 
-- `'popup'` —— 單列對話。輸入區與歷史是堆疊的。適合工件預覽很短、或 diff 已經放在訊息卡裡的適配器。
-- `'split'` —— 雙列對話 + 預覽面板。右側面板由 `renderPreviewPane(state)` 渲染。適合工件具有有意義的規範視圖（圖 schema、profile 樹、角色卡）、用戶希望與對話同時可見的場景。
+| 選項 | 用途 |
+| --- | --- |
+| `toolDisplay` | `{ [toolName]: { icon, label, type, summarize } }`。`type` 取 `'read'`、`'edit'` 或 `'control'`；`label` 為英文原始字串，渲染時經 `i18n` 翻譯；`summarize(args, result, i18n)` 回傳單行摘要。 |
+| `renderEditCard` | `(edit, message) => html`，逐項處理 `message.edits` |
+| `renderApplyControls` | `(message) => html`，置於編輯卡片與重新產生按鈕之間 |
+| `renderMarkdown` | `(text) => html`；未提供時文字經跳脫輸出 |
+| `i18n` | `(template, ...args) => string`，預留位置形如 `${0}` |
+| `actionAttribute` | 按鈕使用的屬性名稱，預設 `data-luker-lib-action` |
 
-外殼呼叫的插槽鉤子：
+按鈕透過該屬性攜帶 `regenerate` 或 `edit-user-message`，並附帶 `data-luker-lib-msg-id`。帶 `auto: true` 的使用者訊息與無可顯示內容的 assistant 訊息渲染為 `''`。
 
-| 鉤子 | 何時 | 必需 |
-|---|---|---|
-| `renderMessageCard(message, state)` | 每條對話訊息 | 是 |
-| `renderHistoryItem(meta)` | 歷史列表的每個會話 | 是 |
-| `renderPreviewPane(state)` | `split` 佈局的右側面板 | `split` 必需 |
-| `renderToolbarSlots(state)` | 工具欄額外 `{start, end}` HTML | 可選 |
-| `handleAction(actionId, ctx)` | 彈窗內 `[data-iter-custom-action="<id>"]` 的任何點擊或 change | 可選 |
+`bindChainBrokenBanner(root, bus, opts = {})` 監聽 bus 的 `bus:chain-broken` 事件，停用 `root` 內的 `[data-iter-input]` 並附加經 `opts.translate` 翻譯的橫幅。回傳解除綁定函式。
 
-## 預覽面板
+### `ui.diff`
 
-`renderPreviewPane(state) => string` 為 `split` 佈局回傳右側面板的 HTML。外殼每次 rerender（每次聊天 tick、busy 狀態切換、AI 工具呼叫等）均會整體替換預覽面板。適合：欄位摘要、tab 佔位、唯讀 diff 清單。如果轉接器持有需要在 rerender 之間存活的元件狀態（CodeMirror、圖表等），那塊介面應該放在迭代工作台外殼之外 —— 直接用 [edits-lib](./edits-lib.md)。
+`renderDiffCard(input, opts = {})`：
 
-## 對比基準
+- `input` 為編輯陣列時，回傳逐筆編輯渲染的卡片 HTML 字串。
+- `input` 為 ProposalBus 項目 `{ target, inverse }` 時，回傳 `Promise<string>`：透過目標註冊表讀取目前值，還原提案時的值並渲染改動；還原失敗時渲染原始記錄。
 
-適配器可以提供「與...對比」選擇器，從別處拉取一份快照與實時數據並排渲染。兩個鉤子：
+| 選項 | 用途 |
+| --- | --- |
+| `fieldLabels` | 欄位路徑到顯示標籤的對應 |
+| `includeRawArgs` | 在卡片下附帶原始參數 |
+| `live` | 字串類編輯據以解析路徑的值；待審編輯應傳入 |
+| `i18n`、`translate` | 翻譯函式 |
 
-```ts
-listReferences(session): { id: string, label: string }[]
-loadReference(id): Promise<any>
-```
+### `ui.ensureUiStylesheetInjected()`
 
-外殼在工具欄顯示下拉選單，用戶選擇時呼叫 `loadReference(id)`，結果透過 `state.reference` 傳給渲染鉤子。兩個均省略則整個選擇器隱藏。
+注入共用的 `luker_lib_*` 樣式表並安裝推理區塊複製按鈕的處理函式，重複呼叫不重複注入。
 
-## 自定義 op
+## tools
 
-外殼每次呼叫 `openIterationStudio()` 時會觸發一次 `adapter.registerCustomOps?.(registry)`。`registry` 是對 edits-lib 引擎 `registerOp` 的封裝，帶 `getRegisteredOp` 守衛，所以重新開啟彈窗不會重複註冊（也不會因重複註冊而失敗）。需要 schema 專屬 op 的適配器在此註冊。
+各工具命名空間提供工具名稱、可併入工作台工具目錄的 OpenAI 風格定義、判定函式與執行器。執行器接收 runner 呼叫 `{ id, name, args }`，解析為 `{ ok: true, result }` 或 `{ ok: false, error }`。`runCharacterPresetReadTool` 的全部失敗結果、`runLorebookReadTool` 執行期間拋出的失敗結果，以及世界書寫入與技能執行器因參數或目標出錯的失敗結果，另帶狀態錯誤碼 `reason` 與簡短的 `hint`，錯誤碼如 `VALIDATION_ARGS`、`CONFLICT`。
 
-範例 —— CEA 的世界書條目自定義 op：
+### `tools.lorebookReads`
 
-```js
-import {
-    createLorebookEntryAddOp,
-    createLorebookEntryUpdateOp,
-    createLorebookEntryRemoveOp,
-} from './lorebook-ops.js';
+| 成員 | 行為 |
+| --- | --- |
+| `LOREBOOK_READ_TOOL_NAMES` | `world_book_list`、`lorebook_list`、`lorebook_query`、`lorebook_get` |
+| `LOREBOOK_READ_TOOL_DEFS` | 工具定義 |
+| `isLorebookReadTool(name)` | 判定函式 |
+| `runLorebookReadTool(call, { context, avatar = '' })` | 執行呼叫；`avatar` 指定 `world_book_list` 列出哪個角色的世界書 |
 
-registerCustomOps: (registry) => {
-    registry.registerOp('lorebook_entry_add', createLorebookEntryAddOp());
-    registry.registerOp('lorebook_entry_update', createLorebookEntryUpdateOp());
-    registry.registerOp('lorebook_entry_remove', createLorebookEntryRemoveOp());
-},
-```
+### `tools.lorebookWrites`
 
-每個 handler 實作 `{ apply, inverse, detectConflict }` —— 完整 op 契約見 [edits-lib](./edits-lib.md)。當條目以非陣列索引的方式（如世界書 `uid`）作為鍵時使用自定義 op；這種場景下內建 `list_*` op 會在重新排序時悄然漂移。
+| 成員 | 行為 |
+| --- | --- |
+| `LOREBOOK_WRITE_TOOL_NAMES` | `lorebook_update_entry`、`lorebook_str_replace_in_entry` |
+| `LOREBOOK_WRITE_TOOL_DEFS` | 工具定義 |
+| `isLorebookWriteTool(name)` | 判定函式 |
+| `runLorebookWriteTool(call, { context })` | 計算提案 `{ book_name, uid, kind, before, after, ... }`，不寫入；`before` 與 `after` 為完整條目 |
 
-## 遷移：clearObsoleteSessions
+工作台以 `lorebookWrite` kind 與目標 `{ type: LOREBOOK_ENTRY_TARGET_TYPE, name: book_name, uid }` 將結果提交到 ProposalBus，由世界書條目目標寫入已批准的條目。
 
-```ts
-clearObsoleteSessions?(scope): Promise<void>
-```
+### `tools.characterPresetsReads`
 
-一個一次性鉤子，外殼在升級後首次打開時按適配器呼叫一次。用它清掉舊的 v1 存儲 key（外殼在 localStorage 中記錄按適配器的清理標記，因此只跑一次）。參考適配器均實現了它，用來丟掉 v1 歷史桶：
+| 成員 | 行為 |
+| --- | --- |
+| `CHARACTER_PRESET_READ_TOOL_NAMES` | `inspect_bound_preset` |
+| `CHARACTER_PRESET_READ_TOOL_DEFS` | 工具定義 |
+| `isCharacterPresetReadTool(name)` | 判定函式 |
+| `runCharacterPresetReadTool(call, { context, avatar = '' })` | 列出或讀取角色卡內嵌的預設；`avatar` 預設為目前角色 |
 
-```js
-clearObsoleteSessions: async () => {
-    const root = getMySettings();
-    if (root && Object.prototype.hasOwnProperty.call(root, LEGACY_GLOBAL_HISTORY_KEY)) {
-        delete root[LEGACY_GLOBAL_HISTORY_KEY];
-        persistSettings();
-    }
-}
-```
+### `tools.skillIterStudio`
 
-無需遷移則省略該鉤子。
+| 成員 | 行為 |
+| --- | --- |
+| `SKILL_ITER_STUDIO_TOOL_NAMES`、`SKILL_ITER_STUDIO_TOOL_DEFS` | 技能盤點、撰寫、策略與遷移工具 |
+| `isSkillIterStudioTool(name)` | 判定函式 |
+| `runSkillIterStudioTool(call, mutationCtx = {})` | 解析為 `{ ok: true, result }`；修改工作 profile 時解析為 `{ ok: true, result, pendingEdit }`；撰寫提案時解析為 `{ ok: true, result, pendingSkillEdit }`；失敗時解析為 `{ ok: false, error }`。`mutationCtx.getWorkingProfile()` 回傳策略類與拼接類工具修改的 profile；`mutationCtx.defaultScope` 為呼叫省略 `scope` 時使用的技能作用域，未設定時使用全域作用域。 |
+| `commitApprovedSkillProposal(op)` | 將已批准的撰寫操作 `{ name, args }` 重新套用到磁碟上的技能。失敗時拋出錯誤。校驗失敗拋出 `SkillProposalError`；`SKILL.md` 缺失，或技能在提案後於磁碟上發生變化導致伺服器拒絕寫入時，拋出 `reason` 為 `CONFLICT` 的 `SkillProposalError`。技能 API 的其他錯誤原樣拋出。 |
+| `SkillProposalError` | 帶 `reason` 與 `hint` 的錯誤 |
+| `applyFrontmatterPatch(content, patch)` | 回傳寫入補丁鍵後的 SKILL.md 內容；值為 `null` 時刪除該鍵 |
+| `buildSkillVisibilityChange(beforeProfile, afterProfile, { kind, agentId, list })` | 描述策略修改如何改變某個模式或 agent 的可見與停用技能 |
+| `ensureSkillRegistryTarget()` | 註冊 ProposalBus 目標 `skill-registry`，重複呼叫不重複註冊。目標位址為 `{ type: 'skill-registry', name, path, _op }`；批准時透過 `commitApprovedSkillProposal` 重新執行 `_op` 完成寫入。 |
 
-## 三層 API 暴露
+### `tools.ctxAndDocsDiscovery`
 
-按 Luker API 約定，外殼每個能力均在三層暴露 —— 與 `edits-lib` 一致：
+只提供執行器，不附帶工具定義，工具名稱與 schema 由呼叫方決定。失敗時解析為 `{ ok: false, error }`。
 
-```js
-// Layer 1 —— 直接 ESM import（倉庫內擴展）
-import { openIterationStudio, defineAdapter } from '/scripts/iteration-studio/index.js';
+| 成員 | 行為 |
+| --- | --- |
+| `listCtxKeys({ filter = '' } = {})` | 回傳頂層 context 鍵 `{ ok, count, keys: [{ key, type }] }` |
+| `describeCtxPath({ path })` | 依點分路徑描述：函式給出類型、參數數目與預覽，物件給出鍵，純量給出值 |
+| `listLukerDocs({ filter = '', includeTranslations = false, fetchImpl = null } = {})` | 回傳 `{ ok, count, totalCount, hiddenTranslations, files }`；預設隱藏譯文 |
+| `readLukerDoc({ path, fetchImpl = null })` | 回傳 `docs/` 下單篇文件的 `{ ok, path, size, content }` |
 
-// Layer 2 —— lukerContext 屬性（持有 context 的 CardApp / 擴展程式碼）
-const { openIterationStudio, defineAdapter } = lukerContext.iterationStudio;
+## proposalBus
 
-// Layer 3 —— getContext（第三方擴展）
-const { open, defineAdapter } = SillyTavern.getContext().iterationStudio;
-```
+ProposalBus 保存工作台 AI 提出的修改，直至使用者批准、拒絕或回滾。項目儲存其改動的正向與逆向 JSON 補丁，讀寫經由目標處理器完成；寫入前，bus 核對改動涉及的路徑仍為預期值，不一致時項目進入 `conflict` 狀態。
 
-Layer 3 表面重新匯出與 Layer 1 相同的函式；`open` 是 `openIterationStudio` 的短別名。
+### 工廠與 kind 描述符
 
-## 參考適配器
+| 成員 | 行為 |
+| --- | --- |
+| `createProposalBus({ i18n, onChange, onCommitted } = {})` | 掛載彈窗時建立專屬 bus。變更後呼叫 `onChange()`；正向寫入成功後呼叫 `onCommitted(entry)`。 |
+| `profileEdit`、`lorebookWrite`、`skillAuthor`、`presetClone`、`customToolAuthor` | kind 描述符 `{ kind, targetType }`，取值見下表 |
+| `createProfileEditHandler()`、`createLorebookWriteHandler()`、`createSkillAuthorHandler()`、`createPresetCloneHandler()`、`createCustomToolAuthorHandler()` | 回傳對應描述符 |
 
-閱讀這些檔案可以看到契約的端到端樣例：
+| 描述符 | `kind` | `targetType` | 回滾 |
+| --- | --- | --- | --- |
+| `profileEdit` | `profile-edit` | `profile` | 支援 |
+| `lorebookWrite` | `lorebook-write` | `orch-lorebook` | 支援 |
+| `skillAuthor` | `skill-author` | `skill-registry` | 不支援 |
+| `presetClone` | `preset-clone` | `preset` | 不支援 |
+| `customToolAuthor` | `custom-tool-author` | `orch-custom-tool` | 不支援 |
 
-- `public/scripts/extensions/orchestrator/iteration-adapter.js` —— 用 sandbox-diff 模式包裹編排器既有的變更器。佈局 `split`、按 mode 分桶的會話、執行時 world-info 解析、自定義控制工具名。
-- `public/scripts/extensions/memory-graph/schema-adapter.js` —— 直接基於 v2 契約構建的節點類型 schema 編輯器。佈局 `split`、僅全域會話、預覽面板裡有「應用到全域」/「應用到角色」動作按鈕。
-- **CEA 角色編輯器** —— `public/scripts/extensions/character-editor-assistant/character-editor-adapter.js`，佈局 `split`、按角色範圍 `char_<avatar>`。即時資料結構為 `{ card, lorebook: { bookName, entries: { [uid]: entry } } }`。透過 `mergeCharacterAttributes` 編輯角色卡欄位，透過 `context.saveWorldInfo` 編輯世界書。註冊以條目 uid 為鍵的自定義 op（`lorebook_entry_add / update / remove`）。
-- **CPA（補全預設助手）** —— `public/scripts/extensions/completion-preset-assistant/cpa-iteration/`（studio 透過 `openCpaIterationStudio` 自掛為 popup，獨立於分層 `iterationStudio` open / defineAdapter 契約）。按預設範圍 `preset_<name>`。即時目標是使用者當前選擇的 OpenAI 預設（透過 `context.presets.get`）；`commit()` 透過 `context.presets.save(..., { select: true })` 寫回。工具集涵蓋可編輯預設操作、唯讀檢查工具與 Skills 編寫工具（清單 + 寫入 + 逐字擷取，僅在會話模式為 `orchestrator-optimize` 時暴露，直接重用編排器側 `skill-iter-studio-tools.js` 的註冊表）。無預覽面板——聊天中的每則訊息編輯摘要即為差異顯示。
+工作台透過 `bus.registerKind(kind, handler)` 註冊各 kind，重複註冊同一 kind 時拋出錯誤。處理器在描述符基礎上補充卡片渲染函式 `icon(entry)`、`label(entry)`、`target(entry)` 與 `renderDiffCard(entry, { escapeHtml, formatTime, i18n })`，供 `renderCardsForMessage` 呼叫。處理器帶 `inverseAvailable: false` 時，該 kind 已提交的項目不可逆：`rollback` 拒絕回滾，批次回滾方法略過這些項目。
 
-適配器契約 JSDoc 位於 `public/scripts/iteration-studio/adapter.js` —— 該檔案是必需 vs 可選欄位與精確簽名的規範來源。
+### 目標
+
+目標透過 Layer 1 模組 `/scripts/iteration-library/storage/target-registry.js` 註冊。
+
+| 成員 | 行為 |
+| --- | --- |
+| `registerTarget(type, { read, write, describe })` | `read(target)` 回傳目前值，`write(target, next)` 寫入值，`describe(target)` 回傳顯示名稱。再次註冊同一類型時取代原處理器。 |
+| `hasTarget(type)` | 判斷 `type` 是否已註冊處理器 |
+| `resolveTarget(target)` | 回傳 `target.type` 對應的處理器；未註冊時拋出 `UnknownTargetError` |
+
+Layer 1 模組 `/scripts/iteration-library/proposal-bus/targets/lorebook-entry.js` 提供 `lorebookWrite` kind 的目標：
+
+| 成員 | 行為 |
+| --- | --- |
+| `LOREBOOK_ENTRY_TARGET_TYPE` | 世界書條目提案的目標類型 `'orch-lorebook'`；目標位址為 `{ type, name, uid }` |
+| `ensureLorebookEntryTarget(context)` | 註冊世界書條目目標，重複呼叫不重複註冊，並綁定提供 `loadWorldInfo` 與 `saveWorldInfo` 的 `context`；再次呼叫時改為綁定新的 `context` |
+
+### bus 方法
+
+| 方法 | 行為 |
+| --- | --- |
+| `propose({ kind, target, before, after, sourceCallId, meta })` | 新增 `pending` 項目，解析為 `{ id, target }`。kind 或目標未知、`target.type` 與 kind 的 `targetType` 不一致時拋出錯誤。 |
+| `approve(id)` | 寫入 `pending` 或 `conflict` 項目，解析為 `{ ok, status }`。成功時 `status` 為 `committed`；偵測到外部改動或寫入失敗時項目轉為 `conflict`，結果另帶 `reason`、`hint` 與 `error`。 |
+| `reject(id)`、`reset(id)` | `pending` 或 `conflict` → `rejected`；`rejected` → `pending` |
+| `rollback(id)` | 恢復 `committed` 項目寫入前的值並轉為 `rolledBack`。偵測到外部改動或寫入失敗時項目轉為 `conflict` 並派送 `bus:rollback-failed`；不可逆項目解析為 `{ ok: false, status, reason: 'not_reversible' }`。 |
+| `forceDiscard(id)` | `conflict` → `rolledBack`，不寫入 |
+| `exportRecord(id)` | 派送攜帶項目目標與逆向補丁的 `bus:export-record` |
+| `approveAllPendingInTurn(message)`、`rejectAllPendingInTurn(message)`、`rollbackAllInTurn(message)` | 處理 `sourceCallId` 屬於 `message.toolCalls[].id` 的項目 |
+| `rollbackAllInMessages(messages)` | 由新到舊回滾這些訊息中可逆的已提交項目，首次失敗即停止，解析為 `{ results, ok, failedAt }` |
+| `countCommittedInMessages(messages)` | 這些訊息中可逆的已提交項目數 |
+| `hasOutstanding()` | 判斷是否存在 `pending` 項目 |
+| `listPending()` | 回傳待審項目 `[{ id, sourceCallId }]` |
+| `listEntries()` | 依提案順序回傳全部項目的淺拷貝，包含 `id`、`kind`、`status`、`target`、`sourceCallId`、`meta`、`conflictError` 與時間戳 `createdAt`、`decidedAt`、`committedAt`、`rolledBackAt` |
+| `getCurrentPendingState(kind, target)` | 回傳疊加該 kind 待審提案後的 `target` 目前值；提案無法疊加時派送 `bus:chain-broken` |
+| `drainOutcomes()` | 回傳並清空自上次讀取以來的處理結果 |
+| `serialize()`、`hydrate(data)` | 會話持久化；序列化結果帶 `version: 3`。經 `hydrate` 恢復的待審項目可直接批准。 |
+| `setAutoApprove(enabled)`、`isAutoApprove()` | 新提案加入後立即批准 |
+| `renderCardsForMessage(messageOrCallId)` | 回傳訊息或工具呼叫 id 對應的提案卡片 HTML |
+| `renderTurnActions(messageOrCallId)` | 回傳批次批准、拒絕與回滾按鈕的 HTML |
+| `handleClick(event)`、`setMessageResolver(fn)` | 分派 `[data-proposal-action]` 上的點擊，其他點擊令 `handleClick` 解析為 `false`；`fn(messageId)` 回傳批次操作所針對的訊息 |
+| `events` | 派送 `bus:chain-broken`、`bus:rollback-failed` 與 `bus:export-record` 的 `EventTarget` |
+
+## 工作區輔助函式
+
+| 成員 | 行為 |
+| --- | --- |
+| `bindIterWorkspaceResizer(workspaceRoot)` | 允許拖曳 `workspaceRoot` 內的 `.luker-iter-workspace-resizer` 調整 `.luker-iter-workspace-grid` 的分欄，分欄比例不儲存。回傳解除綁定函式。 |
+| `createRenderScheduler({ handler, frameRequester, onError })` | 僅 Layer 1 提供。回傳 `{ schedule, flush, dispose }`：連續的 `schedule()` 合併為下一動畫影格內的 `handler()` 呼叫，`flush()` 立即執行已排定的呼叫，`dispose()` 取消待執行的工作。`onError(err)` 接收 `handler` 拋出的錯誤。 |
+
+## 參考消費方
+
+- **工作台迭代目標** —— `public/scripts/workbench/targets/`、`orchestrator/lens/iterate-target.js` 與 `memory-graph/lens/iterate-targets.js` 重用 `proposalBus`、`tools` 與 `runner` 輔助能力，同時由工作台統一託管視窗、目標切換和改動記錄。
+- **CardApp Studio** —— `public/scripts/extensions/character-editor-assistant/studio/` 自行管理獨立全螢幕開發環境，並呼叫 `iterationLibrary` 處理工具重試、世界書與檢索工具、差異渲染及 `edits-lib` 套用與復原。
+
+## 相關頁面
+
+- [工作台 API](/zh-TW/development/extension-api/workbench) —— 向工作台註冊 AI 迭代目標
+- [Edits 函式庫](/zh-TW/development/extension-api/edits-lib) —— 基於 op 的修補引擎與衝突解決
