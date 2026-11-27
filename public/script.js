@@ -7368,7 +7368,10 @@ class StreamingProcessor {
         try {
             const sw = new Stopwatch(1000 / power_user.streaming_fps);
             const timestamps = [];
-            for await (const { text, swipes, logprobs, toolCalls, state } of this.generator()) {
+            for await (const { text: output, toolCallPreview, swipes, logprobs, toolCalls, state } of this.generator()) {
+                // A consuming formatter replaces its preview with the formatted reply at EOF.
+                // Keep the visible prefix on interruption without invoking an unfinished tool.
+                const text = !output && toolCallPreview ? toolCallPreview : output;
                 const now = Date.now();
                 timestamps.push(now);
                 if (!this.timeToFirstToken) {
