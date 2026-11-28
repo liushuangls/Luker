@@ -2,7 +2,7 @@
 
 The `release` branch is not used for fork-specific changes. `self` is the fork's integration and image branch, and the fixed source for `ghcr.io/liushuangls/luker:latest`.
 
-The Gemini history cache feature ([Luker PR #33](https://github.com/funnycups/Luker/pull/33)) and iOS keyboard fix ([Luker PR #34](https://github.com/funnycups/Luker/pull/34)) are now merged upstream. `self` includes their upstream versions and follow-up fixes through merges of `upstream/release`. The application code matches upstream; the remaining fork customization is image publishing and this guide.
+The Gemini history cache feature ([Luker PR #33](https://github.com/funnycups/Luker/pull/33)) and iOS keyboard fix ([Luker PR #34](https://github.com/funnycups/Luker/pull/34)) are now merged upstream. `self` includes their upstream versions and follow-up fixes through merges of `upstream/release`. The Docker image also versions built-in frontend module URLs by content so installed PWAs can load updated modules after a release. Extension entry points use the same URL for the script tag and the module import.
 
 The image branch adjusts the publishing gate and adds `latest` to fork builds in the existing workflow. It retains upstream's Dockerfile, native amd64/arm64 builders, manifest assembly and other image tags. Fork builds run only on `self`, on push or manual dispatch; other branches cannot publish through this workflow. New runs cancel older runs on the same branch to prevent an older build from replacing a newer `latest`. Builds use the current repository's GHCR namespace and its `GITHUB_TOKEN`; no personal registry token is needed. Upstream's `latest` policy remains limited to stable tag refs.
 

@@ -76,8 +76,9 @@ function createAccumulator() {
     let promptBlockReason = null;
     let callCounter = 0;
     const argumentStream = createGeminiFunctionArgumentStream();
-    // Reserve the first fragment's position in all three histories. An unfinished
-    // function is displayable but must never be executed or replayed as a tool call.
+    // Reserve the first fragment's position across nativeParts/parts/toolCalls so
+    // an unfinished function call is previewable without entering tool execution
+    // or native history replay.
     const reservations = new Map();
     const hidden = new Set();
 
@@ -138,7 +139,13 @@ function createAccumulator() {
                 const { call, started, complete } = streamed;
                 if (started) {
                     const marker = {};
-                    reservations.set(call, { marker, native: nativeParts.length, ordered: parts.length, tool: toolCalls.length, id: call.id || makeFallbackCallId(++callCounter) });
+                    reservations.set(call, {
+                        marker,
+                        native: nativeParts.length,
+                        ordered: parts.length,
+                        tool: toolCalls.length,
+                        id: call.id || makeFallbackCallId(++callCounter),
+                    });
                     hidden.add(marker);
                     nativeParts.push(marker);
                     parts.push(marker);
@@ -173,7 +180,7 @@ function createAccumulator() {
 
             const sig = typeof part.thoughtSignature === 'string' && part.thoughtSignature.length > 0
                 ? part.thoughtSignature
-                : null;
+                : (typeof part.thought_signature === 'string' && part.thought_signature.length > 0 ? part.thought_signature : null);
             if (sig && (typeof part.text === 'string' || !signature)) {
                 signature = sig;
             }
@@ -191,9 +198,12 @@ function createAccumulator() {
             const fc = part.functionCall || part.function_call;
             if (fc && typeof fc === 'object') {
                 const sequence = reserved ? null : ++callCounter;
-                const callId = reserved?.id ?? (fc.id || makeFallbackCallId(sequence));
+                const callId = reserved?.id ?? ((typeof fc.id === 'string' && fc.id.length > 0) ? fc.id : makeFallbackCallId(sequence));
                 const callName = String(fc.name || '');
                 const callArgs = fc.args && typeof fc.args === 'object' ? fc.args : {};
+                if (!reserved) {
+                    argumentStream.recordCompletedCall(callName, callArgs);
+                }
                 toolCalls[reserved?.tool ?? toolCalls.length] = {
                     id: callId,
                     type: 'function',
@@ -459,7 +469,12 @@ export function createGeminiStreamParser() {
         }
         const turn = acc.getSnapshot();
         if (acc.argumentStream.pendingCount && turn.nativeFinishReason === 'STOP') {
-            throw new ProtocolParseError({ protocol: PROTOCOL, stage: 'payload', location: 'functionCall', message: 'Gemini stopped with an unfinished function call.' });
+            throw new ProtocolParseError({
+                protocol: PROTOCOL,
+                stage: 'payload',
+                location: 'functionCall',
+                message: 'Gemini stopped with an unfinished function call.',
+            });
         }
         if (!sawAnyCandidate && promptBlockReason) {
             throw new ProtocolParseError({
@@ -484,5 +499,10 @@ export function createGeminiStreamParser() {
         return turn;
     }
 
-    return { feedFrame, finish, getSnapshot: acc.getSnapshot, getToolCallPreview: acc.argumentStream.getPreview };
+    return {
+        feedFrame,
+        finish,
+        getSnapshot: acc.getSnapshot,
+        getToolCallPreview: acc.argumentStream.getPreview,
+    };
 }

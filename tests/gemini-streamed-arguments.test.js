@@ -4,7 +4,9 @@ import { createProtocolStreamParser, ProtocolParseError } from '../public/script
 
 function fixture() {
     const parser = createProtocolStreamParser('makersuite');
-    const feed = (parts, finishReason) => parser.feedFrame(JSON.stringify({ candidates: [{ content: { role: 'model', parts }, finishReason }] }));
+    const feed = (parts, finishReason) => parser.feedFrame(JSON.stringify({
+        candidates: [{ content: { role: 'model', parts }, finishReason }],
+    }));
     const fn = (fc, extra) => feed([{ functionCall: fc, ...extra }]);
     return { parser, feed, fn };
 }
@@ -30,6 +32,25 @@ describe('Gemini streamed function arguments', () => {
         expect(turn.text).toBe('');
     });
 
+    test('previews nested object and array paths via dot and JSONPath notation', () => {
+        const { parser, feed, fn } = fixture();
+        fn({
+            name: 'reply',
+            id: 'c_nested',
+            partialArgs: [{ jsonPath: '$.payload.paragraphs[0].text', stringValue: '第一段', willContinue: true }],
+            willContinue: true,
+        });
+        expect(parser.getToolCallPreview('reply', 'payload.paragraphs[0].text')).toBe('第一段');
+        expect(parser.getToolCallPreview('reply', '$.payload.paragraphs[0].text')).toBe('第一段');
+        fn({ partialArgs: [{ jsonPath: '$.payload.paragraphs[0].text', stringValue: '续写' }] });
+        expect(parser.getToolCallPreview('reply', 'payload.paragraphs[0].text')).toBe('第一段续写');
+        feed([], 'STOP');
+        const turn = parser.finish();
+        expect(JSON.parse(turn.toolCalls[0].function.arguments)).toEqual({
+            payload: { paragraphs: [{ text: '第一段续写' }] },
+        });
+    });
+
     test('interleaved IDs, nested array paths and later full arguments keep call order and types', () => {
         const { parser, feed, fn } = fixture();
         fn({ name: 'a', id: '1', willContinue: true });
@@ -47,6 +68,45 @@ describe('Gemini streamed function arguments', () => {
         expect(turn.nativeParts[1].functionCall.args).toEqual({ x: true });
     });
 
+    test('final empty args object does not wipe out previously streamed partialArgs', () => {
+        const { parser, feed, fn } = fixture();
+        fn({ name: 'reply', id: 'c_keep', partialArgs: [{ jsonPath: '$.body', stringValue: 'hello' }], willContinue: true });
+        fn({ id: 'c_keep', args: {} });
+        feed([], 'STOP');
+        const turn = parser.finish();
+        expect(JSON.parse(turn.toolCalls[0].function.arguments)).toEqual({ body: 'hello' });
+        expect(parser.getToolCallPreview('reply', 'body')).toBe('hello');
+    });
+
+    test('supports snake_case partial_args and will_continue aliases', () => {
+        const { parser, feed } = fixture();
+        feed([{
+            function_call: {
+                name: 'reply',
+                id: 'c_snake',
+                partial_args: [{ json_path: '$.body', string_value: '你好', will_continue: true }],
+                will_continue: true,
+            },
+            thought_signature: 'sig-snake',
+        }]);
+        expect(parser.getToolCallPreview('reply', 'body')).toBe('你好');
+        feed([{
+            function_call: {
+                id: 'c_snake',
+                partial_args: [{ json_path: '$.body', string_value: '世界' }],
+                will_continue: false,
+            },
+        }]);
+        feed([], 'STOP');
+        const turn = parser.finish();
+        expect(turn.toolCalls).toEqual([{
+            id: 'c_snake',
+            type: 'function',
+            signature: 'sig-snake',
+            function: { name: 'reply', arguments: JSON.stringify({ body: '你好世界' }) },
+        }]);
+    });
+
     test('truncation preserves the preview and excludes unfinished invocations from replay', () => {
         const { parser, feed, fn } = fixture();
         fn({ name: 'reply', partialArgs: [{ jsonPath: '$.body', stringValue: 'draft' }], willContinue: true });
@@ -55,11 +115,12 @@ describe('Gemini streamed function arguments', () => {
         expect(parser.finish()).toMatchObject({ toolCalls: [], nativeParts: null, finishReason: 'length' });
     });
 
-    test('rejects ambiguous continuations and exposes malformed termination', () => {
+    test('rejects ambiguous continuations, non-array partialArgs, and malformed termination', () => {
         const { parser, feed, fn } = fixture();
         fn({ name: 'a', id: '1', willContinue: true });
         fn({ name: 'b', id: '2', willContinue: true });
         expect(() => fn({})).toThrow(ProtocolParseError);
+        expect(() => fn({ id: '1', partialArgs: { jsonPath: '$.x' } })).toThrow(ProtocolParseError);
         feed([], 'STOP');
         expect(() => parser.finish()).toThrow(ProtocolParseError);
     });
